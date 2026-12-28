@@ -15,6 +15,8 @@ pub enum CloudCommand {
     ReviewPacket,
     /// `fallow coverage deployment-changes`, and the MCP `get_cloud_deployment_changes` tool.
     DeploymentChanges,
+    /// `fallow coverage test-cost-report`.
+    TestCostReport,
 }
 
 impl CloudCommand {
@@ -25,17 +27,18 @@ impl CloudCommand {
             Self::Analyze => "fallow coverage analyze --cloud --repo owner/repo",
             Self::ReviewPacket => "fallow coverage review-packet --repo owner/repo",
             Self::DeploymentChanges => "fallow coverage deployment-changes --repo owner/repo",
+            Self::TestCostReport => "fallow coverage test-cost-report --repo owner/repo",
         }
     }
 }
 
-/// Refusal emitted when no Fallow Cloud API key is available. Names the
-/// environment variable first because that is the only route the MCP tools
-/// have; the flag and the command line of `command` follow for the CLI surface.
+/// Refusal emitted when no Fallow Cloud API key is available. It names the
+/// three key sources: the key that `fallow cloud login` stores, the
+/// environment variable and the flag. The command line of `command` follows.
 #[must_use]
 pub fn cloud_api_key_missing_message(command: CloudCommand) -> String {
     format!(
-        "Cloud runtime coverage requires an API key.\n\nSet FALLOW_API_KEY or pass --api-key:\n\n  FALLOW_API_KEY=fallow_live_... {}",
+        "Cloud runtime coverage requires an API key.\n\nRun `fallow cloud login`, set FALLOW_API_KEY, or pass --api-key:\n\n  FALLOW_API_KEY=fallow_live_... {}",
         command.example()
     )
 }
@@ -53,6 +56,7 @@ mod tests {
                 CloudCommand::DeploymentChanges,
                 "coverage deployment-changes",
             ),
+            (CloudCommand::TestCostReport, "coverage test-cost-report"),
         ] {
             let message = cloud_api_key_missing_message(command);
             assert!(message.starts_with("Cloud runtime coverage requires an API key."));

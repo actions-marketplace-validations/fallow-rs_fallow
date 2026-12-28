@@ -10,17 +10,29 @@ use crate::root_envelopes::apply_root_kind;
 use crate::{GroupByMode, attach_telemetry_meta, strip_root_prefix};
 
 /// Current schema version for the standalone health JSON envelope.
-///
-/// Version 12 adds `resolve_hidden_coupling` to the required
-/// `targets[].category` enum.
-pub const HEALTH_SCHEMA_VERSION: u32 = 12;
+pub const HEALTH_SCHEMA_VERSION: u32 = 1;
 
 /// Exact schema version for [`HealthOutput`].
 #[cfg(feature = "schema")]
-#[allow(dead_code, reason = "schema-only type used by the field projection")]
+#[expect(dead_code, reason = "schema-only type used by the field projection")]
 #[derive(schemars::JsonSchema)]
 #[schemars(extend("const" = HEALTH_SCHEMA_VERSION))]
 struct HealthSchemaVersion(u32);
+
+/// Health section of an audit or combined report.
+///
+/// The section carries the version of the standalone health envelope, so a
+/// consumer of the section pins this version and not the root version.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HealthReportSection {
+    /// Health output schema version of the section body.
+    #[cfg_attr(feature = "schema", schemars(with = "HealthSchemaVersion"))]
+    pub schema_version: SchemaVersion,
+    /// Health report body, flattened into the section.
+    #[serde(flatten)]
+    pub report: crate::HealthReport,
+}
 
 /// Envelope emitted by `fallow health --format json` (plus the `health` block
 /// inside the combined and audit envelopes).
@@ -62,21 +74,23 @@ pub struct HealthOutput<Report, Group> {
     /// always emits it, with the command's default exit rule in it also when
     /// no flag armed a gate, so a CI integration reads the verdict instead of
     /// guessing from a process status it usually cannot see. A gate fails the
-    /// build when `status` is `fail` AND `enforced` is true. The typed
+    /// build when `status` is `fail` and `enforced` is true. The typed
     /// programmatic API runs no CLI gate and leaves it absent. See
     /// [`crate::GateOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_outcomes: Option<crate::GateOutcomes>,
-    /// Every narrowing or shaping request this run RECEIVED, keyed by name,
+    /// Every narrowing or shaping request this run received, keyed by name,
     /// absent when it was asked for nothing. An entry whose `status` is not
     /// `applied` means the run could not do what it was asked and reported
-    /// something WIDER instead, so what follows is a valid report of a scope
+    /// something wider instead, so what follows is a valid report of a scope
     /// nobody requested. Honoured requests are published too, with
     /// `status: "applied"`, so an absent object means "nothing was asked for",
     /// never "nothing failed". See [`crate::RequestOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_outcomes: Option<crate::RequestOutcomes>,
-    /// `_meta` block with metric definitions, when `--explain` was passed.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the metric
+    /// definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     /// Workspace-discovery, source-discovery, and analysis-stage diagnostics

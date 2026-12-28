@@ -14,6 +14,7 @@ childRunnerSuite({
   fixture: "node-basic",
   runtime: process.execPath,
   runnerVersion: process.versions.node,
+  hasThreadClock: typeof process.threadCpuUsage === "function",
   testFiles: [
     "test/concurrent.test.ts",
     "test/faults.test.ts",
@@ -71,7 +72,7 @@ describe("node-test adapter with the Node flags of the test script", () => {
   let project;
   let companion;
   let nextId = 1;
-  const request = (message) => companion.request({ v: 1, id: nextId++, ...message });
+  const request = (message) => companion.request({ id: nextId++, ...message });
   const init = (options) =>
     request({
       type: "init",
@@ -94,32 +95,42 @@ describe("node-test adapter with the Node flags of the test script", () => {
 
   after(() => project?.cleanup());
 
-  test("the test processes get node_args, with a relative --import from the root", async () => {
-    companion = startCompanion();
-    const ready = await init({
-      env: {},
-      node_args: ["--experimental-transform-types", "--import", "./support/setup.mjs"],
-    });
-    assert.equal(ready.type, "ready", JSON.stringify(ready));
-    const dryRun = await request({ type: "dry_run", test_files: [COLOR_TEST] });
-    assert.equal(dryRun.type, "dry_run_result", JSON.stringify(dryRun));
-    assert.deepEqual(dryRun.unhandled_errors, []);
-    assert.deepEqual(
-      dryRun.tests.map(({ name, status }) => ({ name, status })),
-      [
-        { name: "red", status: "pass" },
-        { name: "setup", status: "pass" },
-      ],
-    );
-    const result = await request({
-      type: "run",
-      mutant_id: "e1",
-      test_ids: [`${COLOR_TEST}::red`],
-      timeout_ms: 10_000,
-      bail: true,
-    });
-    assert.equal(result.status, "killed", JSON.stringify(result));
-  });
+  // Node.js 26 removed `--experimental-transform-types`, so no flag loads the
+  // enum there. The floor job runs this test on the lowest supported Node.js.
+  const transformTypes = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types");
+
+  test(
+    "the test processes get node_args, with a relative --import from the root",
+    {
+      skip: transformTypes ? false : "this Node.js has no --experimental-transform-types",
+    },
+    async () => {
+      companion = startCompanion();
+      const ready = await init({
+        env: {},
+        node_args: ["--experimental-transform-types", "--import", "./support/setup.mjs"],
+      });
+      assert.equal(ready.type, "ready", JSON.stringify(ready));
+      const dryRun = await request({ type: "dry_run", test_files: [COLOR_TEST] });
+      assert.equal(dryRun.type, "dry_run_result", JSON.stringify(dryRun));
+      assert.deepEqual(dryRun.unhandled_errors, []);
+      assert.deepEqual(
+        dryRun.tests.map(({ name, status }) => ({ name, status })),
+        [
+          { name: "red", status: "pass" },
+          { name: "setup", status: "pass" },
+        ],
+      );
+      const result = await request({
+        type: "run",
+        mutant_id: "e1",
+        test_ids: [`${COLOR_TEST}::red`],
+        timeout_ms: 10_000,
+        bail: true,
+      });
+      assert.equal(result.status, "killed", JSON.stringify(result));
+    },
+  );
 
   test("a test file that does not load gives a message that starts with the error line", async () => {
     companion = startCompanion();
@@ -186,6 +197,9 @@ const createSubprocessProject = () => {
     [`project/${CLI_TEST}`]: [
       'import assert from "node:assert/strict";',
       'import { execFileSync, fork } from "node:child_process";',
+      'import { copyFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs";',
+      'import { tmpdir } from "node:os";',
+      'import { join } from "node:path";',
       'import { test } from "node:test";',
       'import { fileURLToPath } from "node:url";',
       'import { add } from "../src/math.mjs";',
@@ -205,6 +219,22 @@ const createSubprocessProject = () => {
       '  await new Promise((resolve) => child.once("close", resolve));',
       '  assert.equal(output, "");',
       "  assert.equal(message.sum, 4);",
+      "});",
+      'test("copy", (t) => {',
+      "  assert.ok(Number.isFinite(add(2, 2)));",
+      '  const directory = realpathSync(mkdtempSync(join(tmpdir(), "copied-cli-")));',
+      "  t.after(() => rmSync(directory, { recursive: true, force: true }));",
+      '  const copied = join(directory, "renamed.mjs");',
+      '  copyFileSync(path("math.mjs"), copied);',
+      '  const out = execFileSync(process.execPath, [copied, "2", "2"], { encoding: "utf8" });',
+      '  assert.equal(out.trim(), "4");',
+      "});",
+      'test("child only", () => {',
+      '  const out = execFileSync(process.execPath, [path("math.mjs"), "2", "2"], { encoding: "utf8" });',
+      '  assert.equal(out.trim(), "4");',
+      "});",
+      'test("no child", () => {',
+      "  assert.equal(1 + 1, 2);",
       "});",
       'test("env", () => {',
       "  assert.ok(Number.isFinite(add(2, 2)));",
@@ -234,7 +264,7 @@ describe("node-test adapter with a test that starts a Node child process", () =>
   let project;
   let companion;
   let nextId = 1;
-  const request = (message) => companion.request({ v: 1, id: nextId++, ...message });
+  const request = (message) => companion.request({ id: nextId++, ...message });
 
   before(async () => {
     project = createSubprocessProject();
@@ -257,7 +287,7 @@ describe("node-test adapter with a test that starts a Node child process", () =>
     project?.cleanup();
   });
 
-  test("the dry run passes and the hits of the test process select each test", async () => {
+  test("the dry run passes and the hits of the test process and its children select each test", async () => {
     const dryRun = await request({ type: "dry_run", test_files: [CLI_TEST] });
     assert.equal(dryRun.type, "dry_run_result", JSON.stringify(dryRun));
     assert.deepEqual(dryRun.unhandled_errors, []);
@@ -266,17 +296,22 @@ describe("node-test adapter with a test that starts a Node child process", () =>
       [
         { name: "cli", status: "pass" },
         { name: "fork", status: "pass" },
+        { name: "copy", status: "pass" },
+        { name: "child only", status: "pass" },
+        { name: "no child", status: "pass" },
         { name: "env", status: "pass" },
       ],
     );
     assert.deepEqual(dryRun.hits, {
       [`${CLI_TEST}::cli`]: ["s1"],
       [`${CLI_TEST}::fork`]: ["s1"],
+      [`${CLI_TEST}::copy`]: ["s1"],
+      [`${CLI_TEST}::child only`]: ["s1"],
       [`${CLI_TEST}::env`]: ["s1"],
     });
   });
 
-  for (const name of ["cli", "fork"]) {
+  for (const name of ["cli", "fork", "copy", "child only"]) {
     test(`the child process of the ${name} test loads the active mutant`, async () => {
       const result = await request({
         type: "run",
@@ -304,4 +339,106 @@ describe("node-test adapter with a test that starts a Node child process", () =>
     });
     assert.equal(result.status, "survived", JSON.stringify(result));
   });
+});
+
+describe("node-test adapter enforces loop_budget_ms inside beforeEach and afterEach hooks", () => {
+  const HAS_THREAD_CLOCK = typeof process.threadCpuUsage === "function";
+  let workspace;
+  let companion;
+  let nextId = 1;
+  const request = (message) => companion.request({ id: nextId++, ...message });
+
+  before(async () => {
+    workspace = mkdtempSync(join(tmpdir(), "fallow-mutation-node-hook-loop-"));
+    const root = join(workspace, "project");
+    const runDir = join(workspace, "run");
+    const files = {
+      "project/package.json": '{"name":"p","type":"module"}\n',
+      "project/src/hooks.mjs": [
+        "export function setupWork() { return 1; }",
+        "export function teardownWork() { return 1; }",
+        "",
+      ].join("\n"),
+      "project/test/before-hook.test.mjs": [
+        'import assert from "node:assert/strict";',
+        'import { beforeEach, test } from "node:test";',
+        'import { setupWork } from "../src/hooks.mjs";',
+        "beforeEach(() => { setupWork(); });",
+        'test("runs after setup", () => { assert.equal(1, 1); });',
+        "",
+      ].join("\n"),
+      "project/test/after-hook.test.mjs": [
+        'import assert from "node:assert/strict";',
+        'import { afterEach, test } from "node:test";',
+        'import { teardownWork } from "../src/hooks.mjs";',
+        "afterEach(() => { teardownWork(); });",
+        'test("runs before teardown", () => { assert.equal(1, 1); });',
+        "",
+      ].join("\n"),
+      "run/files/src/hooks.mjs": `${PRELUDE}
+export function setupWork() {
+  let count = 0;
+  while (count < 3) {
+    count = (__fallow_m_a("hb1") ? count : (__fallow_m_c("hb1"), count + 1));
+  }
+  return count;
+}
+export function teardownWork() {
+  let count = 0;
+  while (count < 3) {
+    count = (__fallow_m_a("ha1") ? count : (__fallow_m_c("ha1"), count + 1));
+  }
+  return count;
+}
+`,
+    };
+    for (const [path, text] of Object.entries(files)) {
+      const target = join(workspace, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, text);
+    }
+    companion = startCompanion();
+    const ready = await request({
+      type: "init",
+      root,
+      runner: "node-test",
+      config_path: null,
+      run_dir: runDir,
+      path_map: { "src/hooks.mjs": "files/src/hooks.mjs" },
+      options: { env: {} },
+    });
+    assert.equal(ready.type, "ready", JSON.stringify(ready));
+    const dry = await request({
+      type: "dry_run",
+      test_files: ["test/before-hook.test.mjs", "test/after-hook.test.mjs"],
+    });
+    assert.equal(dry.type, "dry_run_result", JSON.stringify(dry));
+  });
+
+  after(async () => {
+    await request({ type: "shutdown" }).catch(() => {});
+    companion?.stop();
+    if (workspace) rmSync(workspace, { recursive: true, force: true });
+  });
+
+  for (const [label, mutantId, testId] of [
+    ["beforeEach", "hb1", "test/before-hook.test.mjs::runs after setup"],
+    ["afterEach", "ha1", "test/after-hook.test.mjs::runs before teardown"],
+  ]) {
+    test(`an endless loop in top-level ${label} stops at loop_budget_ms`, async () => {
+      const started = performance.now();
+      const result = await request({
+        type: "run",
+        mutant_id: mutantId,
+        test_ids: [testId],
+        timeout_ms: 60_000,
+        loop_budget_ms: 50,
+        bail: true,
+      });
+      assert.equal(result.status, "timeout", JSON.stringify(result));
+      assert.equal(result.loop_timeout, HAS_THREAD_CLOCK || undefined, JSON.stringify(result));
+      assert.equal(result.tests[0].failure_kind, "timeout", JSON.stringify(result));
+      assert.ok(performance.now() - started < 10_000, "hook loop waited past loop_budget_ms");
+    });
+  }
 });

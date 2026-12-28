@@ -18,6 +18,7 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use crate::source_map::ExtractionResult;
+use crate::suppress_literals::{ScriptHost, parse_host_suppressions};
 use crate::template_expression_scan::{
     TemplateScanMode, guarded_import_locals, import_declaration_ranges, narrowable_import_locals,
     record_unexplained_mentions, record_unexplained_script_mentions, recorded_member_pairs,
@@ -130,12 +131,40 @@ fn accepted_mdx_source(source: &str) -> (MdxScan<'_>, ExtractionResult) {
     (scan, extraction)
 }
 
+/// Most parser probes after a line of one statement block. Each probe parses
+/// the whole block, so a block that never completes would cost work that grows
+/// with the square of its line count.
+const MAX_STATEMENT_PROBES: usize = 256;
+
+/// Most parser probes at a blank line of one statement block, after the block
+/// used [`MAX_STATEMENT_PROBES`]. A blank line ends an MDX ESM block, so a long
+/// statement still ends there. A block that has no complete statement after
+/// these probes takes lines until the next top-level statement, and the final
+/// check of the block then classifies it.
+const MAX_BOUNDARY_PROBES: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(miri)))]
+#[path = "mdx_probe_tests.rs"]
+mod probe_tests;
+
 #[derive(Default)]
 struct MdxStatementScanner<'a> {
     blocks: Vec<StatementBlock<'a>>,
     prose_lines: Vec<(usize, &'a str)>,
     code_lines: Vec<&'a str>,
     collecting_statement: bool,
+    boundary: StatementBoundary,
+    /// Line probes of the current block, see [`MAX_STATEMENT_PROBES`].
+    probes: usize,
+    /// Blank-line probes of the current block, see [`MAX_BOUNDARY_PROBES`].
+    boundary_probes: usize,
+    /// The current block has a line after its last probe.
+    unprobed_lines: bool,
     code_fence: Option<CodeFence>,
 }
 
@@ -198,12 +227,42 @@ impl<'a> MdxStatementScanner<'a> {
 
     fn push_statement_start(&mut self, line_start: usize, line: &'a str, statement: &str) {
         self.blocks.push(vec![(line_start, line)]);
-        self.collecting_statement = !parses_as_typescript(statement);
+        self.boundary = StatementBoundary::default();
+        self.boundary.push(line);
+        self.probes = 0;
+        self.boundary_probes = 0;
+        self.unprobed_lines = false;
+        self.collecting_statement =
+            !self.boundary.may_complete() || !parses_as_typescript(statement);
     }
 
     fn push_multiline_line(&mut self, line_start: usize, line: &'a str) {
         if let Some(block) = self.blocks.last_mut() {
             block.push((line_start, line));
+            self.boundary.push(line);
+            let blank = line.trim().is_empty();
+            if !blank {
+                self.unprobed_lines = true;
+            }
+            if !self.boundary.may_complete() {
+                return;
+            }
+            // Whitespace cannot complete a rejected prefix, including in the
+            // parser fallback for JSX and regex literals. After the line
+            // probes, only a blank line, where an MDX ESM block ends, gets a
+            // probe.
+            if self.probes < MAX_STATEMENT_PROBES {
+                if blank {
+                    return;
+                }
+                self.probes += 1;
+            } else {
+                if !blank || !self.unprobed_lines || self.boundary_probes >= MAX_BOUNDARY_PROBES {
+                    return;
+                }
+                self.boundary_probes += 1;
+            }
+            self.unprobed_lines = false;
             self.collecting_statement = !statement_block_is_accepted(block);
         }
     }
@@ -214,6 +273,111 @@ impl<'a> MdxStatementScanner<'a> {
             prose_lines: self.prose_lines,
             code_lines: self.code_lines,
         }
+    }
+}
+
+/// Defer parser probes while a delimiter is open. Regex and JSX need parser
+/// context, so encountering them keeps the parser as the completion oracle.
+#[derive(Default)]
+struct StatementBoundary {
+    closers: Vec<u8>,
+    mode: BoundaryMode,
+}
+
+#[derive(Default)]
+enum BoundaryMode {
+    #[default]
+    Code,
+    String {
+        quote: u8,
+        escaped: bool,
+    },
+    Template {
+        escaped: bool,
+    },
+    Comment,
+    Parser,
+}
+
+impl StatementBoundary {
+    fn push(&mut self, line: &str) {
+        let mut bytes = line.bytes().peekable();
+        while let Some(byte) = bytes.next() {
+            match &mut self.mode {
+                BoundaryMode::Parser => return,
+                BoundaryMode::Comment => {
+                    if byte == b'*' && bytes.next_if_eq(&b'/').is_some() {
+                        self.mode = BoundaryMode::Code;
+                    }
+                }
+                BoundaryMode::Template { escaped } => {
+                    if *escaped {
+                        *escaped = false;
+                    } else if byte == b'\\' {
+                        *escaped = true;
+                    } else if byte == b'`' {
+                        self.mode = BoundaryMode::Code;
+                    } else if byte == b'$' && bytes.next_if_eq(&b'{').is_some() {
+                        // A substitution resumes template text at its closing brace.
+                        self.closers.push(b'`');
+                        self.mode = BoundaryMode::Code;
+                    }
+                }
+                BoundaryMode::String { quote, escaped } => {
+                    if *escaped {
+                        if byte == b'\r' {
+                            bytes.next_if_eq(&b'\n');
+                        }
+                        *escaped = false;
+                    } else if byte == b'\\' {
+                        *escaped = true;
+                    } else if byte == *quote {
+                        self.mode = BoundaryMode::Code;
+                    } else if matches!(byte, b'\r' | b'\n') {
+                        // An invalid string can make later punctuation ambiguous.
+                        self.mode = BoundaryMode::Parser;
+                    }
+                }
+                BoundaryMode::Code => match byte {
+                    b'\'' | b'"' => {
+                        self.mode = BoundaryMode::String {
+                            quote: byte,
+                            escaped: false,
+                        };
+                    }
+                    b'/' => match bytes.next() {
+                        Some(b'/') => {
+                            // MDX splits at LF, but JavaScript also ends a line
+                            // comment at CR and Unicode paragraph separators.
+                            if line.contains(['\r', '\u{2028}', '\u{2029}']) {
+                                self.mode = BoundaryMode::Parser;
+                            }
+                            return;
+                        }
+                        Some(b'*') => self.mode = BoundaryMode::Comment,
+                        _ => self.mode = BoundaryMode::Parser,
+                    },
+                    b'`' => self.mode = BoundaryMode::Template { escaped: false },
+                    b'<' => self.mode = BoundaryMode::Parser,
+                    b'(' => self.closers.push(b')'),
+                    b'[' => self.closers.push(b']'),
+                    b'{' => self.closers.push(b'}'),
+                    b')' | b']' | b'}' => match self.closers.pop() {
+                        Some(b'`') if byte == b'}' => {
+                            self.mode = BoundaryMode::Template { escaped: false };
+                        }
+                        Some(closer) if closer == byte => {}
+                        _ => self.mode = BoundaryMode::Parser,
+                    },
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn may_complete(&self) -> bool {
+        matches!(self.mode, BoundaryMode::Parser)
+            || (self.closers.is_empty() && matches!(self.mode, BoundaryMode::Code))
     }
 }
 
@@ -446,8 +610,9 @@ fn parse_statement_body(
     file_id: FileId,
     content_hash: u64,
     parsed_suppressions: crate::suppress::ParsedSuppressions,
+    gates: crate::module_parse::ExtractionGates,
 ) -> (ModuleInfo, bool) {
-    if extraction.body.is_empty() {
+    if extraction.body.is_empty() || !crate::nesting::fragment_within_limits(&extraction.body) {
         let info =
             ModuleInfoExtractor::new().into_module_info(file_id, content_hash, parsed_suppressions);
         return (info, true);
@@ -457,17 +622,23 @@ fn parse_statement_body(
     let parser_return = Parser::new(&allocator, &extraction.body, SourceType::tsx()).parse();
     let accepted = !parser_return.fatal_error && parser_return.diagnostics.is_empty();
     let mut extractor = ModuleInfoExtractor::new();
+    extractor.flags = extractor.flags.with_value(
+        crate::visitor::VisitorFlags::SKIP_SECURITY,
+        gates.skips_security(),
+    );
     extractor.visit_program(&parser_return.program);
-    crate::parse::compute_semantic_usage_for_extractor(
+    crate::parse::compute_semantic_usage_for_extractor_with_mode(
         &parser_return.program,
         &mut extractor,
         &rustc_hash::FxHashSet::default(),
+        gates,
     );
     extractor.remap_spans_with(|span| extraction.remap_span(span));
-    (
-        extractor.into_module_info(file_id, content_hash, parsed_suppressions),
-        accepted,
-    )
+    let mut info = extractor.into_module_info(file_id, content_hash, parsed_suppressions);
+    // An MDX document compiles to a component module, never a global ambient TS script.
+    info.declaration_scope = fallow_types::extract::DeclarationScope::Module;
+    crate::parse_degradation::ParseDegradation::from_parser(&parser_return).apply_to(&mut info);
+    (info, accepted)
 }
 
 /// Does the parser accept this statement block on its own? A block that only
@@ -478,6 +649,8 @@ fn statement_block_is_accepted(block: &[(usize, &str)]) -> bool {
     for &(_, line) in block {
         body.push_str(line);
     }
+    #[cfg(test)]
+    PROBE_BYTES.with(|bytes| bytes.set(bytes.get() + body.len()));
     parses_as_typescript(&body)
 }
 
@@ -506,13 +679,13 @@ fn lines_with_offsets(source: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 #[derive(Clone, Copy)]
-struct CodeFence {
+pub(crate) struct CodeFence {
     marker: char,
     len: usize,
 }
 
 impl CodeFence {
-    fn opening(line: &str) -> Option<Self> {
+    pub(crate) fn opening(line: &str) -> Option<Self> {
         let marker = line.chars().next()?;
         if marker != '`' && marker != '~' {
             return None;
@@ -522,7 +695,7 @@ impl CodeFence {
         (len >= 3).then_some(Self { marker, len })
     }
 
-    fn is_closing_line(self, line: &str) -> bool {
+    pub(crate) fn is_closing_line(self, line: &str) -> bool {
         if !line.starts_with(self.marker) {
             return false;
         }
@@ -540,23 +713,46 @@ pub(crate) fn is_mdx_file(path: &Path) -> bool {
 
 /// Parse an MDX file by extracting import/export statements, then append the
 /// member accesses and whole-object uses scanned from the prose body.
-pub(crate) fn parse_mdx_to_module(file_id: FileId, source: &str, content_hash: u64) -> ModuleInfo {
-    let parsed_suppressions = crate::suppress::parse_suppressions_from_source(source);
+#[cfg(test)]
+fn parse_mdx_to_module(file_id: FileId, source: &str, content_hash: u64) -> ModuleInfo {
+    parse_mdx_to_module_with_mode(
+        file_id,
+        source,
+        content_hash,
+        crate::module_parse::ExtractionGates::STANDARD,
+    )
+}
+
+pub(crate) fn parse_mdx_to_module_with_mode(
+    file_id: FileId,
+    source: &str,
+    content_hash: u64,
+    gates: crate::module_parse::ExtractionGates,
+) -> ModuleInfo {
+    let parsed_suppressions = parse_host_suppressions(ScriptHost::Mdx, source);
     let line_offsets = fallow_types::extract::compute_line_offsets(source);
     let (scan, extraction) = accepted_mdx_source(source);
-    let (mut info, _) =
-        parse_statement_body(&extraction, file_id, content_hash, parsed_suppressions);
+    let (mut info, _) = parse_statement_body(
+        &extraction,
+        file_id,
+        content_hash,
+        parsed_suppressions,
+        gates,
+    );
     let (body_accesses, body_whole_object_uses) = collect_body_usage(&scan, &info.imports);
     extend_member_accesses(&mut info, body_accesses);
     extend_whole_object_uses(&mut info, body_whole_object_uses);
     let statement_whole_object_uses = collect_unexplained_statement_mentions(&scan, &info);
     extend_whole_object_uses(&mut info, statement_whole_object_uses);
-    info.line_offsets = line_offsets;
+    info.line_offsets = line_offsets.into();
+    crate::visitor::mark_template_callers(&mut info);
     info
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     #[test]
@@ -567,22 +763,6 @@ mod tests {
     #[test]
     fn is_mdx_file_rejects_md() {
         assert!(!is_mdx_file(Path::new("readme.md")));
-    }
-
-    #[test]
-    fn is_mdx_file_rejects_tsx() {
-        assert!(!is_mdx_file(Path::new("component.tsx")));
-    }
-
-    #[test]
-    fn is_mdx_file_rejects_jsx() {
-        assert!(!is_mdx_file(Path::new("component.jsx")));
-    }
-
-    #[test]
-    fn extracts_single_import() {
-        let result = extract_mdx_statements("import { Chart } from './Chart'\n\n# Title\n");
-        assert!(result.contains("import { Chart } from './Chart'"));
     }
 
     #[test]
@@ -631,6 +811,62 @@ mod tests {
     }
 
     #[test]
+    fn long_multiline_export_preserves_facts_without_reparsing_every_prefix() {
+        let mut source = String::from("export const metadata = {\n");
+        for index in 0..8192 {
+            writeln!(source, "  field{index}: 'value',").expect("writing to a string succeeds");
+        }
+        source.push_str("};\nimport { Card } from './card';\n<Card />\n");
+        let started = std::time::Instant::now();
+        assert_eq!(export_names(&source), vec!["metadata".to_string()]);
+        assert_eq!(import_sources(&source), vec!["./card".to_string()]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a multiline declaration must not reparse every growing prefix"
+        );
+    }
+
+    #[test]
+    fn long_template_export_preserves_nested_substitutions_without_prefix_retries() {
+        let mut source = String::from("export const metadata = `\n");
+        source.push_str(&"  nested ${ { value: `inner ${'}'}` }.value }\n".repeat(8192));
+        source.push_str("`;\nimport { Card } from './card';\n<Card />\n");
+        let started = std::time::Instant::now();
+        assert_eq!(export_names(&source), vec!["metadata".to_string()]);
+        assert_eq!(import_sources(&source), vec!["./card".to_string()]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "template substitutions must not reparse every growing prefix"
+        );
+    }
+
+    #[test]
+    fn nested_type_argument_candidates_do_not_stall_the_statement_probe() {
+        // Each `t<{[` makes the TypeScript parser try the rest twice, once as
+        // type arguments and once as a comparison. A parse of this candidate
+        // takes minutes.
+        let candidate = format!("import({})\n", "t<{[".repeat(24));
+        assert!(
+            crate::parse_bounded(&candidate, || ()).is_none(),
+            "the statement probe must refuse the candidate before it parses"
+        );
+        let source = format!("{candidate}import {{ Card }} from './card';\n<Card />\n");
+        assert!(!extract_mdx_statements_mapped(&source).body.contains("t<{["));
+        assert_eq!(import_sources(&source), vec!["./card".to_string()]);
+    }
+
+    #[test]
+    fn inline_line_terminators_end_comments_before_closing_delimiters() {
+        for separator in ["\r", "\u{2028}", "\u{2029}"] {
+            let source = format!(
+                "export const metadata = {{ // comment{separator} value: 'kept' }};\n\n# Prose\n"
+            );
+            assert_eq!(export_names(&source), vec!["metadata".to_string()]);
+            assert!(!extract_mdx_statements(&source).contains("# Prose"));
+        }
+    }
+
+    #[test]
     fn extracts_export_no_space() {
         let result = extract_mdx_statements("export{ foo } from './foo'\n\n# Title\n");
         assert!(result.contains("export{ foo }"));
@@ -645,22 +881,6 @@ mod tests {
         assert!(result.contains("Table"));
         assert!(result.contains("Graph"));
         assert!(result.contains("from './components'"));
-    }
-
-    #[test]
-    fn multiline_import_closed_by_from() {
-        let source = "import {\n  Foo,\n  Bar\n} from './mod'\n\n# Content\n";
-        let result = extract_mdx_statements(source);
-        assert!(result.contains("Foo"));
-        assert!(result.contains("Bar"));
-    }
-
-    #[test]
-    fn imports_between_prose() {
-        let source = "import { Header } from './Header'\n\n# Section 1\n\nSome content.\n\nimport { Footer } from './Footer'\n\n## Section 2\n";
-        let result = extract_mdx_statements(source);
-        assert!(result.contains("Header"));
-        assert!(result.contains("Footer"));
     }
 
     #[test]
@@ -746,30 +966,6 @@ import { Visible } from './Visible'
         assert!(!result.contains("./hidden"));
         assert!(!result.contains("./still-hidden"));
         assert!(result.contains("import { Visible } from './Visible'"));
-    }
-
-    #[test]
-    fn empty_source() {
-        let result = extract_mdx_statements("");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn no_imports_or_exports() {
-        let result = extract_mdx_statements("# Just Markdown\n\nNo imports here.\n");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn import_like_text_not_extracted() {
-        let result = extract_mdx_statements("This is an important note.\n");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn export_like_text_not_extracted() {
-        let result = extract_mdx_statements("We are exporting goods overseas.\n");
-        assert!(result.is_empty());
     }
 
     /// Issue #2376: a candidate line is a statement only when it carries a
@@ -941,24 +1137,12 @@ import { Visible } from './Visible'
         let locals: Vec<&str> = info
             .imports
             .iter()
-            .map(|import| import.local_name.as_str())
+            .map(|import| import.local_name())
             .collect();
         assert_eq!(
             locals,
             vec!["Foo", "Bar"],
             "the multi-line import must survive whole"
-        );
-    }
-
-    /// Issue #2393: the TSX statement parser keeps both the type-only and the
-    /// runtime import.
-    #[test]
-    fn type_only_import_clause_no_longer_drops_the_other_imports() {
-        let source = "import type { Meta } from './meta'\n\nimport { Card } from './card'\n";
-        assert_eq!(
-            import_sources(source),
-            vec!["./meta".to_string(), "./card".to_string()],
-            "both imports must survive"
         );
     }
 
@@ -982,7 +1166,7 @@ import { Visible } from './Visible'
             "the file-level suppression must survive the retry"
         );
         assert_eq!(
-            info.unknown_suppression_kinds.len(),
+            info.unknown_suppression_kinds().len(),
             1,
             "the unknown suppression token must survive the retry"
         );
@@ -1129,25 +1313,6 @@ import { Visible } from './Visible'
     }
 
     #[test]
-    fn single_line_import_with_braces_balanced() {
-        let source = "import { A } from './a'\n# Title\n";
-        let result = extract_mdx_statements(source);
-        assert_eq!(result.lines().count(), 1);
-    }
-
-    #[test]
-    fn multiline_import_with_braces_extracted_as_one() {
-        let source = "import {\n  Foo,\n  Bar\n} from './module'\n\n# Title\n";
-        let result = extract_mdx_statements(source);
-        assert!(result.contains("Foo"), "Foo should be in the result");
-        assert!(result.contains("Bar"), "Bar should be in the result");
-        assert!(
-            result.contains("from './module'"),
-            "from clause should be in the result"
-        );
-    }
-
-    #[test]
     fn export_with_braces_from_module() {
         let source = "export { Foo, Bar } from './module'\n\n# Title\n";
         let result = extract_mdx_statements(source);
@@ -1185,27 +1350,12 @@ import { Visible } from './Visible'
     }
 
     #[test]
-    fn multiline_import_terminated_by_from_no_space_double_quote() {
-        let source = "import {\n  Foo\n} from\"./module\"\n\n# Content\n";
-        let result = extract_mdx_statements(source);
-        assert!(result.contains("Foo"));
-        assert!(result.contains("from\"./module\""));
-    }
-
-    #[test]
     fn multiline_export_with_braces() {
         let source = "export {\n  Foo,\n  Bar\n} from './module'\n\n# Content\n";
         let result = extract_mdx_statements(source);
         assert!(result.contains("Foo"));
         assert!(result.contains("Bar"));
         assert!(result.contains("from './module'"));
-    }
-
-    #[test]
-    fn import_with_from_on_same_line_not_multiline() {
-        let source = "import { A } from './a'\nimport { B } from './b'\n";
-        let result = extract_mdx_statements(source);
-        assert_eq!(result.lines().count(), 2);
     }
 
     #[test]

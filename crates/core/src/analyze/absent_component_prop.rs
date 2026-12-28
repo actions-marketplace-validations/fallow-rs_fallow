@@ -7,10 +7,12 @@ use crate::graph::{
 };
 use crate::resolve::{ResolvedImport, ResolvedModule};
 use crate::results::{AbsentComponentProp, ComponentPropCallSite};
+use crate::suppress::Rule;
 use fallow_types::extract::{
     ComponentFramework, ComponentPropDeclaration, ComponentReference, ExportName, ImportedName,
     ModuleInfo, angular_template_member_names,
 };
+use fallow_types::sort_rows;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const EXPLANATION: &str = "Known reachable callers do not supply this optional prop. Review defaults and API intent before changing the component; static analysis does not prove runtime unreachability.";
@@ -31,13 +33,13 @@ struct Consumer<'a> {
 }
 
 /// Inputs to shared optional-input analysis.
-pub(super) struct AbsentPropInput<'a> {
-    pub graph: &'a ModuleGraph,
-    pub modules: &'a [ModuleInfo],
-    pub resolved_modules: &'a [ResolvedModule],
-    pub declared_deps: &'a FxHashSet<String>,
-    pub public_api_entry_points: &'a FxHashSet<FileId>,
-    pub line_offsets_by_file: &'a LineOffsetsMap<'a>,
+struct AbsentPropInput<'a> {
+    graph: &'a ModuleGraph,
+    modules: &'a [ModuleInfo],
+    resolved_modules: &'a [ResolvedModule],
+    declared_deps: &'a FxHashSet<String>,
+    public_api_entry_points: &'a FxHashSet<FileId>,
+    line_offsets_by_file: &'a LineOffsetsMap<'a>,
 }
 
 struct ContractIndex<'a> {
@@ -82,7 +84,7 @@ impl<'a> ContractIndex<'a> {
         }
         let mut selectors: FxHashMap<String, Vec<ComponentId>> = FxHashMap::default();
         for module in input.modules {
-            for selector in &module.angular_component_selectors {
+            for selector in module.angular_component_selectors() {
                 let candidates = identities
                     .get(&(module.file_id, selector.class_name.as_str()))
                     .cloned()
@@ -100,7 +102,7 @@ impl<'a> ContractIndex<'a> {
                         .extend(candidates.iter().cloned());
                 }
             }
-            for registration in &module.registered_custom_elements {
+            for registration in module.registered_custom_elements() {
                 let candidates = identities
                     .get(&(module.file_id, registration.class_local_name.as_str()))
                     .cloned()
@@ -162,7 +164,7 @@ impl<'a> ContractIndex<'a> {
                         })
                         .then(|| id.clone());
                 };
-                let name = match &import.info.imported_name {
+                let name = match import.info.imported_name() {
                     ImportedName::Default => "default",
                     ImportedName::Named(name) => name,
                     ImportedName::Namespace | ImportedName::SideEffect => return None,
@@ -175,7 +177,7 @@ impl<'a> ContractIndex<'a> {
                 member,
             } => {
                 let import = self.import(file, local, *span_start)?;
-                if import.info.imported_name != ImportedName::Namespace {
+                if import.info.imported_name() != ImportedName::Namespace {
                     return None;
                 }
                 self.import_binding(import, member, visited)
@@ -197,7 +199,7 @@ impl<'a> ContractIndex<'a> {
             .resolved_imports
             .iter()
             .filter(|import| {
-                import.info.local_name == local
+                import.info.local_name() == local
                     && (import.target.is_synthetic_auto_import()
                         || (import.info.span.start <= span && span < import.info.span.end))
             });
@@ -379,6 +381,18 @@ impl<'a> ContractIndex<'a> {
         }
     }
 
+    fn block_imported_svelte_surfaces(&self, file: FileId, blocked: &mut FxHashSet<ComponentId>) {
+        let mut surfaces = FxHashSet::default();
+        self.block_imported_surfaces(file, &mut surfaces);
+        blocked.extend(surfaces.into_iter().filter(|id| {
+            self.declarations.get(id).is_some_and(|props| {
+                props
+                    .iter()
+                    .any(|prop| prop.framework == ComponentFramework::Svelte)
+            })
+        }));
+    }
+
     fn block_reference(
         &self,
         file: FileId,
@@ -401,9 +415,9 @@ impl<'a> ContractIndex<'a> {
                             ComponentReference::NamespaceMember { member, .. } => {
                                 Some(member.as_str())
                             }
-                            _ => match &import.info.imported_name {
+                            _ => match import.info.imported_name() {
                                 ImportedName::Default => Some("default"),
-                                ImportedName::Named(name) => Some(name.as_str()),
+                                ImportedName::Named(name) => Some(name),
                                 _ => None,
                             },
                         };
@@ -461,7 +475,7 @@ impl<'a> ContractIndex<'a> {
             .any(|template| {
                 let mut edges = resolved.resolved_imports.iter().filter(|import| {
                     import.info.source == template.source
-                        && import.info.imported_name == ImportedName::SideEffect
+                        && import.info.imported_name() == ImportedName::SideEffect
                 });
                 let Some(edge) = edges.next() else {
                     return false;
@@ -480,19 +494,19 @@ impl<'a> ContractIndex<'a> {
 }
 
 /// Find optional inputs with a closed, known set of reachable static callers.
-pub(super) fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<AbsentComponentProp> {
+fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<AbsentComponentProp> {
     let index = ContractIndex::new(input);
     let mut blocked = FxHashSet::default();
     let mut consumers: FxHashMap<ComponentId, Vec<Consumer<'_>>> = FxHashMap::default();
     block_public_and_entries(&index, &mut blocked);
     for module in input.modules {
-        let Some(node) = input.graph.modules.get(module.file_id.0 as usize) else {
+        let Some(node) = input.graph.module(module.file_id) else {
             continue;
         };
         if !node.is_runtime_reachable() {
             continue;
         }
-        if module.parse_error_count > 0 || module.parse_panicked {
+        if module.parse_error_count > 0 || module.parse_panicked() {
             blocked.extend(index.declarations.keys().cloned());
         }
         let Some(facts) = &module.component_contracts else {
@@ -501,8 +515,21 @@ pub(super) fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<Ab
         for framework in &facts.incomplete_frameworks {
             index.block_framework(*framework, &mut blocked);
         }
-        if !facts.incomplete_frameworks.is_empty() {
+        // A DOM query, `innerHTML`, or an unsafe Lit directive marks only Lit as
+        // incomplete. Such a call can reach custom elements. The Lit block
+        // covers Lit elements. A Svelte component can compile to a custom
+        // element through `<svelte:options>`, so imported Svelte surfaces stay
+        // blocked. Such a call cannot supply props to other imported components.
+        if facts
+            .incomplete_frameworks
+            .iter()
+            .any(|framework| *framework != ComponentFramework::Lit)
+        {
             index.block_imported_surfaces(module.file_id, &mut blocked);
+        } else if !facts.incomplete_frameworks.is_empty() {
+            index.block_imported_svelte_surfaces(module.file_id, &mut blocked);
+        }
+        if !facts.incomplete_frameworks.is_empty() {
             index.block_framework(ComponentFramework::Lit, &mut blocked);
         }
         for escape in &facts.escapes {
@@ -516,7 +543,7 @@ pub(super) fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<Ab
         for export in &facts.exports {
             if let ComponentReference::Import { local, span_start } = &export.target
                 && let Some(import) = index.import(module.file_id, local, *span_start)
-                && import.info.imported_name == ImportedName::Namespace
+                && import.info.imported_name() == ImportedName::Namespace
                 && let Some(target) = import.target.internal_file_id()
             {
                 index.surface(target, &mut blocked);
@@ -554,7 +581,7 @@ pub(super) fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<Ab
     for resolved in input.resolved_modules {
         if !input
             .graph
-            .modules
+            .modules()
             .get(resolved.file_id.0 as usize)
             .is_some_and(|node| node.is_runtime_reachable())
         {
@@ -583,7 +610,7 @@ fn block_public_and_entries(index: &ContractIndex<'_>, blocked: &mut FxHashSet<C
             && index
                 .input
                 .graph
-                .modules
+                .modules()
                 .get(module.file_id.0 as usize)
                 .is_some_and(|node| node.is_entry_point())
         {
@@ -596,7 +623,7 @@ fn block_public_and_entries(index: &ContractIndex<'_>, blocked: &mut FxHashSet<C
                 }
             }
         }
-        for name in &module.angular_entry_component_refs {
+        for name in module.angular_entry_component_refs() {
             blocked.extend(
                 index
                     .declarations
@@ -605,7 +632,7 @@ fn block_public_and_entries(index: &ContractIndex<'_>, blocked: &mut FxHashSet<C
                     .cloned(),
             );
         }
-        if module.has_dynamic_component_render {
+        if module.has_dynamic_component_render() {
             index.block_framework(ComponentFramework::Angular, blocked);
         }
     }
@@ -621,7 +648,7 @@ fn emit_findings(
         if blocked.contains(id) {
             continue;
         }
-        let Some(node) = index.input.graph.modules.get(id.file.0 as usize) else {
+        let Some(node) = index.input.graph.module(id.file) else {
             continue;
         };
         if !node.is_runtime_reachable() {
@@ -666,7 +693,7 @@ fn emit_findings(
             let mut inspected_call_sites: Vec<_> = callers
                 .iter()
                 .filter_map(|caller| {
-                    let node = index.input.graph.modules.get(caller.file.0 as usize)?;
+                    let node = index.input.graph.module(caller.file)?;
                     let (line, col) = byte_offset_to_line_col(
                         index.input.line_offsets_by_file,
                         caller.file,
@@ -679,7 +706,7 @@ fn emit_findings(
                     })
                 })
                 .collect();
-            inspected_call_sites.sort_by(|a, b| {
+            sort_rows(&mut inspected_call_sites, |a, b| {
                 a.path
                     .cmp(&b.path)
                     .then(a.line.cmp(&b.line))
@@ -708,7 +735,7 @@ fn emit_findings(
             });
         }
     }
-    findings.sort_by(|a, b| {
+    sort_rows(&mut findings, |a, b| {
         a.path
             .cmp(&b.path)
             .then(a.line.cmp(&b.line))
@@ -730,4 +757,27 @@ fn framework_name(framework: ComponentFramework) -> &'static str {
         ComponentFramework::Lit => "lit",
         ComponentFramework::Ember => "ember",
     }
+}
+
+/// Run the rule when it is on for any path, and store the findings.
+pub(super) fn populate(input: &mut super::FrameworkSpecificFindingsInput<'_>) {
+    // The parse collects the contracts under the same predicate.
+    if !input.config.reads_component_contracts() {
+        return;
+    }
+    let findings = find_absent_component_props(&AbsentPropInput {
+        graph: input.graph,
+        modules: input.modules,
+        resolved_modules: input.resolved_modules,
+        declared_deps: input.declared_deps,
+        public_api_entry_points: input.public_api_entry_points,
+        line_offsets_by_file: input.line_offsets_by_file,
+    })
+    .into_iter()
+    .map(crate::results::AbsentComponentPropFinding::with_actions)
+    .collect();
+    input.results.absent_component_props =
+        super::retain_unsuppressed(input, findings, Rule::AbsentComponentProp, |finding| {
+            Some((finding.prop.path.as_path(), finding.prop.line))
+        });
 }

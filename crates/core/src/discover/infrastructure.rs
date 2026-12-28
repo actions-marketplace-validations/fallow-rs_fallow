@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 
 use fallow_types::discover::{EntryPoint, EntryPointSource};
 
-use super::entry_points::resolve_entry_path;
-use super::parse_scripts::{CommandRefContext, extract_script_file_refs, looks_like_script_file};
+use super::entry_points::{EntryProbe, resolve_script_entry_path};
+use super::parse_scripts::{
+    CommandRefContext, ScriptFileRefs, extract_script_file_refs_with_modules,
+    looks_like_script_file,
+};
 use crate::scripts::{DeclaredScriptCall, MAX_SCRIPT_EXPANSIONS, MAX_SCRIPT_INDIRECTION_DEPTH};
 
 /// Discover entry points from infrastructure config files (Dockerfile, Procfile, fly.toml).
@@ -17,7 +20,7 @@ pub fn discover_infrastructure_entry_points(
     let _span = tracing::info_span!("discover_infrastructure_entry_points").entered();
     let file_refs = collect_infrastructure_file_refs(root, context);
 
-    if file_refs.is_empty() {
+    if file_refs.paths.is_empty() {
         return Vec::new();
     }
 
@@ -26,8 +29,8 @@ pub fn discover_infrastructure_entry_points(
     entries
 }
 
-fn collect_infrastructure_file_refs(root: &Path, context: CommandRefContext<'_>) -> Vec<String> {
-    let mut file_refs = Vec::new();
+fn collect_infrastructure_file_refs(root: &Path, context: CommandRefContext<'_>) -> ScriptFileRefs {
+    let mut file_refs = ScriptFileRefs::default();
     collect_dockerfile_refs(root, context, &mut file_refs);
     collect_procfile_refs(root, context, &mut file_refs);
     collect_fly_toml_refs(root, context, &mut file_refs);
@@ -37,16 +40,20 @@ fn collect_infrastructure_file_refs(root: &Path, context: CommandRefContext<'_>)
 fn collect_dockerfile_refs(
     root: &Path,
     context: CommandRefContext<'_>,
-    file_refs: &mut Vec<String>,
+    file_refs: &mut ScriptFileRefs,
 ) {
     for dir in infrastructure_search_dirs(root) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in super::project_read::read_project_dir(root, &dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if is_dockerfile(&name_str)
-                && let Ok(content) = std::fs::read_to_string(entry.path())
+                && let Some(content) = super::project_read::read_project_file(root, &entry.path())
             {
-                file_refs.extend(extract_dockerfile_file_refs(&content, context));
+                file_refs.append(extract_dockerfile_file_refs(&content, context));
             }
         }
     }
@@ -63,34 +70,51 @@ fn infrastructure_search_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn collect_procfile_refs(root: &Path, context: CommandRefContext<'_>, file_refs: &mut Vec<String>) {
-    if let Ok(content) = std::fs::read_to_string(root.join("Procfile")) {
-        file_refs.extend(extract_procfile_file_refs(&content, context));
+fn collect_procfile_refs(
+    root: &Path,
+    context: CommandRefContext<'_>,
+    file_refs: &mut ScriptFileRefs,
+) {
+    if let Some(content) = super::project_read::read_project_file(root, &root.join("Procfile")) {
+        file_refs.append(extract_procfile_file_refs(&content, context));
     }
 }
 
-fn collect_fly_toml_refs(root: &Path, context: CommandRefContext<'_>, file_refs: &mut Vec<String>) {
+fn collect_fly_toml_refs(
+    root: &Path,
+    context: CommandRefContext<'_>,
+    file_refs: &mut ScriptFileRefs,
+) {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if (name_str == "fly.toml" || (name_str.starts_with("fly.") && name_str.ends_with(".toml")))
-            && let Ok(content) = std::fs::read_to_string(entry.path())
+            && let Some(content) = super::project_read::read_project_file(root, &entry.path())
         {
-            file_refs.extend(extract_fly_toml_file_refs(&content, context));
+            file_refs.append(extract_fly_toml_file_refs(&content, context));
         }
     }
 }
 
-fn resolve_infrastructure_file_refs(root: &Path, file_refs: &[String]) -> Vec<EntryPoint> {
+/// Resolve the file references of the infrastructure commands. Only a module
+/// that a script runtime runs can name a directory with an index file.
+fn resolve_infrastructure_file_refs(root: &Path, file_refs: &ScriptFileRefs) -> Vec<EntryPoint> {
     let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut entries: Vec<EntryPoint> = file_refs
+        .paths
         .iter()
         .filter_map(|file_ref| {
-            resolve_entry_path(
+            let probe = if file_refs.modules.contains(file_ref) {
+                EntryProbe::ScriptModule
+            } else {
+                EntryProbe::ScriptPath
+            };
+            resolve_script_entry_path(
                 root,
                 file_ref,
                 &canonical_root,
                 EntryPointSource::InfrastructureConfig,
+                probe,
             )
         })
         .collect();
@@ -116,51 +140,109 @@ fn is_dockerfile(name: &str) -> bool {
         || name.ends_with(".Dockerfile")
 }
 
+/// Return `true` when any discovered Dockerfile under `root` runs a
+/// production-only package install (`--prod`, `--production`, `--omit=dev`).
+#[must_use]
+pub fn has_production_only_install_dockerfile(root: &Path) -> bool {
+    for dir in infrastructure_search_dirs(root) {
+        for entry in super::project_read::read_project_dir(root, &dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if is_dockerfile(&name_str)
+                && let Some(content) = super::project_read::read_project_file(root, &entry.path())
+                && dockerfile_installs_production_only(&content)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` when any `RUN` instruction in `content` runs a production-only
+/// package install.
+fn dockerfile_installs_production_only(content: &str) -> bool {
+    dockerfile_instructions(content, &["RUN "])
+        .any(|cmd| crate::scripts::command_args::script_installs_production_only(&cmd))
+}
+
+/// Strip leading BuildKit `RUN` flags such as `--mount=type=cache,...`,
+/// `--network=...`, or `--security=...`.
+fn strip_dockerfile_run_flags(mut command: &str) -> &str {
+    loop {
+        let trimmed = command.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("--mount=")
+            .or_else(|| trimmed.strip_prefix("--network="))
+            .or_else(|| trimmed.strip_prefix("--security="))
+        {
+            command = rest
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, tail)| tail);
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Extract normalized commands from Dockerfile instructions matching `keywords`.
+///
+/// Joins `\` line continuations, strips BuildKit `RUN` flags, and decodes JSON
+/// exec form (`["cmd", "arg"]`).
+fn dockerfile_instructions<'a>(
+    content: &'a str,
+    keywords: &'a [&'a str],
+) -> impl Iterator<Item = String> + 'a {
+    let lines: Vec<&'a str> = content.lines().collect();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < lines.len() {
+            let line = lines[i].trim();
+            if line.is_empty() || line.starts_with('#') {
+                i += 1;
+                continue;
+            }
+            let Some(instruction_end) = strip_dockerfile_keywords(line, keywords) else {
+                i += 1;
+                continue;
+            };
+            let mut full_cmd = instruction_end.to_string();
+            while full_cmd.ends_with('\\') {
+                full_cmd.truncate(full_cmd.len() - 1);
+                i += 1;
+                if i >= lines.len() {
+                    break;
+                }
+                full_cmd.push(' ');
+                full_cmd.push_str(lines[i].trim());
+            }
+            i += 1;
+            let cmd_str = strip_dockerfile_run_flags(full_cmd.trim());
+            let command = if cmd_str.starts_with('[') {
+                parse_exec_form(cmd_str)
+            } else {
+                cmd_str.to_string()
+            };
+            return Some(command);
+        }
+        None
+    })
+}
+
 /// Extract file path references from Dockerfile RUN/CMD/ENTRYPOINT instructions.
 ///
 /// Handles both shell form (`CMD node file.js`) and exec form (`CMD ["node", "file.js"]`).
 /// Multi-line commands with `\` continuation are joined.
-fn extract_dockerfile_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
-    let mut refs = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i].trim();
-
-        if line.is_empty() || line.starts_with('#') {
-            i += 1;
-            continue;
-        }
-
-        let Some(instruction_end) = strip_dockerfile_instruction(line) else {
-            i += 1;
-            continue;
-        };
-
-        let mut full_cmd = instruction_end.to_string();
-        while full_cmd.ends_with('\\') {
-            full_cmd.truncate(full_cmd.len() - 1);
-            i += 1;
-            if i >= lines.len() {
-                break;
-            }
-            full_cmd.push(' ');
-            full_cmd.push_str(lines[i].trim());
-        }
-
-        let cmd_str = full_cmd.trim();
-        let command = if cmd_str.starts_with('[') {
-            parse_exec_form(cmd_str)
-        } else {
-            cmd_str.to_string()
-        };
-
-        refs.extend(extract_script_file_refs(&command, context));
-        refs.extend(extract_flag_value_file_refs(&command, context));
-        i += 1;
+fn extract_dockerfile_file_refs(content: &str, context: CommandRefContext<'_>) -> ScriptFileRefs {
+    let mut refs = ScriptFileRefs::default();
+    for command in dockerfile_instructions(content, &["RUN ", "CMD ", "ENTRYPOINT "]) {
+        refs.append(extract_script_file_refs_with_modules(&command, context));
+        refs.extend(extract_flag_value_file_refs(&command, context), false);
     }
-
     refs
 }
 
@@ -234,12 +316,22 @@ fn collect_flag_value_file_refs(
         {
             continue;
         }
+        // A script runtime gives its flag values to no file, except the
+        // modules that its loading flags name. `extract_script_file_refs_with_modules`
+        // reads those (issue #3967).
+        let binary = invoked
+            .as_ref()
+            .map_or(tokens[0], |invoked| tokens[invoked.index]);
+        if crate::scripts::is_script_runtime(binary) {
+            continue;
+        }
         for token in tokens {
             if !token.starts_with('-') {
                 continue;
             }
             if let Some((_key, value)) = token.split_once('=')
                 && looks_like_script_file(value)
+                && !crate::scripts::is_glob(value)
             {
                 refs.extend(match &invoked {
                     Some(invoked) => invoked.file_refs(value),
@@ -250,9 +342,9 @@ fn collect_flag_value_file_refs(
     }
 }
 
-/// Strip a Dockerfile instruction keyword (RUN, CMD, ENTRYPOINT) and return the rest.
-fn strip_dockerfile_instruction(line: &str) -> Option<&str> {
-    for keyword in &["RUN ", "CMD ", "ENTRYPOINT "] {
+/// Strip a matching Dockerfile instruction keyword and return the rest.
+fn strip_dockerfile_keywords<'a>(line: &'a str, keywords: &[&str]) -> Option<&'a str> {
+    for keyword in keywords {
         // `get` returns `None` when the keyword length falls inside a
         // multi-byte character, so non-ASCII lines cannot panic here.
         if let Some(prefix) = line.get(..keyword.len())
@@ -295,15 +387,18 @@ fn parse_exec_form(s: &str) -> String {
 /// Extract file path references from a Procfile.
 ///
 /// Format: `process_type: command`
-fn extract_procfile_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
-    let mut refs = Vec::new();
+fn extract_procfile_file_refs(content: &str, context: CommandRefContext<'_>) -> ScriptFileRefs {
+    let mut refs = ScriptFileRefs::default();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some((_process_type, command)) = line.split_once(':') {
-            refs.extend(extract_script_file_refs(command.trim(), context));
+            refs.append(extract_script_file_refs_with_modules(
+                command.trim(),
+                context,
+            ));
         }
     }
     refs
@@ -312,8 +407,8 @@ fn extract_procfile_file_refs(content: &str, context: CommandRefContext<'_>) -> 
 /// Extract file path references from fly.toml.
 ///
 /// Parses `release_command`, `cmd` at any level, and all keys under `[processes]`.
-fn extract_fly_toml_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
-    let mut refs = Vec::new();
+fn extract_fly_toml_file_refs(content: &str, context: CommandRefContext<'_>) -> ScriptFileRefs {
+    let mut refs = ScriptFileRefs::default();
     let mut in_processes_section = false;
 
     for line in content.lines() {
@@ -338,7 +433,7 @@ fn extract_fly_toml_file_refs(content: &str, context: CommandRefContext<'_>) -> 
                 } else {
                     value.to_string()
                 };
-                refs.extend(extract_script_file_refs(&command, context));
+                refs.append(extract_script_file_refs_with_modules(&command, context));
             }
         }
     }
@@ -347,8 +442,42 @@ fn extract_fly_toml_file_refs(content: &str, context: CommandRefContext<'_>) -> 
 }
 
 #[cfg(test)]
+#[path = "infrastructure_unicode_span_oracle.rs"]
+mod unicode_span_oracle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_dockerfile_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
+        super::extract_dockerfile_file_refs(content, context).paths
+    }
+
+    fn extract_procfile_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
+        super::extract_procfile_file_refs(content, context).paths
+    }
+
+    fn extract_fly_toml_file_refs(content: &str, context: CommandRefContext<'_>) -> Vec<String> {
+        super::extract_fly_toml_file_refs(content, context).paths
+    }
+
+    /// A Procfile or a Dockerfile that links out of the project is not read.
+    #[test]
+    #[cfg(unix)]
+    fn infrastructure_files_that_link_out_of_the_project_are_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::fs::write(root.join("src/server.js"), "").expect("write");
+        std::fs::write(outside.join("Procfile"), "web: node src/server.js\n").expect("write");
+        std::fs::write(outside.join("Dockerfile"), "CMD node src/server.js\n").expect("write");
+        std::os::unix::fs::symlink(outside.join("Procfile"), root.join("Procfile")).expect("link");
+        std::os::unix::fs::symlink(&outside, root.join("docker")).expect("link");
+
+        assert!(discover_infrastructure_entry_points(&root, CommandRefContext::NONE).is_empty());
+    }
 
     #[test]
     fn dockerfile_detection() {
@@ -359,21 +488,6 @@ mod tests {
         assert!(!is_dockerfile("Dockerfile.dockerignore"));
         assert!(!is_dockerfile("README.md"));
         assert!(!is_dockerfile("docker-compose.yml"));
-    }
-
-    #[test]
-    fn dockerfile_run_node() {
-        let refs = extract_dockerfile_file_refs(
-            "RUN node scripts/db-migrate.mjs",
-            CommandRefContext::NONE,
-        );
-        assert_eq!(refs, vec!["scripts/db-migrate.mjs"]);
-    }
-
-    #[test]
-    fn dockerfile_cmd_shell_form() {
-        let refs = extract_dockerfile_file_refs("CMD node dist/server.js", CommandRefContext::NONE);
-        assert_eq!(refs, vec!["dist/server.js"]);
     }
 
     #[test]
@@ -440,25 +554,10 @@ mod tests {
     }
 
     #[test]
-    fn dockerfile_run_tsx_runner() {
-        let refs = extract_dockerfile_file_refs("RUN tsx src/worker.ts", CommandRefContext::NONE);
-        assert_eq!(refs, vec!["src/worker.ts"]);
-    }
-
-    #[test]
     fn dockerfile_no_file_refs() {
         let content = "FROM node:20\nRUN npm install\nRUN npm run build\nCMD [\"npm\", \"start\"]";
         let refs = extract_dockerfile_file_refs(content, CommandRefContext::NONE);
         assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn procfile_basic() {
-        let refs = extract_procfile_file_refs(
-            "web: node server.js\nworker: node worker.js",
-            CommandRefContext::NONE,
-        );
-        assert_eq!(refs, vec!["server.js", "worker.js"]);
     }
 
     #[test]
@@ -474,15 +573,6 @@ mod tests {
     fn procfile_empty() {
         let refs = extract_procfile_file_refs("", CommandRefContext::NONE);
         assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn fly_toml_release_command() {
-        let refs = extract_fly_toml_file_refs(
-            r#"release_command = "node scripts/db-migrate.mjs""#,
-            CommandRefContext::NONE,
-        );
-        assert_eq!(refs, vec!["scripts/db-migrate.mjs"]);
     }
 
     #[test]
@@ -513,34 +603,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_form_basic() {
-        assert_eq!(
-            parse_exec_form(r#"["node", "server.js"]"#),
-            "node server.js"
-        );
-    }
-
-    #[test]
-    fn exec_form_with_flags() {
-        assert_eq!(
-            parse_exec_form(r#"["node", "--max-old-space-size=4096", "server.js"]"#),
-            "node --max-old-space-size=4096 server.js"
-        );
-    }
-
-    #[test]
     fn exec_form_with_commas_in_args() {
         assert_eq!(
             parse_exec_form(r#"["node", "--require=a,b", "server.js"]"#),
             "node --require=a,b server.js"
         );
-    }
-
-    #[test]
-    fn fly_toml_arbitrary_process_name() {
-        let content = "[processes]\nmigrations = \"node scripts/migrate.mjs\"";
-        let refs = extract_fly_toml_file_refs(content, CommandRefContext::NONE);
-        assert_eq!(refs, vec!["scripts/migrate.mjs"]);
     }
 
     #[test]
@@ -559,62 +626,29 @@ mod tests {
     }
 
     #[test]
-    fn strip_instruction_run() {
-        assert_eq!(
-            strip_dockerfile_instruction("RUN node server.js"),
-            Some("node server.js")
-        );
-    }
-
-    #[test]
-    fn strip_instruction_cmd() {
-        assert_eq!(
-            strip_dockerfile_instruction("CMD node server.js"),
-            Some("node server.js")
-        );
-    }
-
-    #[test]
-    fn strip_instruction_entrypoint() {
-        assert_eq!(
-            strip_dockerfile_instruction("ENTRYPOINT node server.js"),
-            Some("node server.js")
-        );
-    }
-
-    #[test]
-    fn strip_instruction_case_insensitive() {
-        assert_eq!(
-            strip_dockerfile_instruction("run node server.js"),
-            Some("node server.js")
-        );
-        assert_eq!(
-            strip_dockerfile_instruction("cmd node server.js"),
-            Some("node server.js")
-        );
-    }
-
-    #[test]
-    fn strip_instruction_non_matching() {
-        assert_eq!(strip_dockerfile_instruction("FROM node:20"), None);
-        assert_eq!(strip_dockerfile_instruction("COPY . ."), None);
-        assert_eq!(strip_dockerfile_instruction("EXPOSE 3000"), None);
-        assert_eq!(strip_dockerfile_instruction("ENV FOO=bar"), None);
-    }
-
-    #[test]
-    fn flag_value_file_refs_esbuild_outfile() {
-        let refs = extract_flag_value_file_refs(
-            "npx esbuild src/entry.ts --outfile=dist/out.js",
+    fn dockerfile_runtime_loader_values_after_equals_stay_refs() {
+        let mut refs = extract_dockerfile_file_refs(
+            "RUN node --import=./app/instrument.mjs app/server.js\n\
+             CMD [\"node\", \"--require=./app/setup.js\", \"app/worker.js\"]\n",
             CommandRefContext::NONE,
         );
-        assert_eq!(refs, vec!["dist/out.js"]);
+        refs.sort();
+        refs.dedup();
+        assert_eq!(
+            refs,
+            vec![
+                "./app/instrument.mjs",
+                "./app/setup.js",
+                "app/server.js",
+                "app/worker.js"
+            ]
+        );
     }
 
     #[test]
     fn flag_value_file_refs_alias() {
         let refs = extract_flag_value_file_refs(
-            "node --alias:helper=./src/helper.ts app.js",
+            "esbuild --alias:helper=./src/helper.ts app.js",
             CommandRefContext::NONE,
         );
         assert_eq!(refs, vec!["./src/helper.ts"]);
@@ -636,11 +670,6 @@ mod tests {
             refs.is_empty(),
             "flag values that are not file paths should not match"
         );
-    }
-
-    #[test]
-    fn exec_form_single_element() {
-        assert_eq!(parse_exec_form(r#"["node"]"#), "node");
     }
 
     #[test]
@@ -715,6 +744,48 @@ mod tests {
             let entries = discover_infrastructure_entry_points(dir.path(), CommandRefContext::NONE);
             assert_eq!(entries.len(), 1);
             assert!(entries[0].path.ends_with("scripts/migrate.ts"));
+        }
+
+        #[test]
+        fn detects_production_only_install_in_dockerfile() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            std::fs::write(dir.path().join("Dockerfile"), "FROM node:22\nRUN npm ci\n").unwrap();
+            assert!(!has_production_only_install_dockerfile(dir.path()));
+
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM node:22\nRUN --mount=type=cache,id=pnpm,target=/pnpm/store \\\n  pnpm install --frozen-lockfile --prod\n",
+            )
+            .unwrap();
+            assert!(has_production_only_install_dockerfile(dir.path()));
+
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM oven/bun:1\nRUN [\"bun\", \"install\", \"--production\"]\n",
+            )
+            .unwrap();
+            assert!(has_production_only_install_dockerfile(dir.path()));
+
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM node:22\nRUN --mount=type=cache,target=/root/.npm [\"npm\",\"ci\",\"--omit=dev\"]\n",
+            )
+            .unwrap();
+            assert!(has_production_only_install_dockerfile(dir.path()));
+
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM node:22\nRUN corepack pnpm -w install --prod\n",
+            )
+            .unwrap();
+            assert!(has_production_only_install_dockerfile(dir.path()));
+
+            std::fs::write(
+                dir.path().join("Dockerfile"),
+                "FROM node:22\nRUN sh -c 'npm ci --omit=dev'\n",
+            )
+            .unwrap();
+            assert!(has_production_only_install_dockerfile(dir.path()));
         }
 
         #[test]

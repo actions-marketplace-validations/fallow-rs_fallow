@@ -2,30 +2,24 @@
 
 use std::borrow::Cow;
 
-#[allow(clippy::wildcard_imports, reason = "many AST node variants used")]
 use oxc_ast::ast::*;
+use oxc_ast_visit::Visit;
 use rustc_hash::FxHashSet;
 
 use super::super::{ModuleInfoExtractor, SemanticFact};
+use super::unwrap_static_expr;
+use super::visit_source_paths::MAX_RECORDED_CHAIN_LINKS;
 use super::visit_source_paths::join_member_path;
 use crate::js_text::JsText;
 use crate::{FluentChainMemberAccessFact, FluentChainNewMemberAccessFact, MemberAccess};
-
-/// The most links a recorded receiver name holds (`a` plus 64 `.b`).
-///
-/// No real receiver path is this deep, and factory credit reads only the start
-/// of a path. Without a cap, each link of a long chain records the full name of
-/// its receiver, so the output grows with the square of the chain length. The
-/// builders return `None` past the cap, so every caller treats a deeper
-/// receiver as a name it cannot read: it records no member access and no
-/// binding key for it.
-pub(super) const MAX_RECORDED_CHAIN_LINKS: usize = 64;
 
 /// One link of a member chain name, recorded from the outermost link inward.
 enum ChainLink<'b> {
     Property(Cow<'b, str>),
     PrivateField(&'b str),
     Call,
+    /// An element of an array: `[0]` or `[i - 1]`, spelled `[]`.
+    Element,
 }
 
 /// The dotted name of a static member chain (`a.b.c`, `this.#dep`, `f().x`).
@@ -36,6 +30,94 @@ enum ChainLink<'b> {
 /// then takes seconds. The walk stops after `MAX_RECORDED_CHAIN_LINKS` links,
 /// so the cost of one call stays bounded.
 pub(super) fn static_member_object_name(expr: &Expression<'_>) -> Option<String> {
+    member_chain_name(expr, false)
+}
+
+/// The receiver name of a member access, as `static_member_object_name`
+/// gives it, but a method call with arguments is also a `()` link:
+/// `local.rotate()` for `local.rotate(1)`. A call with arguments gives a name
+/// only when its callee is a member, so `f(x)` gives no name. A chain such as
+/// `local.rotate(1).translate(1, 1)` then resolves through the declared
+/// return type of `rotate` (issue #4184). Use this name only to record a
+/// member access, not to bind a local.
+pub(super) fn call_receiver_name(expr: &Expression<'_>) -> Option<String> {
+    member_chain_name(expr, true)
+}
+
+/// The span of the root identifier of the receiver chain that
+/// [`call_receiver_name`] reads, through the same wrappers and links.
+pub(super) fn receiver_root_span(expr: &Expression<'_>) -> Option<oxc_span::Span> {
+    let mut current = expr;
+    loop {
+        crate::cost::walk_step();
+        current = match current {
+            Expression::Identifier(root) => return Some(root.span),
+            Expression::ParenthesizedExpression(wrapper) => &wrapper.expression,
+            Expression::TSAsExpression(wrapper) => &wrapper.expression,
+            Expression::TSTypeAssertion(wrapper) => &wrapper.expression,
+            Expression::TSSatisfiesExpression(wrapper) => &wrapper.expression,
+            Expression::TSNonNullExpression(wrapper) => &wrapper.expression,
+            Expression::StaticMemberExpression(member) => &member.object,
+            Expression::ComputedMemberExpression(member) => &member.object,
+            Expression::PrivateFieldExpression(member) => &member.object,
+            Expression::CallExpression(call) => &call.callee,
+            Expression::NewExpression(new_expr) => &new_expr.callee,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => &call.callee,
+                ChainElement::StaticMemberExpression(member) => &member.object,
+                ChainElement::ComputedMemberExpression(member) => &member.object,
+                _ => return None,
+            },
+            _ => return None,
+        };
+    }
+}
+
+/// `expr` is a method call on a member callee, plain (`p.rotate(1)`) or
+/// optional (`p?.rotate(1)`). `call_receiver_name` gives a `()` path for both.
+pub(super) fn is_member_call(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::CallExpression(call) => call.callee.is_member_expression(),
+        Expression::ChainExpression(chain) => matches!(
+            &chain.expression,
+            ChainElement::CallExpression(call) if call.callee.is_member_expression()
+        ),
+        _ => false,
+    }
+}
+
+/// Walk the arguments of the `new` expression at the root of a receiver
+/// chain. A visitor that records the receiver as one name and stops there
+/// still reads the arguments, for example `pages.other` in
+/// `new pages.Page(pages.other).go()`.
+pub(super) fn walk_receiver_new_arguments<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    receiver: &Expression<'a>,
+) {
+    let mut current = receiver;
+    loop {
+        current = match unwrap_static_expr(current) {
+            Expression::StaticMemberExpression(member) => &member.object,
+            Expression::ComputedMemberExpression(member) => &member.object,
+            Expression::CallExpression(call) => &call.callee,
+            Expression::NewExpression(new_expr) => {
+                for argument in &new_expr.arguments {
+                    visitor.visit_argument(argument);
+                }
+                return;
+            }
+            _ => return,
+        };
+    }
+}
+
+/// Build the name for `static_member_object_name` and
+/// `call_receiver_name`. With `allow_call_arguments`, a method call
+/// with arguments is a `()` link.
+fn member_chain_name(expr: &Expression<'_>, allow_call_arguments: bool) -> Option<String> {
+    let is_call_link = |call: &CallExpression<'_>| {
+        call.arguments.is_empty() || (allow_call_arguments && call.callee.is_member_expression())
+    };
     let mut links = Vec::new();
     let mut current = expr;
     let root = loop {
@@ -56,7 +138,7 @@ pub(super) fn static_member_object_name(expr: &Expression<'_>) -> Option<String>
                 current = &member.object;
             }
             Expression::ComputedMemberExpression(member) => {
-                links.push(ChainLink::Property(member.static_property_name()?.text()));
+                links.push(computed_link(member)?);
                 current = &member.object;
             }
             // `#`-private field receiver (`this.#dep`): oxc's `PrivateIdentifier.name`
@@ -67,21 +149,30 @@ pub(super) fn static_member_object_name(expr: &Expression<'_>) -> Option<String>
                 links.push(ChainLink::PrivateField(member.field.name.as_str()));
                 current = &member.object;
             }
-            Expression::CallExpression(call) if call.arguments.is_empty() => {
+            Expression::CallExpression(call) if is_call_link(call) => {
                 links.push(ChainLink::Call);
                 current = &call.callee;
             }
-            Expression::NewExpression(new_expr) => match &new_expr.callee {
-                Expression::Identifier(callee) => break callee.name.as_str(),
-                _ => return None,
-            },
+            Expression::NewExpression(new_expr) => {
+                let callee = unwrap_static_expr(&new_expr.callee);
+                match callee {
+                    Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
+                        current = callee;
+                    }
+                    _ => return None,
+                }
+            }
             Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::CallExpression(call) if call.arguments.is_empty() => {
+                ChainElement::CallExpression(call) if is_call_link(call) => {
                     links.push(ChainLink::Call);
                     current = &call.callee;
                 }
                 ChainElement::StaticMemberExpression(member) => {
                     links.push(ChainLink::Property(member.property.name.as_str().into()));
+                    current = &member.object;
+                }
+                ChainElement::ComputedMemberExpression(member) => {
+                    links.push(computed_link(member)?);
                     current = &member.object;
                 }
                 _ => return None,
@@ -101,9 +192,28 @@ pub(super) fn static_member_object_name(expr: &Expression<'_>) -> Option<String>
                 name.push_str(field);
             }
             ChainLink::Call => name.push_str("()"),
+            ChainLink::Element => name.push_str("[]"),
         }
     }
     Some(name)
+}
+
+/// The link of a computed member: a property for a static key (`a["b"]`),
+/// and an element for a numeric index (`a[0]`, `a[i - 1]`, `a[i++]`). The
+/// element link `[]` resolves through the `<field>[]` instance binding of an
+/// array field, so `month.days[0].getFirst()` reads `Day.getFirst`. A bare
+/// identifier key gives no name, because it can hold a string key that a
+/// later pass resolves (`holder[key].member`).
+fn computed_link<'b>(member: &'b ComputedMemberExpression<'_>) -> Option<ChainLink<'b>> {
+    match &member.expression {
+        Expression::NumericLiteral(_) | Expression::UpdateExpression(_) => Some(ChainLink::Element),
+        Expression::BinaryExpression(binary) if binary.operator.is_arithmetic() => {
+            Some(ChainLink::Element)
+        }
+        _ => member
+            .static_property_name()
+            .map(|name| ChainLink::Property(name.text())),
+    }
 }
 
 /// Flatten a JSX member-expression object to its dotted receiver spelling
@@ -242,6 +352,11 @@ impl ModuleInfoExtractor {
         let Some((root, first_method)) = root else {
             return;
         };
+        if let ChainRoot::Factory(object) = root
+            && self.static_call_root_is_shadowed(object)
+        {
+            return;
+        }
         let mut seen = FxHashSet::default();
         let steps = methods_outermost_first
             .iter()
@@ -363,7 +478,31 @@ mod tests {
     #[test]
     fn static_member_object_name_refuses_a_long_chain() {
         // A recursive walk overflows a test thread stack on a chain this long.
-        let links = ".b".repeat(300_000);
-        assert_eq!(method_statement_name(&format!("this.#a{links}.c;")), None);
+        let allocator = oxc_allocator::Allocator::default();
+        let builder = oxc_ast::builder::AstBuilder::new_fresh(&allocator);
+        let mut expr = Expression::new_private_field_expression(
+            oxc_span::Span::default(),
+            Expression::new_this_expression(oxc_span::Span::default(), &builder),
+            PrivateIdentifier::new(oxc_span::Span::default(), "a", &builder),
+            false,
+            &builder,
+        );
+        for _ in 0..300_000 {
+            expr = Expression::new_static_member_expression(
+                oxc_span::Span::default(),
+                expr,
+                IdentifierName::new(oxc_span::Span::default(), "b", &builder),
+                false,
+                &builder,
+            );
+        }
+        expr = Expression::new_static_member_expression(
+            oxc_span::Span::default(),
+            expr,
+            IdentifierName::new(oxc_span::Span::default(), "c", &builder),
+            false,
+            &builder,
+        );
+        assert_eq!(static_member_object_name(&expr), None);
     }
 }

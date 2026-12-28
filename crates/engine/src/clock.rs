@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 /// Environment override for the run's reference epoch, in unix seconds.
-pub const CLOCK_EPOCH_ENV: &str = "FALLOW_CLOCK_EPOCH";
+pub(crate) const CLOCK_EPOCH_ENV: &str = "FALLOW_CLOCK_EPOCH";
 
 /// Seconds in one day.
 const SECS_PER_DAY: u64 = 86_400;
@@ -23,7 +23,7 @@ const SECS_PER_DAY: u64 = 86_400;
 /// Where a run's reference epoch came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisClockSource {
-    /// Pinned by [`CLOCK_EPOCH_ENV`].
+    /// Pinned by `FALLOW_CLOCK_EPOCH`.
     Environment,
     /// HEAD's committer timestamp: identical for every run over one commit.
     HeadCommit,
@@ -42,7 +42,7 @@ impl AnalysisClock {
     /// Resolve the clock for `root`: the environment override first, then
     /// HEAD's committer timestamp, then the system wall clock.
     #[must_use]
-    pub fn for_repo(root: &Path) -> Self {
+    pub(crate) fn for_repo(root: &Path) -> Self {
         if let Some(epoch_secs) = env_epoch_secs() {
             return Self {
                 epoch_secs,
@@ -85,13 +85,13 @@ impl AnalysisClock {
 
     /// True when two runs over the same commit resolve the same epoch.
     #[must_use]
-    pub const fn is_reproducible(self) -> bool {
+    pub(crate) const fn is_reproducible(self) -> bool {
         !matches!(self.source, AnalysisClockSource::WallClock)
     }
 
     /// The epoch `days` days before the clock.
     #[must_use]
-    pub const fn minus_days(self, days: u64) -> u64 {
+    pub(crate) const fn minus_days(self, days: u64) -> u64 {
         self.epoch_secs
             .saturating_sub(days.saturating_mul(SECS_PER_DAY))
     }
@@ -100,14 +100,14 @@ impl AnalysisClock {
     /// day-of-month that the earlier month does not have clamps to its last
     /// day, so "1 month before March 31" is February 28 rather than March 3.
     #[must_use]
-    pub fn minus_months(self, months: u64) -> u64 {
+    pub(crate) fn minus_months(self, months: u64) -> u64 {
         self.shift_months(i64::try_from(months).unwrap_or(i64::MAX))
     }
 
     /// The epoch `years` years before the clock, in UTC. February 29 clamps to
     /// February 28 in a non-leap year.
     #[must_use]
-    pub fn minus_years(self, years: u64) -> u64 {
+    pub(crate) fn minus_years(self, years: u64) -> u64 {
         self.shift_months(
             i64::try_from(years)
                 .unwrap_or(i64::MAX / 12)
@@ -139,7 +139,15 @@ impl AnalysisClock {
 /// the same `--since 2025-06-01` covered a different span on two machines. UTC
 /// makes the window mean one thing everywhere.
 #[must_use]
-pub fn utc_midnight_epoch(iso_date: &str) -> Option<u64> {
+pub(crate) fn utc_midnight_epoch(iso_date: &str) -> Option<u64> {
+    let (year, month, day) = civil_date(iso_date)?;
+    u64::try_from(days_from_civil(year, month, day))
+        .ok()
+        .map(|days| days * SECS_PER_DAY)
+}
+
+/// The year, month and day of a `YYYY-MM-DD` date that the calendar has.
+fn civil_date(iso_date: &str) -> Option<(i64, i64, i64)> {
     let mut parts = iso_date.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
@@ -150,14 +158,28 @@ pub fn utc_midnight_epoch(iso_date: &str) -> Option<u64> {
     if day < 1 || day > days_in_month(year, month) {
         return None;
     }
-    u64::try_from(days_from_civil(year, month, day))
-        .ok()
-        .map(|days| days * SECS_PER_DAY)
+    Some((year, month, day))
+}
+
+/// Whether the calendar has this `YYYY-MM-DD` date. A date before 1970 is
+/// valid here, and it has no [`utc_midnight_epoch`].
+pub(crate) fn is_calendar_date(iso_date: &str) -> bool {
+    civil_date(iso_date).is_some()
+}
+
+/// Whether the text has the shape `YYYY-MM-DD`. The date can be invalid.
+pub(crate) fn is_iso_date(input: &str) -> bool {
+    input.len() == 10
+        && input.as_bytes().get(4) == Some(&b'-')
+        && input.as_bytes().get(7) == Some(&b'-')
+        && input[..4].bytes().all(|b| b.is_ascii_digit())
+        && input[5..7].bytes().all(|b| b.is_ascii_digit())
+        && input[8..10].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The UTC calendar date of a unix epoch, as `YYYY-MM-DD`.
 #[must_use]
-pub fn utc_date(epoch_secs: u64) -> String {
+pub(crate) fn utc_date(epoch_secs: u64) -> String {
     let days = i64::try_from(epoch_secs / SECS_PER_DAY).unwrap_or(0);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
@@ -165,7 +187,7 @@ pub fn utc_date(epoch_secs: u64) -> String {
 
 /// A unix epoch as an RFC 3339 UTC timestamp, `YYYY-MM-DDTHH:MM:SSZ`.
 #[must_use]
-pub fn utc_timestamp(epoch_secs: u64) -> String {
+pub(crate) fn utc_timestamp(epoch_secs: u64) -> String {
     let time_of_day = epoch_secs % SECS_PER_DAY;
     format!(
         "{}T{:02}:{:02}:{:02}Z",
@@ -192,7 +214,7 @@ fn env_epoch_secs() -> Option<u64> {
 }
 
 fn head_commit_epoch_secs(root: &Path) -> Option<u64> {
-    let output = crate::git_env::git_command()
+    let output = crate::git_env::git_command(root)
         .args(["log", "-1", "--format=%ct", "HEAD"])
         .current_dir(root)
         .stderr(Stdio::null())
@@ -265,8 +287,8 @@ const fn is_leap_year(year: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AnalysisClock, AnalysisClockSource, civil_from_days, days_from_civil, utc_date,
-        utc_midnight_epoch, utc_timestamp,
+        AnalysisClock, AnalysisClockSource, civil_from_days, days_from_civil, is_iso_date,
+        utc_date, utc_midnight_epoch, utc_timestamp,
     };
 
     /// 2026-09-07T12:00:00Z.
@@ -297,6 +319,25 @@ mod tests {
         assert_eq!(utc_midnight_epoch("2025-13-01"), None);
         assert_eq!(utc_midnight_epoch("2025-06"), None);
         assert_eq!(utc_midnight_epoch("2025-06-01-01"), None);
+    }
+
+    #[test]
+    fn iso_date_valid() {
+        assert!(is_iso_date("2025-06-01"));
+        assert!(is_iso_date("2025-12-31"));
+    }
+
+    #[test]
+    fn iso_date_with_time_rejected() {
+        assert!(!is_iso_date("2025-06-01T00:00:00"));
+    }
+
+    #[test]
+    fn iso_date_invalid() {
+        assert!(!is_iso_date("6months"));
+        assert!(!is_iso_date("2025"));
+        assert!(!is_iso_date("not-a-date"));
+        assert!(!is_iso_date("abcd-ef-gh"));
     }
 
     #[test]

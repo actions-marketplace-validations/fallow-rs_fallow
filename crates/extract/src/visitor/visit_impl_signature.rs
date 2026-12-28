@@ -3,7 +3,37 @@
 use super::visit_helpers::*;
 use super::*;
 use crate::js_text::JsText;
+use crate::visitor::{PendingTypedDestructure, VisitorFlags, WalkOrderClass};
 use crate::{SemanticFact, TypeAliasSurfaceTargetFact};
+
+use super::type_flow::TypeFlow;
+
+/// A local in a class method that holds the result of a `this.<name>()` call,
+/// such as `table` in `const table = this.find()`. The extractor keeps the
+/// locals of one name in declaration order, the outer local first.
+#[derive(Debug, Clone)]
+pub(in crate::visitor) struct ThisResultLocal {
+    /// The `scoped_direct_object_binding_roots` frame that declares the local.
+    /// A binding with the same name in a deeper frame hides the local.
+    frame: usize,
+    /// `this.find()` when a base class declares the method (issue #4183).
+    /// `None` when the class itself declares the return type (issue #4033).
+    inherited_source: Option<String>,
+    /// The deeper frame that binds the same name to a class of its own. A read
+    /// in that frame resolves through the class binding, not through the local.
+    rebound_frame: Option<usize>,
+    /// The deeper frames that hold a copy of an outer binding of the name,
+    /// such as the branch of an `instanceof` guard. A copy declares nothing.
+    forked_frames: Vec<usize>,
+}
+
+/// The visitor state that a method body replaces and its end restores.
+pub(super) struct MethodVisitState {
+    span: Option<Span>,
+    independent_this_depth: usize,
+    this_result_locals: FxHashMap<String, Vec<ThisResultLocal>>,
+    in_static_method: bool,
+}
 
 impl ModuleInfoExtractor {
     fn collect_type_alias_surface_targets(
@@ -172,21 +202,6 @@ impl ModuleInfoExtractor {
         self.member_accesses.extend(picked_members);
     }
 
-    fn remove_type_parameter_refs(
-        refs: &mut Vec<(String, Span)>,
-        type_parameters: Option<&TSTypeParameterDeclaration<'_>>,
-    ) {
-        let Some(type_parameters) = type_parameters else {
-            return;
-        };
-        refs.retain(|(name, _)| {
-            !type_parameters
-                .params
-                .iter()
-                .any(|parameter| parameter.name.name == name.as_str())
-        });
-    }
-
     pub(super) fn record_local_type_declaration(&mut self, name: &str, span: Span) {
         self.local_type_declarations.push(LocalTypeDeclaration {
             name: name.to_string(),
@@ -221,11 +236,7 @@ impl ModuleInfoExtractor {
 
     /// Record the types of a `satisfies` clause on a module-level binding.
     /// These types are in use, but they do not form the type of the binding.
-    pub(super) fn record_local_satisfies_refs(
-        &mut self,
-        owner_name: &str,
-        refs: Vec<(String, Span)>,
-    ) {
+    fn record_local_satisfies_refs(&mut self, owner_name: &str, refs: Vec<(String, Span)>) {
         self.push_local_signature_refs(owner_name, refs, true);
     }
 
@@ -269,64 +280,51 @@ impl ModuleInfoExtractor {
         collector.refs
     }
 
-    pub(super) fn collect_function_signature_refs(function: &Function<'_>) -> Vec<(String, Span)> {
-        let mut collector = SignatureTypeCollector::default();
-        if let Some(type_parameters) = function.type_parameters.as_deref() {
-            collector.visit_ts_type_parameter_declaration(type_parameters);
-        }
-        if let Some(this_param) = function.this_param.as_deref() {
-            collector.visit_ts_this_parameter(this_param);
-        }
-        for param in &function.params.items {
-            if let Some(annotation) = param.type_annotation.as_deref() {
-                collector.visit_ts_type_annotation(annotation);
+    /// Record the type flow of a module-level variable. A variable without a
+    /// type annotation gets the whole type flow of its initializer, with its
+    /// held names and the flow of each static property path. A function
+    /// initializer also gives the flow of its return type under `name()`.
+    pub(super) fn record_module_variable_signature_refs(
+        &mut self,
+        declarator: &VariableDeclarator<'_>,
+    ) {
+        let satisfies_refs = Self::collect_variable_satisfies_refs(declarator);
+        if let (BindingPattern::BindingIdentifier(id), None, Some(init)) = (
+            &declarator.id,
+            declarator.type_annotation.as_deref(),
+            &declarator.init,
+        ) {
+            let parts = match Self::strip_satisfies_clauses(init).without_parentheses() {
+                Expression::ArrowFunctionExpression(arrow) => Some(TypeFlow::of_arrow_parts(arrow)),
+                Expression::FunctionExpression(function) => {
+                    Some(TypeFlow::of_function_parts(function))
+                }
+                _ => None,
+            };
+            if let Some((whole, returned)) = parts {
+                self.record_type_flow(&id.name, whole);
+                self.record_type_flow(
+                    &format!("{}{}", id.name, super::type_flow::CALL_RESULT_SUFFIX),
+                    returned,
+                );
+            } else {
+                self.record_type_flow(&id.name, TypeFlow::of_initializer(init));
             }
+            self.record_local_satisfies_refs(&id.name, satisfies_refs);
+            return;
         }
-        if let Some(rest) = function.params.rest.as_deref()
-            && let Some(annotation) = rest.type_annotation.as_deref()
-        {
-            collector.visit_ts_type_annotation(annotation);
+        let refs = Self::collect_annotated_variable_signature_refs(declarator);
+        for id in declarator.id.get_binding_identifiers() {
+            self.record_local_signature_refs(&id.name, refs.clone());
+            self.record_local_satisfies_refs(&id.name, satisfies_refs.clone());
         }
-        if let Some(return_type) = function.return_type.as_deref() {
-            collector.visit_ts_type_annotation(return_type);
-        } else if let Some(body) = function.body.as_deref() {
-            collect_inferred_return_refs(body, &mut collector.refs);
-        }
-        Self::remove_type_parameter_refs(&mut collector.refs, function.type_parameters.as_deref());
-        collector.refs
     }
 
-    fn collect_arrow_signature_refs(arrow: &ArrowFunctionExpression<'_>) -> Vec<(String, Span)> {
-        let mut collector = SignatureTypeCollector::default();
-        if let Some(type_parameters) = arrow.type_parameters.as_deref() {
-            collector.visit_ts_type_parameter_declaration(type_parameters);
-        }
-        for param in &arrow.params.items {
-            if let Some(annotation) = param.type_annotation.as_deref() {
-                collector.visit_ts_type_annotation(annotation);
-            }
-        }
-        if let Some(rest) = arrow.params.rest.as_deref()
-            && let Some(annotation) = rest.type_annotation.as_deref()
-        {
-            collector.visit_ts_type_annotation(annotation);
-        }
-        if let Some(return_type) = arrow.return_type.as_deref() {
-            collector.visit_ts_type_annotation(return_type);
-        } else if let Some(expression) = arrow.get_expression() {
-            collect_returned_expression_refs(
-                expression,
-                &FxHashMap::default(),
-                &mut collector.refs,
-            );
-        } else if let Some(body) = arrow.get_function_body() {
-            collect_inferred_return_refs(body, &mut collector.refs);
-        }
-        Self::remove_type_parameter_refs(&mut collector.refs, arrow.type_parameters.as_deref());
-        collector.refs
-    }
-
-    pub(super) fn collect_variable_signature_refs(
+    /// The signature type references of a variable with a type annotation or
+    /// a destructuring pattern. The annotation sets the type. A function, a
+    /// call, `new` or a type assertion as the initializer adds the types of
+    /// its own signature, for example `memo(function C(p: Props) {})`.
+    fn collect_annotated_variable_signature_refs(
         declarator: &VariableDeclarator<'_>,
     ) -> Vec<(String, Span)> {
         let mut refs = Vec::new();
@@ -334,83 +332,24 @@ impl ModuleInfoExtractor {
             refs.extend(Self::collect_type_refs_from_annotation(annotation));
         }
         if let Some(init) = &declarator.init {
-            Self::collect_initializer_signature_refs(
-                Self::strip_satisfies_clauses(init),
-                &mut refs,
-            );
+            let init = Self::strip_satisfies_clauses(init);
+            let mut inner = init.without_parentheses();
+            while let Expression::TSNonNullExpression(non_null) = inner {
+                inner = non_null.expression.without_parentheses();
+            }
+            if matches!(
+                inner,
+                Expression::ArrowFunctionExpression(_)
+                    | Expression::FunctionExpression(_)
+                    | Expression::CallExpression(_)
+                    | Expression::NewExpression(_)
+                    | Expression::TSAsExpression(_)
+                    | Expression::TSTypeAssertion(_)
+            ) {
+                refs.extend(TypeFlow::of_module_expression(inner).refs);
+            }
         }
         refs
-    }
-
-    /// Collect the types that shape the inferred type of a variable
-    /// initializer. A type assertion sets the type directly. A call or `new`
-    /// wrapper takes its type from its type arguments and from the signature
-    /// of a function argument, for example `memo(function C(p: Props) {})`.
-    fn collect_initializer_signature_refs(init: &Expression<'_>, refs: &mut Vec<(String, Span)>) {
-        match init {
-            Expression::ParenthesizedExpression(parenthesized) => {
-                Self::collect_initializer_signature_refs(&parenthesized.expression, refs);
-            }
-            Expression::TSNonNullExpression(non_null) => {
-                Self::collect_initializer_signature_refs(&non_null.expression, refs);
-            }
-            Expression::TSAsExpression(assertion) => {
-                Self::collect_asserted_type_refs(&assertion.type_annotation, refs);
-            }
-            Expression::TSTypeAssertion(assertion) => {
-                Self::collect_asserted_type_refs(&assertion.type_annotation, refs);
-            }
-            Expression::ArrowFunctionExpression(arrow) => {
-                refs.extend(Self::collect_arrow_signature_refs(arrow));
-            }
-            Expression::FunctionExpression(function) => {
-                refs.extend(Self::collect_function_signature_refs(function));
-            }
-            Expression::CallExpression(call) => {
-                Self::collect_wrapper_call_signature_refs(
-                    call.type_arguments.as_deref(),
-                    &call.arguments,
-                    refs,
-                );
-            }
-            Expression::NewExpression(new_expression) => {
-                Self::collect_wrapper_call_signature_refs(
-                    new_expression.type_arguments.as_deref(),
-                    &new_expression.arguments,
-                    refs,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_asserted_type_refs(ty: &TSType<'_>, refs: &mut Vec<(String, Span)>) {
-        let mut collector = SignatureTypeCollector::default();
-        collector.visit_ts_type(ty);
-        refs.extend(collector.refs);
-    }
-
-    fn collect_wrapper_call_signature_refs(
-        type_arguments: Option<&TSTypeParameterInstantiation<'_>>,
-        arguments: &[Argument<'_>],
-        refs: &mut Vec<(String, Span)>,
-    ) {
-        if let Some(type_arguments) = type_arguments {
-            let mut collector = SignatureTypeCollector::default();
-            collector.visit_ts_type_parameter_instantiation(type_arguments);
-            refs.extend(collector.refs);
-        }
-        for argument in arguments {
-            match argument {
-                Argument::ArrowFunctionExpression(arrow) => {
-                    refs.extend(Self::collect_arrow_signature_refs(arrow));
-                }
-                Argument::FunctionExpression(function) => {
-                    refs.extend(Self::collect_function_signature_refs(function));
-                }
-                _ => {}
-            }
-        }
     }
 
     /// Return the value under any `satisfies` clauses and parentheses. A
@@ -426,9 +365,7 @@ impl ModuleInfoExtractor {
 
     /// Collect the types of the `satisfies` clauses on a variable initializer,
     /// for example `Provider` in `["a"] as const satisfies readonly Provider[]`.
-    pub(super) fn collect_variable_satisfies_refs(
-        declarator: &VariableDeclarator<'_>,
-    ) -> Vec<(String, Span)> {
+    fn collect_variable_satisfies_refs(declarator: &VariableDeclarator<'_>) -> Vec<(String, Span)> {
         let mut collector = SignatureTypeCollector::default();
         let mut current = declarator.init.as_ref();
         while let Some(expression) = current {
@@ -474,8 +411,12 @@ impl ModuleInfoExtractor {
         }
     }
 
-    pub(super) fn collect_class_signature_refs(class: &Class<'_>) -> Vec<(String, Span)> {
+    /// The type flow of a class: its heritage, the signatures of its public
+    /// methods, and the type of each public property. A property without a
+    /// type annotation gets the type flow of its initializer.
+    pub(super) fn collect_class_type_flow(class: &Class<'_>) -> TypeFlow {
         let mut collector = SignatureTypeCollector::default();
+        let mut flow = TypeFlow::default();
         Self::collect_class_heritage_signature_refs(class, &mut collector);
         for element in &class.body.body {
             match element {
@@ -485,9 +426,9 @@ impl ModuleInfoExtractor {
                     {
                         continue;
                     }
-                    collector
-                        .refs
-                        .extend(Self::collect_function_signature_refs(&method.value));
+                    let method_flow = TypeFlow::of_function(&method.value);
+                    collector.refs.extend(method_flow.refs);
+                    flow.held.extend(method_flow.held);
                 }
                 ClassElement::PropertyDefinition(prop) => {
                     if matches!(prop.accessibility, Some(TSAccessibility::Private))
@@ -497,6 +438,10 @@ impl ModuleInfoExtractor {
                     }
                     if let Some(annotation) = prop.type_annotation.as_deref() {
                         collector.visit_ts_type_annotation(annotation);
+                    } else if let Some(value) = &prop.value {
+                        let value_flow = TypeFlow::of_module_expression(value);
+                        collector.refs.extend(value_flow.refs);
+                        flow.held.extend(value_flow.held);
                     }
                 }
                 ClassElement::AccessorProperty(prop) => {
@@ -515,8 +460,12 @@ impl ModuleInfoExtractor {
                 ClassElement::StaticBlock(_) => {}
             }
         }
-        Self::remove_type_parameter_refs(&mut collector.refs, class.type_parameters.as_deref());
-        collector.refs
+        super::type_flow::remove_type_parameter_refs(
+            &mut collector.refs,
+            class.type_parameters.as_deref(),
+        );
+        flow.refs = collector.refs;
+        flow
     }
 
     pub(super) fn collect_interface_signature_refs(
@@ -535,7 +484,10 @@ impl ModuleInfoExtractor {
             }
         }
         collector.visit_ts_interface_body(&iface.body);
-        Self::remove_type_parameter_refs(&mut collector.refs, iface.type_parameters.as_deref());
+        super::type_flow::remove_type_parameter_refs(
+            &mut collector.refs,
+            iface.type_parameters.as_deref(),
+        );
         collector.refs
     }
 
@@ -547,8 +499,344 @@ impl ModuleInfoExtractor {
             collector.visit_ts_type_parameter_declaration(type_parameters);
         }
         collector.visit_ts_type(&alias.type_annotation);
-        Self::remove_type_parameter_refs(&mut collector.refs, alias.type_parameters.as_deref());
+        super::type_flow::remove_type_parameter_refs(
+            &mut collector.refs,
+            alias.type_parameters.as_deref(),
+        );
         collector.refs
+    }
+
+    /// Record the class bindings that code can read before the declaration in
+    /// source order: the element type of each typed array field or parameter
+    /// property, and the `this` return binding of each method.
+    pub(super) fn preseed_class_bindings(&mut self, class: &Class<'_>) {
+        for element in &class.body.body {
+            if let ClassElement::PropertyDefinition(prop) = element {
+                if prop.r#static {
+                    continue;
+                }
+                let name = prop.key.static_name().map_or_else(
+                    || match &prop.key {
+                        PropertyKey::PrivateIdentifier(id) => Some(format!("#{}", id.name)),
+                        _ => None,
+                    },
+                    |name| Some(name.text().into_owned()),
+                );
+                if let Some(name) = name
+                    && let Some(annotation) = prop.type_annotation.as_deref()
+                    && let Some(element_type) =
+                        array_element_type_from_type(&annotation.type_annotation)
+                {
+                    self.iterable_element_types
+                        .insert(self.this_member_key(&name), element_type);
+                }
+                continue;
+            }
+            let ClassElement::MethodDefinition(method) = element else {
+                continue;
+            };
+            self.record_this_return_binding(method);
+            if method.kind != MethodDefinitionKind::Constructor {
+                continue;
+            }
+            for param in &method.value.params.items {
+                if param.accessibility.is_none() && !param.readonly {
+                    continue;
+                }
+                let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                    continue;
+                };
+                let Some(annotation) = param.type_annotation.as_deref() else {
+                    continue;
+                };
+                if let Some(element_type) =
+                    array_element_type_from_type(&annotation.type_annotation)
+                {
+                    self.iterable_element_types
+                        .insert(self.this_member_key(id.name.as_str()), element_type);
+                }
+            }
+        }
+    }
+
+    /// Prepare the visit of a method body. Set the method span, reset the
+    /// independent `this` depth, and start an empty set of `this` result
+    /// locals. Return the previous state, which the caller gives to
+    /// `exit_method_definition` after the walk.
+    pub(super) fn enter_method_definition(
+        &mut self,
+        method: &MethodDefinition<'_>,
+    ) -> MethodVisitState {
+        let in_static_method = self.flags.contains(VisitorFlags::IN_STATIC_METHOD);
+        self.flags = self
+            .flags
+            .with_value(VisitorFlags::IN_STATIC_METHOD, method.r#static);
+        MethodVisitState {
+            span: self.class_method_function_span.replace(method.value.span),
+            independent_this_depth: std::mem::replace(&mut self.independent_this_depth, 0),
+            this_result_locals: std::mem::take(&mut self.this_result_locals),
+            in_static_method,
+        }
+    }
+
+    /// Restore the state that `enter_method_definition` returned.
+    pub(super) fn exit_method_definition(&mut self, previous: MethodVisitState) {
+        self.class_method_function_span = previous.span;
+        self.independent_this_depth = previous.independent_this_depth;
+        self.this_result_locals = previous.this_result_locals;
+        self.flags = self
+            .flags
+            .with_value(VisitorFlags::IN_STATIC_METHOD, previous.in_static_method);
+    }
+
+    /// Record a `this` binding for an instance method or getter that declares
+    /// a named return type: `this.<name>()` for a method, `this.<name>` for a
+    /// getter. A chain such as `this.current()?.onDown?.()` inside the class
+    /// then credits `ReturnType.onDown` (issue #3960). The key is scoped to
+    /// the enclosing class, and only code of that class reaches `this`, so a
+    /// private or a `#`-private member also gives a binding. A static member
+    /// gives no binding. A return type that names a type parameter of the
+    /// method gives no binding, because that name has no meaning outside the
+    /// method. The class visit calls this for each method before it walks the
+    /// class body. Thus a local such as `const old = this.current()` resolves
+    /// also when the method comes after the call site (issue #4033).
+    fn record_this_return_binding(&mut self, method: &MethodDefinition<'_>) {
+        let call_suffix = match method.kind {
+            MethodDefinitionKind::Method => "()",
+            MethodDefinitionKind::Get => "",
+            _ => return,
+        };
+        if method.r#static || self.class_scope_stack.is_empty() {
+            return;
+        }
+        let Some(type_annotation) = method.value.return_type.as_deref() else {
+            return;
+        };
+        let name = match &method.key {
+            PropertyKey::PrivateIdentifier(id) => format!("#{}", id.name),
+            key => match key.static_name() {
+                Some(name) => name.text().into_owned(),
+                None => return,
+            },
+        };
+        let names_method_type_param = extract_type_annotation_name(type_annotation)
+            .zip(method.value.type_parameters.as_deref())
+            .is_some_and(|(type_name, params)| {
+                params
+                    .params
+                    .iter()
+                    .any(|param| param.name.name.as_str() == type_name)
+            });
+        if names_method_type_param {
+            return;
+        }
+        let key = self.this_member_key(&format!("{name}{call_suffix}"));
+        self.record_typed_binding(&key, type_annotation);
+    }
+
+    /// Bind a local to the declared return type of a method of the enclosing
+    /// class: `const old = this.current();` binds `old` to `Tool` when the
+    /// class declares `current(): Tool | undefined`. A later
+    /// `old?.deactivate?.()` then credits `Tool.deactivate`, as the direct
+    /// `this.current()?.deactivate?.()` does (issue #4033).
+    ///
+    /// Only a call directly on `this` gives a binding. The arguments do not
+    /// change the binding: `this.findBy(1)` binds to the return type of
+    /// `findBy`, as the direct `this.findBy(1)?.reset()` does (issue #4199).
+    /// A cast (`as`) and a call in a function with its own `this` give no
+    /// binding.
+    pub(super) fn record_this_method_result_alias(
+        &mut self,
+        declarator: &VariableDeclarator<'_>,
+        init: &Expression<'_>,
+    ) {
+        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+            return;
+        };
+        let frame = self.current_binding_frame();
+        // A declaration in the frame of the local replaces it. A declaration
+        // in a deeper frame is a shadow, which the frame roots record. The
+        // outer local stays for the reads after the deeper frame ends.
+        if let Some(locals) = self.this_result_locals.get_mut(id.name.as_str()) {
+            locals.retain(|local| local.frame < frame);
+        }
+        self.mark_factory_local_rebound(id.name.as_str(), init);
+        if self.class_scope_stack.is_empty() || self.independent_this_depth > 0 {
+            return;
+        }
+        let Some(name) = this_method_call_name(init) else {
+            return;
+        };
+        let key = self.this_member_key(&format!("{name}()"));
+        let inherited_source = match self.binding_target_names.get(&key) {
+            Some(BindingTarget::Class(type_name)) => {
+                let type_name = type_name.clone();
+                self.insert_class_binding_target(id.name.to_string(), type_name);
+                None
+            }
+            // The class does not declare a typed `name()`, so a base class
+            // can declare it (issue #4183). Keep the call spelling for the
+            // local, so the analysis resolves it through the inherited
+            // return type.
+            None => Some(format!("this.{name}()")),
+            Some(_) => return,
+        };
+        self.this_result_locals
+            .entry(id.name.to_string())
+            .or_default()
+            .push(ThisResultLocal {
+                frame,
+                inherited_source,
+                rebound_frame: None,
+                forked_frames: Vec::new(),
+            });
+    }
+
+    /// The index of the innermost `scoped_direct_object_binding_roots` frame.
+    fn current_binding_frame(&self) -> usize {
+        self.scoped_direct_object_binding_roots
+            .len()
+            .saturating_sub(1)
+    }
+
+    /// Whether a binding in a deeper frame hides the `this` result local
+    /// `root` (issue #4198). A parameter, a loop head, a `catch` parameter and
+    /// a block declaration with the same name hold another value. A deeper
+    /// frame that binds the name to a class of its own does not count.
+    pub(super) fn this_result_local_is_shadowed(&self, root: &str) -> bool {
+        let Some(shadow) = self.this_result_local_shadow_frame(root) else {
+            return false;
+        };
+        self.innermost_this_result_local(root)
+            .is_some_and(|local| local.rebound_frame != Some(shadow))
+    }
+
+    /// The innermost open `this` result local with the name `root`.
+    fn innermost_this_result_local(&self, root: &str) -> Option<&ThisResultLocal> {
+        self.this_result_locals
+            .get(root)
+            .and_then(|locals| locals.last())
+    }
+
+    /// The innermost frame that declares `root` above the frame of the `this`
+    /// result local `root`. A frame with a copy of an outer binding does not
+    /// declare the name.
+    fn this_result_local_shadow_frame(&self, root: &str) -> Option<usize> {
+        let local = self.innermost_this_result_local(root)?;
+        self.scoped_direct_object_binding_roots
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, roots)| roots.contains(root) && !local.forked_frames.contains(index))
+            .map(|(index, _)| index)
+            .filter(|&index| index > local.frame)
+    }
+
+    /// Whether `frame` takes a copy of the outer binding of `root` that the
+    /// frame `owner` declares. A copy declares nothing, so the function also
+    /// records it for a `this` result local with the name `root`.
+    pub(super) fn admit_direct_object_binding_fork(
+        &mut self,
+        root: &str,
+        frame: usize,
+        owner: Option<usize>,
+    ) -> bool {
+        if owner.is_some_and(|index| index >= frame) {
+            return false;
+        }
+        if let Some(local) = self
+            .this_result_locals
+            .get_mut(root)
+            .and_then(|locals| locals.last_mut())
+            && frame > local.frame
+            && !local.forked_frames.contains(&frame)
+        {
+            local.forked_frames.push(frame);
+        }
+        true
+    }
+
+    /// A local from a bare call such as `const seat = makeSeat()` can hold
+    /// a class that a same-file factory returns. The factory resolves after
+    /// the walk, so the shadow of a `this` result local counts as a class
+    /// binding of its own now. A callee that returns no class falls back to
+    /// the module-flat binding of the name.
+    fn mark_factory_local_rebound(&mut self, name: &str, init: &Expression<'_>) {
+        if !self.this_result_locals.contains_key(name) {
+            return;
+        }
+        let call = match init {
+            Expression::AwaitExpression(await_expr) => &await_expr.argument,
+            _ => init,
+        };
+        if self
+            .factory_call_callee_name(self.class_carrying_init(call))
+            .is_some()
+        {
+            self.mark_this_result_local_rebound(name);
+        }
+    }
+
+    /// Record that the shadow frame of the `this` result local `root` binds
+    /// the name to a class of its own.
+    pub(super) fn mark_this_result_local_rebound(&mut self, root: &str) {
+        let Some(shadow) = self.this_result_local_shadow_frame(root) else {
+            return;
+        };
+        if let Some(local) = self
+            .this_result_locals
+            .get_mut(root)
+            .and_then(|locals| locals.last_mut())
+        {
+            local.rebound_frame = Some(shadow);
+        }
+    }
+
+    /// Drop the `this` result locals of a closed frame, and the class
+    /// rebinding of a closed shadow frame. `depth` is the number of open
+    /// frames.
+    pub(super) fn close_this_result_local_frames(&mut self, depth: usize) {
+        if self.this_result_locals.is_empty() {
+            return;
+        }
+        self.this_result_locals.retain(|_, locals| {
+            locals.retain(|local| local.frame < depth);
+            for local in locals.iter_mut() {
+                if local.rebound_frame.is_some_and(|frame| frame >= depth) {
+                    local.rebound_frame = None;
+                }
+                local.forked_frames.retain(|&frame| frame < depth);
+            }
+            !locals.is_empty()
+        });
+    }
+
+    /// Record a read through a local that holds an inherited `this` method
+    /// result also on the call spelling: `table.setVip` gives
+    /// `this.find().setVip` for `const table = this.find()`. The analysis
+    /// then credits `setVip` on the return type that a base class declares
+    /// for `find()` (issue #4183).
+    pub(super) fn record_inherited_this_result_access(&mut self, object_name: &str, member: &str) {
+        let (root, rest) = object_name
+            .split_once('.')
+            .map_or((object_name, None), |(root, rest)| (root, Some(rest)));
+        // Any binding in a deeper frame holds another value, also a binding
+        // to a class of its own. Only the outer local reads the base class.
+        if self.this_result_local_shadow_frame(root).is_some() {
+            return;
+        }
+        let Some(source) = self
+            .innermost_this_result_local(root)
+            .and_then(|local| local.inherited_source.as_deref())
+        else {
+            return;
+        };
+        let source = match rest {
+            Some(rest) => format!("{source}.{rest}"),
+            None => source.to_string(),
+        };
+        let object = self.qualify_this_scope(&source);
+        self.push_receiver_member_access(object, member.to_string());
     }
 
     pub(super) fn record_typed_binding(
@@ -580,12 +868,17 @@ impl ModuleInfoExtractor {
         binding_name: &str,
         type_annotation: &TSTypeAnnotation<'_>,
     ) {
+        let store_properties = Self::store_return_type_properties(&type_annotation.type_annotation);
         for (property_path, type_name, origin) in
             super::super::helpers::extract_nested_type_bindings(type_annotation)
         {
-            if let Some(factory) = self.store_factory_for_type_name(&type_name) {
+            if let Some(factory) = store_properties
+                .get(&property_path)
+                .cloned()
+                .or_else(|| self.store_factory_for_type_name(&type_name))
+            {
                 self.insert_class_binding_target(
-                    format!("{binding_name}.{property_path}"),
+                    crate::visitor::join_dot(binding_name, &property_path),
                     factory,
                 );
                 continue;
@@ -593,12 +886,13 @@ impl ModuleInfoExtractor {
             let Some(resolved) = self.resolve_class_type_param(&type_name) else {
                 continue;
             };
+            let key = crate::visitor::join_dot(binding_name, &property_path);
             self.record_binding_class_proof(
-                &format!("{binding_name}.{property_path}"),
+                &key,
                 &resolved,
                 self.resolve_class_type_param_origin(&type_name, origin),
             );
-            self.insert_class_binding_target(format!("{binding_name}.{property_path}"), resolved);
+            self.insert_class_binding_target(key, resolved);
         }
     }
 
@@ -614,11 +908,17 @@ impl ModuleInfoExtractor {
         }
         if let TSType::TSTypeLiteral(type_lit) = &type_annotation.type_annotation {
             let properties = collect_object_type_property_types(&type_lit.members);
+            let store_properties =
+                Self::store_return_type_properties(&type_annotation.type_annotation);
             for (local, key) in bindings {
                 let Some(class_name) = properties.get(&key) else {
                     continue;
                 };
-                if let Some(factory) = self.store_factory_for_type_name(&class_name.name) {
+                if let Some(factory) = store_properties
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| self.store_factory_for_type_name(&class_name.name))
+                {
                     self.insert_class_binding_target(local.clone(), factory);
                     self.store_instance_locals.insert(local);
                     continue;
@@ -628,7 +928,7 @@ impl ModuleInfoExtractor {
                     .find(|(path, _, _)| path == &key)
                     .and_then(|(_, _, origin)| origin);
                 self.record_binding_class_proof(&local, &class_name.name, origin);
-                self.insert_class_binding_target_if_absent(local, class_name.name.clone());
+                self.insert_scoped_class_binding_target(local, class_name.name.clone());
             }
         } else if let Some(type_name) = extract_type_annotation_name(type_annotation) {
             for (local, key) in bindings {
@@ -650,150 +950,53 @@ impl ModuleInfoExtractor {
                         self.add_direct_binding_requirement(&local, reference, owner);
                     }
                 }
+                self.save_outer_class(&local);
+                let index = self.pending_typed_destructures.len();
+                self.walk_order_class_bindings
+                    .insert(local.clone(), WalkOrderClass::Destructure(index));
                 self.pending_typed_destructures
-                    .push((local, key, type_name.clone()));
+                    .push(PendingTypedDestructure {
+                        local,
+                        property_key: key,
+                        type_name: type_name.clone(),
+                        members: Vec::new(),
+                        whole: false,
+                    });
             }
         }
     }
 }
 
-/// A function-valued binding declared directly in a function body.
-#[derive(Clone, Copy)]
-enum LocalCallable<'b, 'a> {
-    Function(&'b Function<'a>),
-    Arrow(&'b ArrowFunctionExpression<'a>),
-}
-
-/// Collect type references that reach the inferred return type of a function
-/// without a return annotation. Only the returned values count: inline
-/// functions, `as` assertions, and local functions that a return statement
-/// names. Type annotations on other body values stay private, so a type that
-/// only annotates a local value keeps its unused finding.
-fn collect_inferred_return_refs(body: &FunctionBody<'_>, refs: &mut Vec<(String, Span)>) {
-    let locals = collect_local_callables(body);
-    let mut collector = ReturnedValueCollector {
-        locals: &locals,
-        refs,
+/// The method name of a call on `this`: `current` for `this.current()`,
+/// `this.current?.()` or `this.current(1)`, `#current` for `this.#current()`.
+/// The arguments do not change the name. Parentheses and a non-null assertion
+/// around the call are transparent. Any other expression, a cast included,
+/// gives `None`.
+fn this_method_call_name(init: &Expression<'_>) -> Option<String> {
+    let mut expr = init;
+    let call = loop {
+        match expr {
+            Expression::ParenthesizedExpression(wrapper) => expr = &wrapper.expression,
+            Expression::TSNonNullExpression(wrapper) => expr = &wrapper.expression,
+            Expression::CallExpression(call) => break call,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => break call,
+                _ => return None,
+            },
+            _ => return None,
+        }
     };
-    collector.visit_function_body(body);
-}
-
-fn collect_local_callables<'b, 'a>(
-    body: &'b FunctionBody<'a>,
-) -> FxHashMap<&'b str, LocalCallable<'b, 'a>> {
-    let mut locals = FxHashMap::default();
-    for statement in &body.statements {
-        match statement {
-            Statement::FunctionDeclaration(function) => {
-                if let Some(id) = function.id.as_ref() {
-                    locals.insert(id.name.as_str(), LocalCallable::Function(function));
-                }
-            }
-            Statement::VariableDeclaration(declaration) => {
-                for declarator in &declaration.declarations {
-                    let (BindingPattern::BindingIdentifier(id), Some(init)) =
-                        (&declarator.id, &declarator.init)
-                    else {
-                        continue;
-                    };
-                    let callable = match init.without_parentheses() {
-                        Expression::ArrowFunctionExpression(arrow) => LocalCallable::Arrow(arrow),
-                        Expression::FunctionExpression(function) => {
-                            LocalCallable::Function(function)
-                        }
-                        _ => continue,
-                    };
-                    locals.insert(id.name.as_str(), callable);
-                }
-            }
-            _ => {}
+    match &call.callee {
+        Expression::StaticMemberExpression(member)
+            if matches!(member.object, Expression::ThisExpression(_)) =>
+        {
+            Some(member.property.name.to_string())
         }
+        Expression::PrivateFieldExpression(member)
+            if matches!(member.object, Expression::ThisExpression(_)) =>
+        {
+            Some(format!("#{}", member.field.name))
+        }
+        _ => None,
     }
-    locals
-}
-
-fn collect_returned_expression_refs(
-    expression: &Expression<'_>,
-    locals: &FxHashMap<&str, LocalCallable<'_, '_>>,
-    refs: &mut Vec<(String, Span)>,
-) {
-    match expression {
-        Expression::ParenthesizedExpression(inner) => {
-            collect_returned_expression_refs(&inner.expression, locals, refs);
-        }
-        Expression::TSSatisfiesExpression(inner) => {
-            collect_returned_expression_refs(&inner.expression, locals, refs);
-        }
-        Expression::TSNonNullExpression(inner) => {
-            collect_returned_expression_refs(&inner.expression, locals, refs);
-        }
-        Expression::TSAsExpression(assertion) => {
-            let mut collector = SignatureTypeCollector::default();
-            collector.visit_ts_type(&assertion.type_annotation);
-            refs.extend(collector.refs);
-        }
-        Expression::ArrowFunctionExpression(arrow) => {
-            refs.extend(ModuleInfoExtractor::collect_arrow_signature_refs(arrow));
-        }
-        Expression::FunctionExpression(function) => {
-            refs.extend(ModuleInfoExtractor::collect_function_signature_refs(
-                function,
-            ));
-        }
-        Expression::Identifier(identifier) => match locals.get(identifier.name.as_str()) {
-            Some(LocalCallable::Function(function)) => {
-                refs.extend(ModuleInfoExtractor::collect_function_signature_refs(
-                    function,
-                ));
-            }
-            Some(LocalCallable::Arrow(arrow)) => {
-                refs.extend(ModuleInfoExtractor::collect_arrow_signature_refs(arrow));
-            }
-            None => {}
-        },
-        Expression::ObjectExpression(object) => {
-            for property in &object.properties {
-                if let ObjectPropertyKind::ObjectProperty(property) = property {
-                    collect_returned_expression_refs(&property.value, locals, refs);
-                }
-            }
-        }
-        Expression::ArrayExpression(array) => {
-            for element in &array.elements {
-                if let Some(element) = element.as_expression() {
-                    collect_returned_expression_refs(element, locals, refs);
-                }
-            }
-        }
-        Expression::ConditionalExpression(conditional) => {
-            collect_returned_expression_refs(&conditional.consequent, locals, refs);
-            collect_returned_expression_refs(&conditional.alternate, locals, refs);
-        }
-        Expression::LogicalExpression(logical) => {
-            collect_returned_expression_refs(&logical.left, locals, refs);
-            collect_returned_expression_refs(&logical.right, locals, refs);
-        }
-        _ => {}
-    }
-}
-
-/// Visit the return statements of one function body. Nested functions and
-/// classes own their return statements, so the walk does not enter them.
-struct ReturnedValueCollector<'r, 'b, 'a> {
-    locals: &'r FxHashMap<&'b str, LocalCallable<'b, 'a>>,
-    refs: &'r mut Vec<(String, Span)>,
-}
-
-impl<'a> Visit<'a> for ReturnedValueCollector<'_, '_, '_> {
-    fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
-        if let Some(argument) = &statement.argument {
-            collect_returned_expression_refs(argument, self.locals, self.refs);
-        }
-    }
-
-    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
-
-    fn visit_arrow_function_expression(&mut self, _arrow: &ArrowFunctionExpression<'a>) {}
-
-    fn visit_class(&mut self, _class: &Class<'a>) {}
 }

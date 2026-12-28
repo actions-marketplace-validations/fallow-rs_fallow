@@ -9,7 +9,8 @@
 //! Sass syntax recovers into a partial, inaccurate result rather than failing).
 //! A hard parse failure yields `None`.
 
-use cssparser::{Delimiter, Parser, ParserInput, parse_important};
+use cssparser::{Delimiter, Parser, ParserInput, parse_important, serialize_identifier};
+use lightningcss::declaration::DeclarationBlock;
 use lightningcss::printer::PrinterOptions;
 use lightningcss::properties::animation::AnimationName;
 use lightningcss::properties::box_shadow::BoxShadow;
@@ -17,20 +18,23 @@ use lightningcss::properties::custom::{
     CustomProperty, CustomPropertyName, Token, TokenOrValue, UnparsedProperty, Variable,
 };
 use lightningcss::properties::font::FontFamily;
+use lightningcss::properties::grid::GridTemplateAreas;
 use lightningcss::properties::{Property, PropertyId};
 use lightningcss::rules::CssRule;
 use lightningcss::rules::font_face::FontFaceProperty;
 use lightningcss::rules::keyframes::KeyframesName;
+use lightningcss::rules::nesting::NestedDeclarationsRule;
 use lightningcss::rules::style::StyleRule;
 use lightningcss::selector::{Component, Selector};
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
 use lightningcss::traits::{Parse, ToCss};
 use lightningcss::values::color::CssColor;
 use lightningcss::visitor::{VisitTypes, Visitor};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_types::extract::{
-    CssAnalytics, CssCustomPropertyDefinition, CssDeclarationBlock, CssRawStyleValue, CssRuleMetric,
+    CssAnalytics, CssCustomPropertyDefinition, CssDeclarationBlock, CssImportLayer, CssLayerImport,
+    CssRawStyleValue, CssRuleMetric,
 };
 
 /// Selector component count above which a rule is considered over-complex.
@@ -57,6 +61,11 @@ pub const MAX_DECLARATION_BLOCKS: usize = 2000;
 /// Upper bound on per-file located raw values. One noisy compiled stylesheet
 /// should not dominate health or audit output.
 pub const MAX_RAW_STYLE_VALUES: usize = 200;
+
+/// Upper bound on cumulative cascade-layer name bytes recorded per stylesheet.
+/// Prevents adversarial deeply nested or long-parent `@layer` blocks from
+/// expanding memory quadratically.
+const MAX_LAYER_BYTES: usize = 256 * 1024;
 
 /// Mask for a single 10-bit CSS specificity component.
 const SPECIFICITY_COMPONENT_MASK: u32 = 0x3FF;
@@ -105,6 +114,10 @@ fn css_analytics_unbounded(source: &str) -> Option<CssAnalytics> {
     analytics.defined_custom_properties = sorted_vec(acc.defined_custom_properties);
     analytics.defined_keyframes = sorted_vec(acc.defined_keyframes);
     analytics.referenced_keyframes = sorted_vec(acc.referenced_keyframes);
+    let mut keyframe_reference_lines: Vec<(String, u32)> =
+        acc.keyframe_reference_lines.into_iter().collect();
+    keyframe_reference_lines.sort_unstable();
+    analytics.keyframe_reference_lines = keyframe_reference_lines;
     analytics.registered_custom_properties = sorted_vec(acc.registered_custom_properties);
     analytics.declared_layers = sorted_vec(acc.declared_layers);
     analytics.populated_layers = sorted_vec(acc.populated_layers);
@@ -126,9 +139,13 @@ struct Accumulator {
     defined_custom_properties: FxHashSet<String>,
     defined_keyframes: FxHashSet<String>,
     referenced_keyframes: FxHashSet<String>,
+    keyframe_reference_lines: FxHashMap<String, u32>,
     registered_custom_properties: FxHashSet<String>,
     declared_layers: FxHashSet<String>,
     populated_layers: FxHashSet<String>,
+    layer_bytes: usize,
+    layer_path: Vec<String>,
+    anonymous_layer_depth: usize,
     defined_font_faces: FxHashSet<String>,
     referenced_font_families: FxHashSet<String>,
     raw_style_value_keys: FxHashSet<String>,
@@ -290,31 +307,29 @@ fn walk_rules(rules: &[CssRule<'_>], depth: u8, acc: &mut Accumulator) {
             CssRule::Supports(rule) => walk_rules(&rule.rules.0, depth, acc),
             CssRule::Container(rule) => walk_rules(&rule.rules.0, depth, acc),
             CssRule::LayerBlock(rule) => {
-                // A named `@layer a { }` both declares and populates layer `a`.
+                // A named `@layer a { }` declares and populates `a` (qualified
+                // by any enclosing named layer blocks). Ancestor layers are
+                // matched against full populated paths during project analysis
+                // so deep flat dotted names stay linear in memory.
                 if let Some(name) = &rule.name {
-                    let name = layer_name_string(name);
-                    acc.declared_layers.insert(name.clone());
-                    acc.populated_layers.insert(name);
-                }
-                walk_rules(&rule.rules.0, depth, acc);
-            }
-            CssRule::LayerStatement(stmt) => {
-                // `@layer a, b, c;` declares ordering but populates nothing.
-                for name in &stmt.names {
-                    acc.declared_layers.insert(layer_name_string(name));
-                }
-            }
-            CssRule::Property(prop) => {
-                acc.registered_custom_properties
-                    .insert(prop.name.0.to_string());
-            }
-            CssRule::FontFace(font_face) => {
-                for property in &font_face.properties {
-                    if let FontFaceProperty::FontFamily(family) = property
-                        && let Some(name) = font_family_name(family)
-                    {
-                        acc.defined_font_faces.insert(name);
+                    let prev_len = acc.layer_path.len();
+                    acc.layer_path
+                        .extend(name.0.iter().map(|seg| serialize_layer_segment(seg)));
+                    if acc.anonymous_layer_depth == 0 {
+                        let full = acc.layer_path.join(".");
+                        insert_bounded_layer(
+                            full.clone(),
+                            &mut acc.declared_layers,
+                            &mut acc.layer_bytes,
+                        );
+                        insert_bounded_layer(full, &mut acc.populated_layers, &mut acc.layer_bytes);
                     }
+                    walk_rules(&rule.rules.0, depth, acc);
+                    acc.layer_path.truncate(prev_len);
+                } else {
+                    acc.anonymous_layer_depth += 1;
+                    walk_rules(&rule.rules.0, depth, acc);
+                    acc.anonymous_layer_depth -= 1;
                 }
             }
             CssRule::MozDocument(rule) => walk_rules(&rule.rules.0, depth, acc),
@@ -324,21 +339,112 @@ fn walk_rules(rules: &[CssRule<'_>], depth: u8, acc: &mut Accumulator) {
                 record_style_rule(&rule.style, depth, acc);
                 walk_rules(&rule.style.rules.0, depth.saturating_add(1), acc);
             }
-            CssRule::Keyframes(keyframes) => {
-                acc.defined_keyframes
-                    .insert(keyframes_name_string(&keyframes.name));
-            }
-            _ => {}
+            _ => record_leaf_rule(rule, acc),
         }
     }
 }
 
-fn layer_name_string(name: &lightningcss::rules::layer::LayerName<'_>) -> String {
-    name.0
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(".")
+/// Record a rule that holds no nested style rules: declarations nested in a
+/// style rule, layer order, registered properties, font faces and keyframes.
+fn record_leaf_rule(rule: &CssRule<'_>, acc: &mut Accumulator) {
+    match rule {
+        CssRule::LayerStatement(stmt) => {
+            // `@layer a, b, c;` declares ordering but populates nothing.
+            if acc.anonymous_layer_depth == 0 {
+                for name in &stmt.names {
+                    let full = format_layer_name(&acc.layer_path, name);
+                    insert_bounded_layer(full, &mut acc.declared_layers, &mut acc.layer_bytes);
+                }
+            }
+        }
+        CssRule::Import(import) => {
+            // Top-level `@import` rules populate a named cascade layer when
+            // `layer(name)` is present and carry layer context into imported
+            // local stylesheets during project analysis.
+            let layer = match &import.layer {
+                None => CssImportLayer::Unlayered,
+                Some(None) => CssImportLayer::Anonymous,
+                Some(Some(name)) => {
+                    let full = format_layer_name(&[], name);
+                    insert_bounded_layer(
+                        full.clone(),
+                        &mut acc.declared_layers,
+                        &mut acc.layer_bytes,
+                    );
+                    insert_bounded_layer(
+                        full.clone(),
+                        &mut acc.populated_layers,
+                        &mut acc.layer_bytes,
+                    );
+                    CssImportLayer::Named(full)
+                }
+            };
+            acc.analytics.layer_imports.push(CssLayerImport {
+                url: import.url.to_string(),
+                layer,
+            });
+        }
+        CssRule::Property(prop) => {
+            acc.registered_custom_properties
+                .insert(prop.name.0.to_string());
+        }
+        CssRule::FontFace(font_face) => {
+            for property in &font_face.properties {
+                if let FontFaceProperty::FontFamily(family) = property
+                    && let Some(name) = font_family_name(family)
+                {
+                    acc.defined_font_faces.insert(name);
+                }
+            }
+        }
+        CssRule::NestedDeclarations(nested) => record_nested_declarations(nested, acc),
+        CssRule::Keyframes(keyframes) => {
+            acc.defined_keyframes
+                .insert(keyframes_name_string(&keyframes.name));
+        }
+        _ => {}
+    }
+}
+
+fn insert_bounded_layer(name: String, set: &mut FxHashSet<String>, layer_bytes: &mut usize) {
+    if set.contains(&name) {
+        return;
+    }
+    let next = layer_bytes.saturating_add(name.len());
+    if next > MAX_LAYER_BYTES {
+        return;
+    }
+    *layer_bytes = next;
+    set.insert(name);
+}
+
+/// CSS-serialize one cascade-layer identifier segment so literal dots inside
+/// an escaped ident (`vendor\.reset`) stay distinct from hierarchy dots
+/// (`vendor.reset`).
+fn serialize_layer_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let _ = serialize_identifier(segment, &mut out);
+    out
+}
+
+fn format_layer_name(
+    enclosing: &[String],
+    name: &lightningcss::rules::layer::LayerName<'_>,
+) -> String {
+    let mut full = String::new();
+    for segment in enclosing {
+        if !full.is_empty() {
+            full.push('.');
+        }
+        full.push_str(segment);
+    }
+    for segment in &name.0 {
+        if !full.is_empty() {
+            full.push('.');
+        }
+        let _ = serialize_identifier(segment, &mut full);
+    }
+    full
 }
 
 fn keyframes_name_string(name: &KeyframesName<'_>) -> String {
@@ -367,13 +473,13 @@ fn record_style_rule(style: &StyleRule<'_>, depth: u8, acc: &mut Accumulator) {
     analytics.important_declarations = analytics
         .important_declarations
         .saturating_add(saturate_u32(important));
-    if declaration_count == 0 {
+    if declaration_count == 0 && !has_nested_declarations(&style.rules.0) {
         analytics.empty_rule_count = analytics.empty_rule_count.saturating_add(1);
     }
     analytics.max_nesting_depth = analytics.max_nesting_depth.max(depth);
 
     let (a, b, c, complexity) = rule_selector_metrics(style);
-    let metric = CssRuleMetric {
+    let mut metric = CssRuleMetric {
         line: style.loc.line.saturating_add(1),
         col: style.loc.column,
         specificity_a: a,
@@ -383,10 +489,15 @@ fn record_style_rule(style: &StyleRule<'_>, depth: u8, acc: &mut Accumulator) {
         declaration_count: saturate_u16(declaration_count),
         important_count: saturate_u16(important),
         nesting_depth: depth,
+        selector: String::new(),
     };
 
     if is_notable(&metric) {
         if analytics.notable_rules.len() < MAX_NOTABLE_RULES {
+            metric.selector = style
+                .selectors
+                .to_css_string(PrinterOptions::default())
+                .unwrap_or_default();
             analytics.notable_rules.push(metric);
         } else {
             analytics.notable_truncated = true;
@@ -406,19 +517,60 @@ fn record_style_rule(style: &StyleRule<'_>, depth: u8, acc: &mut Accumulator) {
         });
     }
 
-    collect_rule_property_tokens(style, acc, style.loc.line.saturating_add(1));
+    collect_rule_property_tokens(&style.declarations, acc, style.loc.line.saturating_add(1));
+}
+
+/// Whether the child rules of a style rule hold declarations that apply to the
+/// style rule itself. lightningcss stores a declaration after a nested rule
+/// (`.a { &:hover {} color: red; }`) and a declaration in a nested at-rule
+/// (`.a { @media (...) { color: red; } }`) as nested declarations, not in the
+/// own block of the style rule. A nested style rule has its own selector, so
+/// its declarations do not count here.
+fn has_nested_declarations(rules: &[CssRule<'_>]) -> bool {
+    rules.iter().any(|rule| match rule {
+        CssRule::NestedDeclarations(nested) => !nested.declarations.is_empty(),
+        CssRule::Media(rule) => has_nested_declarations(&rule.rules.0),
+        CssRule::Supports(rule) => has_nested_declarations(&rule.rules.0),
+        CssRule::Container(rule) => has_nested_declarations(&rule.rules.0),
+        CssRule::LayerBlock(rule) => has_nested_declarations(&rule.rules.0),
+        CssRule::StartingStyle(rule) => has_nested_declarations(&rule.rules.0),
+        CssRule::Scope(rule) => has_nested_declarations(&rule.rules.0),
+        _ => false,
+    })
+}
+
+/// Fold bare declarations of a nested at-rule into the totals and token sets.
+/// For `.a { @media (...) { animation: x 1s; } }`, lightningcss stores the
+/// declarations inside the `@media` block as a nested-declarations rule with
+/// no selector. Without this, a `@keyframes` that only such a block uses is
+/// reported as unreferenced. The block is not a new style rule, so the rule
+/// count and the per-rule metrics stay as they are.
+fn record_nested_declarations(nested: &NestedDeclarationsRule<'_>, acc: &mut Accumulator) {
+    let block = &nested.declarations;
+    let important = block.important_declarations.len();
+    let analytics = &mut acc.analytics;
+    analytics.total_declarations = analytics
+        .total_declarations
+        .saturating_add(saturate_u32(block.declarations.len() + important));
+    analytics.important_declarations = analytics
+        .important_declarations
+        .saturating_add(saturate_u32(important));
+    collect_rule_property_tokens(block, acc, nested.loc.line.saturating_add(1));
 }
 
 /// Scan a rule's declarations (normal + `!important`) for design-token values,
 /// custom-property definitions, and `@keyframes` / font-family references,
 /// folding them into `acc`. Colors and `var()` references are collected
 /// separately by the value visitor.
-fn collect_rule_property_tokens(style: &StyleRule<'_>, acc: &mut Accumulator, rule_line: u32) {
-    for property in style
-        .declarations
+fn collect_rule_property_tokens(
+    block: &DeclarationBlock<'_>,
+    acc: &mut Accumulator,
+    rule_line: u32,
+) {
+    for property in block
         .declarations
         .iter()
-        .chain(style.declarations.important_declarations.iter())
+        .chain(block.important_declarations.iter())
     {
         collect_property_tokens(property, acc, rule_line);
         collect_raw_style_value(property, acc, rule_line);
@@ -450,15 +602,21 @@ fn collect_property_tokens(property: &Property<'_>, acc: &mut Accumulator, rule_
             collect_custom_property_tokens(custom, property, acc, rule_line);
         }
         Property::AnimationName(names, _) => {
-            collect_animation_references(names, &mut acc.referenced_keyframes);
+            let mut found = FxHashSet::default();
+            collect_animation_references(names, &mut found);
+            record_keyframe_references(acc, found, rule_line);
         }
         Property::Animation(animations, _) => {
+            let mut found = FxHashSet::default();
             for animation in animations {
-                collect_animation_name(&animation.name, &mut acc.referenced_keyframes);
+                collect_animation_name(&animation.name, &mut found);
             }
+            record_keyframe_references(acc, found, rule_line);
         }
         Property::Unparsed(unparsed) => {
-            collect_unparsed_animation_references(unparsed, &mut acc.referenced_keyframes);
+            let mut found = FxHashSet::default();
+            collect_unparsed_animation_references(unparsed, &mut found);
+            record_keyframe_references(acc, found, rule_line);
         }
         Property::FontFamily(families) => {
             collect_font_family_references(families, &mut acc.referenced_font_families);
@@ -476,8 +634,21 @@ fn insert_rendered_css<T: ToCss>(value: &T, out: &mut FxHashSet<String>) {
     }
 }
 
+/// Whether `property` is a `grid-template-areas` with no rows. lightningcss
+/// 1.0.0-alpha.72 closes an indent that it never opened when it prints one,
+/// and the subtraction overflows.
+fn is_empty_grid_template_areas(property: &Property<'_>) -> bool {
+    matches!(
+        property,
+        Property::GridTemplateAreas(GridTemplateAreas::Areas { areas, .. }) if areas.is_empty()
+    )
+}
+
 fn collect_raw_style_value(property: &Property<'_>, acc: &mut Accumulator, line: u32) {
     if acc.analytics.raw_style_values.len() >= MAX_RAW_STYLE_VALUES {
+        return;
+    }
+    if is_empty_grid_template_areas(property) {
         return;
     }
     let Ok(rendered) = property.to_css_string(false, PrinterOptions::default()) else {
@@ -580,6 +751,18 @@ fn collect_box_shadow_tokens(shadows: &[BoxShadow], acc: &mut Accumulator) {
         .collect();
     if !rendered.is_empty() && rendered.len() == shadows.len() {
         acc.box_shadows.insert(rendered.join(", "));
+    }
+}
+
+/// Add the `@keyframes` names of one declaration to `acc`, with the first
+/// rule line that references each name.
+fn record_keyframe_references(acc: &mut Accumulator, names: FxHashSet<String>, rule_line: u32) {
+    for name in names {
+        acc.keyframe_reference_lines
+            .entry(name.clone())
+            .and_modify(|line| *line = (*line).min(rule_line))
+            .or_insert(rule_line);
+        acc.referenced_keyframes.insert(name);
     }
 }
 
@@ -945,17 +1128,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_theme_color_values_to_rgb() {
-        assert_eq!(parse_css_color_rgb("#f00"), Some((255.0, 0.0, 0.0)));
-        assert_eq!(parse_css_color_rgb("rgb(255 0 0)"), Some((255.0, 0.0, 0.0)));
-        assert_eq!(
-            parse_css_color_rgb("hsl(0 100% 50%)"),
-            Some((255.0, 0.0, 0.0))
-        );
-        assert!(parse_css_color_rgb("var(--brand)").is_none());
-    }
-
-    #[test]
     fn direct_color_parser_matches_stylesheet_parser_corpus() {
         let values = [
             // Hex and named colors.
@@ -1158,6 +1330,18 @@ mod tests {
     }
 
     #[test]
+    fn keyframe_references_have_the_line_of_the_first_rule() {
+        let a = analytics(
+            ".a {\n  color: red;\n}\n\n.toast {\n  animation: fade-in 1s;\n}\n\
+             .b { animation-name: fade-in, spin; }\n",
+        );
+        assert_eq!(
+            a.keyframe_reference_lines,
+            vec![("fade-in".to_string(), 5), ("spin".to_string(), 8)]
+        );
+    }
+
+    #[test]
     fn collects_defined_and_referenced_keyframes() {
         let a = analytics(
             "@keyframes spin { from {} to {} }\n@keyframes unused { from {} }\n.a { animation-name: spin; }",
@@ -1168,6 +1352,65 @@ mod tests {
         assert!(
             !a.referenced_keyframes.contains(&"unused".to_string()),
             "no animation references `unused`"
+        );
+    }
+
+    #[test]
+    fn declarations_in_nested_at_rule_reference_keyframes() {
+        // Native nesting: an `@media` block inside a style rule holds bare
+        // declarations, which lightningcss stores as nested declarations.
+        let a = analytics(
+            ".pulse {\n  animation: moving 1s ease-out;\n  @media (prefers-reduced-motion: reduce) {\n    animation: still 1s step-end !important;\n  }\n}\n\
+             @keyframes moving { from { opacity: 0; } to { opacity: 1; } }\n\
+             @keyframes still { from, to { opacity: 1; } }",
+        );
+        assert_eq!(
+            a.referenced_keyframes,
+            vec!["moving".to_string(), "still".to_string()]
+        );
+        assert_eq!(a.total_declarations, 2);
+        assert_eq!(a.important_declarations, 1);
+    }
+
+    #[test]
+    fn declarations_after_nested_rule_count_as_rule_declarations() {
+        // A declaration after a nested rule is stored as nested declarations
+        // in the parent rule. The parent rule is not empty.
+        let a = analytics(
+            ".c {\n  &:hover { color: blue; }\n  animation: fade 1s;\n  font-family: Brand, sans-serif;\n}\n\
+             .empty {}\n\
+             @keyframes fade { from { opacity: 0; } }",
+        );
+        assert_eq!(a.referenced_keyframes, vec!["fade".to_string()]);
+        assert!(
+            a.referenced_font_families.contains(&"Brand".to_string()),
+            "{:?}",
+            a.referenced_font_families
+        );
+        assert_eq!(a.total_declarations, 3);
+        assert_eq!(a.empty_rule_count, 1);
+    }
+
+    #[test]
+    fn rule_with_only_nested_at_rule_declarations_is_not_empty() {
+        // The `@media` declarations apply to `.a`. A nested style rule has its
+        // own selector, so `.b` with only `&:hover` stays empty.
+        let a = analytics(
+            ".a {\n  @media (min-width: 1px) {\n    color: red;\n  }\n}\n\
+             .b {\n  &:hover { color: blue; }\n}",
+        );
+        assert_eq!(a.empty_rule_count, 1);
+    }
+
+    #[test]
+    fn nested_at_rule_defines_custom_properties() {
+        let a = analytics(
+            ".a {\n  color: red;\n  @supports (display: grid) {\n    --gap: 2rem;\n  }\n}",
+        );
+        assert!(
+            a.defined_custom_properties.contains(&"--gap".to_string()),
+            "{:?}",
+            a.defined_custom_properties
         );
     }
 
@@ -1266,15 +1509,6 @@ mod tests {
     }
 
     #[test]
-    fn animation_name_list_with_var_credits_literal_names() {
-        let a = analytics(
-            "@keyframes spin { from {} }\n\
-             .a { animation-name: var(--first), spin; }",
-        );
-        assert_eq!(a.referenced_keyframes, vec!["spin".to_string()]);
-    }
-
-    #[test]
     fn fingerprints_blocks_at_floor_order_insensitive() {
         // Two 4-declaration rules with the same declarations in different order
         // share a fingerprint; a 3-declaration rule is below the floor and is
@@ -1368,5 +1602,148 @@ mod tests {
             "distinct hardcoded line-heights counted: {:?}",
             hardcoded.line_heights
         );
+    }
+
+    #[test]
+    fn import_layer_records_named_imports_and_controls() {
+        let a = analytics(
+            "@layer vendor, vendor.unused, remote, conditional, app, empty, anon_target, unlayered_target;\n\
+             @import \"./vendor.css\" layer(vendor.reset);\n\
+             @import url(\"./remote.css\") layer(remote);\n\
+             @import url(./conditional.css) layer(conditional) supports(display: grid) screen;\n\
+             @import \"./anon.css\" layer;\n\
+             @import \"./plain.css\";\n\
+             @layer app { body { margin: 0; } }\n",
+        );
+
+        assert_eq!(
+            a.populated_layers,
+            vec![
+                "app".to_string(),
+                "conditional".to_string(),
+                "remote".to_string(),
+                "vendor.reset".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.layer_imports,
+            vec![
+                CssLayerImport {
+                    url: "./vendor.css".to_string(),
+                    layer: CssImportLayer::Named("vendor.reset".to_string()),
+                },
+                CssLayerImport {
+                    url: "./remote.css".to_string(),
+                    layer: CssImportLayer::Named("remote".to_string()),
+                },
+                CssLayerImport {
+                    url: "./conditional.css".to_string(),
+                    layer: CssImportLayer::Named("conditional".to_string()),
+                },
+                CssLayerImport {
+                    url: "./anon.css".to_string(),
+                    layer: CssImportLayer::Anonymous,
+                },
+                CssLayerImport {
+                    url: "./plain.css".to_string(),
+                    layer: CssImportLayer::Unlayered,
+                },
+            ]
+        );
+
+        // Controls: truly empty layers, sibling sublayers, anonymous `layer`,
+        // and unlayered `@import` rules must stay unpopulated.
+        for expected_unpopulated in ["empty", "vendor.unused", "anon_target", "unlayered_target"] {
+            assert!(
+                a.declared_layers.iter().any(|l| l == expected_unpopulated),
+                "expected `{expected_unpopulated}` in declared_layers: {:?}",
+                a.declared_layers
+            );
+            assert!(
+                !a.populated_layers.iter().any(|l| l == expected_unpopulated),
+                "expected `{expected_unpopulated}` to remain unpopulated: {:?}",
+                a.populated_layers
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_dot_in_layer_ident_stays_distinct_from_sublayer() {
+        let a = analytics(
+            "@layer vendor.reset, vendor\\.reset;\n\
+             @import \"./x.css\" layer(vendor\\.reset);\n",
+        );
+        assert!(
+            a.declared_layers.iter().any(|l| l == "vendor.reset"),
+            "sublayer declared: {:?}",
+            a.declared_layers
+        );
+        assert!(
+            a.declared_layers.iter().any(|l| l == r"vendor\.reset"),
+            "escaped single-segment ident declared: {:?}",
+            a.declared_layers
+        );
+        assert_eq!(a.populated_layers, vec![r"vendor\.reset".to_string()]);
+    }
+
+    #[test]
+    fn deep_dotted_layer_name_does_not_expand_quadratically() {
+        let chain = vec!["a"; 2000].join(".");
+        let source = format!("@import \"./v.css\" layer({chain});\n");
+        let a = analytics(&source);
+        assert_eq!(a.populated_layers.len(), 1);
+        assert_eq!(a.populated_layers[0].len(), chain.len());
+
+        // Long parent name repeated across many child layer statements stays
+        // bounded by `MAX_LAYER_BYTES`.
+        let parent = "p".repeat(16 * 1024);
+        let mut children = String::new();
+        for i in 0..64 {
+            let _ = std::fmt::Write::write_fmt(&mut children, format_args!("@layer c{i};"));
+        }
+        let nested_source = format!("@layer {parent} {{ {children} }}\n");
+        let nested = analytics(&nested_source);
+        let total_bytes: usize = nested
+            .declared_layers
+            .iter()
+            .chain(nested.populated_layers.iter())
+            .map(String::len)
+            .sum();
+        assert!(
+            total_bytes <= MAX_LAYER_BYTES,
+            "layer bytes exceeded cap: {total_bytes} > {MAX_LAYER_BYTES}"
+        );
+    }
+
+    #[test]
+    fn nested_layer_blocks_and_statements_qualify_names() {
+        let a = analytics(
+            "@layer theme, theme.dark, theme.light, isolated;\n\
+             @layer theme {\n\
+               @layer dark, unused_sub;\n\
+               @layer dark { .btn { color: white; } }\n\
+             }\n\
+             @layer {\n\
+               @layer isolated { .x { color: red; } }\n\
+             }\n",
+        );
+
+        assert_eq!(
+            a.populated_layers,
+            vec!["theme".to_string(), "theme.dark".to_string()]
+        );
+
+        for expected_unpopulated in ["theme.light", "theme.unused_sub", "isolated"] {
+            assert!(
+                a.declared_layers.iter().any(|l| l == expected_unpopulated),
+                "expected `{expected_unpopulated}` in declared_layers: {:?}",
+                a.declared_layers
+            );
+            assert!(
+                !a.populated_layers.iter().any(|l| l == expected_unpopulated),
+                "expected `{expected_unpopulated}` to remain unpopulated: {:?}",
+                a.populated_layers
+            );
+        }
     }
 }

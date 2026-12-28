@@ -19,7 +19,7 @@ import { releasedSkillNames } from "./released-skills.mjs";
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 
 /** The published release this branch evolves from. */
-const RELEASED_TAG = "v3.36.0";
+const RELEASED_TAG = "v4.1.0";
 
 const markdownFilesUnder = (root) =>
   readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
@@ -36,7 +36,7 @@ const dependabotUpdate = (config, ecosystem, directory) => {
     .find(
       (candidate) =>
         candidate.includes(`package-ecosystem: ${ecosystem}`) &&
-        candidate.includes(`directory: ${directory}`),
+        candidate.split("\n").some((line) => line.trim() === `directory: ${directory}`),
     );
   assert.ok(update, `missing Dependabot update for ${ecosystem} in ${directory}`);
   return update;
@@ -64,8 +64,11 @@ const markdownSection = (document, heading) => {
   return nextHeading === -1 ? remaining : remaining.slice(0, nextHeading);
 };
 
-const exportedNodeFunctions = (declarations) =>
-  [...declarations.matchAll(/^export function ([A-Za-z_$][\w$]*)\(/gmu)].map((match) => match[1]);
+const exportedNodeFunctions = (declarations) => [
+  ...new Set(
+    [...declarations.matchAll(/^export function ([A-Za-z_$][\w$]*)\(/gmu)].map((match) => match[1]),
+  ),
+];
 
 const missingDocumentedNodeFunctions = (declarations, readme) => {
   const section = markdownSection(readme, "Editors and integrations");
@@ -97,6 +100,16 @@ test("isolated publishers and the mutation runner receive dependency updates", (
     assert.match(update, /interval: weekly/u, directory);
     assert.match(update, /default-days: 7/u, directory);
   }
+});
+
+test("root Dependabot updates skip the typescript that the sidecar pins in lockstep", () => {
+  const config = readFileSync(".github/dependabot.yml", "utf8");
+  const update = dependabotUpdate(config, "npm", "/");
+  const ignoredDependencies = [...update.matchAll(/^\s+- dependency-name: ([^\s]+)$/gmu)].map(
+    (match) => match[1],
+  );
+
+  assert.ok(ignoredDependencies.includes("typescript"), update);
 });
 
 test("fuzz Dependabot updates stay scoped to its registry dependency", () => {
@@ -271,8 +284,14 @@ test("Fallow skills preserve exit status and avoid volatile plugin counts", () =
     "npm/fallow/skills/fallow",
     "npm/fallow/skills/fallow-setup",
   ].flatMap(markdownFilesUnder);
+  // The skill shows the installed hook handler, which hides the stderr of `cd`
+  // and not the stderr of Fallow. Rust and JSON escape the command the same way.
+  const installedHandler = readFileSync("crates/cli/src/setup_hooks.rs", "utf8").match(
+    /^const PROJECT_FALLOW_HANDLER_COMMAND: &str = "(.+)";$/mu,
+  )?.[1];
+  assert.ok(installedHandler, "setup_hooks.rs must define the installed handler");
   for (const path of skillPaths) {
-    const skill = readFileSync(path, "utf8");
+    const skill = readFileSync(path, "utf8").replaceAll(installedHandler, "");
     assert.doesNotMatch(
       skill,
       /\b\d+\s+(?:(?:auto-detecting|built-in)\s+)?(?:framework\s+)?plugins\b/iu,
@@ -307,9 +326,9 @@ test("Fallow skills preserve similar-code agent safety rules", () => {
   const releasedSkill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
   for (const required of [
     "compare semantically similar functions",
-    "find_similar_code",
-    "inspect_similar_code",
-    "paths:",
+    "similar_code",
+    'kind: "inspect"',
+    "files:",
     "fallow similar-code review",
     'completion.status: "complete"',
     "needs-human-review",
@@ -330,18 +349,14 @@ test("Fallow skills preserve similar-code agent safety rules", () => {
     const line = readFileSync(path, "utf8")
       .split("\n")
       .find(
-        (candidate) =>
-          candidate.includes("find_similar_code") &&
-          (candidate.includes("Scope") ||
-            candidate.includes("Supports") ||
-            candidate.includes("paths:")),
+        (candidate) => candidate.includes("similar_code") && candidate.includes('kind: "find"'),
       );
-    assert.ok(line, `${path} must document find_similar_code`);
-    assert.match(line, /(?:`paths`|paths:)/u, `${path} must use the live MCP paths parameter`);
+    assert.ok(line, `${path} must document similar_code`);
+    assert.match(line, /(?:`files`|files:)/u, `${path} must use the live MCP files parameter`);
     assert.doesNotMatch(
       line,
-      /find_similar_code[^.\n]*(?:`files`|files:)/u,
-      `${path} must not advertise the unknown MCP files parameter`,
+      /(?:`paths`|paths:)/u,
+      `${path} must not advertise the retired MCP paths parameter`,
     );
   }
 });
@@ -360,19 +375,15 @@ test("released Node reference follows the published declarations", () => {
 test("NAPI similar-code declarations and compile fixture stay precise", () => {
   const declarations = readFileSync("crates/napi/types/index.d.ts", "utf8");
   const fixture = readFileSync("crates/napi/tests/types/similar-code.compile.ts", "utf8");
-  const similarCodeSection = declarations.slice(
-    declarations.indexOf("export type SimilarCodeProvider"),
-    declarations.indexOf("export interface HealthFinding"),
-  );
-
-  assert.doesNotMatch(similarCodeSection, /Record<string, unknown>/u);
-  assert.match(similarCodeSection, /embedding_semantics_version: number/u);
-  assert.match(similarCodeSection, /completion: SimilarCodeCompletion/u);
+  assert.match(declarations, /SimilarCodeReport = Report<"similar-code">/u);
+  const contract = readFileSync("npm/fallow/types/output-contract.d.ts", "utf8");
+  assert.match(contract, /embedding_semantics_version: number/u);
+  assert.match(contract, /completion: SimilarCodeCompletion/u);
   assert.match(fixture, /generation\.embedding_semantics_version/u);
 });
 
 test("similar-code sidecar docs follow the canonical protocol versions", () => {
-  const manifest = readJson("crates/api/similar-code-protocol.json");
+  const manifest = readJson("crates/similar/similar-code-protocol.json");
   const readme = readFileSync("tools/similar-code-sidecar/README.md", "utf8");
 
   assert.match(readme, new RegExp(`Wire protocol v${manifest.wire_protocol_version}\\b`, "u"));
@@ -387,6 +398,44 @@ test("similar-code sidecar docs follow the canonical protocol versions", () => {
   );
 });
 
+// The sidecar is its own Cargo workspace, so the release profile of the root
+// manifest does not apply to it. Without symbol stripping, the Linux provider
+// exceeds the release size ceiling of the conformance job.
+test("similar-code sidecar strips symbols in its release build", () => {
+  const manifest = readFileSync("tools/similar-code-sidecar/Cargo.toml", "utf8");
+  const releaseProfile = manifest.match(/^\[profile\.release\]\n((?:(?!^\[).*\n?)*)/mu)?.[1];
+  assert.ok(releaseProfile, "the sidecar manifest has a [profile.release] section");
+  assert.match(releaseProfile, /^strip = "symbols"$/mu);
+});
+
+test("similar-code sidecar links Accelerate only on macOS", () => {
+  const manifest = readFileSync("tools/similar-code-sidecar/Cargo.toml", "utf8");
+  const sections = new Map();
+  let current = null;
+  for (const line of manifest.split(/\r?\n/u)) {
+    const header = /^\[(.+)\]\s*$/u.exec(line);
+    if (header) {
+      current = header[1];
+      sections.set(current, []);
+    } else if (current !== null) {
+      sections.get(current).push(line);
+    }
+  }
+  const body = (name) => (sections.get(name) ?? []).join("\n");
+  const macos = body(`target.'cfg(target_os = "macos")'.dependencies`);
+
+  // Only candle-core gets the feature: that is the measured configuration.
+  assert.match(
+    macos,
+    /^candle = \{ package = "candle-core", version = "=0\.11\.1", features = \["accelerate"\] \}$/mu,
+  );
+  assert.doesNotMatch(macos, /candle-nn|candle-transformers/u);
+  for (const [name, lines] of sections) {
+    if (name === `target.'cfg(target_os = "macos")'.dependencies`) continue;
+    assert.doesNotMatch(lines.join("\n"), /accelerate/u, `[${name}] must not enable accelerate`);
+  }
+});
+
 test("NAPI declarations have one canonical public source", () => {
   const packageJson = readJson("crates/napi/package.json");
   const entry = readFileSync("crates/napi/index.d.ts", "utf8");
@@ -396,11 +445,40 @@ test("NAPI declarations have one canonical public source", () => {
   assert.ok(packageJson.files.includes("types"));
   assert.equal(entry, 'export * from "./types/index";\n');
   assert.match(declarations, /export interface AnalysisOptions/u);
-  assert.match(declarations, /export function detectDeadCode/u);
+  assert.match(declarations, /export function analyze/u);
+});
+
+test("NAPI package publishes its ES module entry", () => {
+  const packageJson = readJson("crates/napi/package.json");
+
+  assert.equal(packageJson.exports["."].import, "./loader.mjs");
+  assert.ok(packageJson.files.includes("loader.mjs"));
+});
+
+test("NAPI package pins every fallow-owned dependency to its own version", () => {
+  const packageJson = readJson("crates/napi/package.json");
+  const napiLock = readJson("crates/napi/package-lock.json");
+  const owned = (name) => name.startsWith("@fallow-cli/") || name.startsWith("fallow-");
+
+  assert.equal(napiLock.version, packageJson.version, "NAPI lock version");
+  for (const [field, deps] of Object.entries({
+    "package.json": packageJson.optionalDependencies,
+    "package-lock.json root": napiLock.packages[""].optionalDependencies,
+  })) {
+    const ownedDeps = Object.entries(deps ?? {}).filter(([name]) => owned(name));
+    assert.ok(ownedDeps.length > 0, `${field} must list fallow-owned optional dependencies`);
+    for (const [name, version] of ownedDeps) {
+      assert.equal(version, packageJson.version, `${field} ${name}`);
+    }
+  }
 });
 
 test("published Node packages and Action smoke tests use Node 22", () => {
-  const packagePaths = ["npm/fallow/package.json", "crates/napi/package.json"];
+  const packagePaths = [
+    "npm/fallow/package.json",
+    "crates/napi/package.json",
+    "tools/instrument/package.json",
+  ];
 
   for (const path of packagePaths) {
     assert.equal(readJson(path).engines.node, ">=22", path);
@@ -419,12 +497,12 @@ test("published Node packages and Action smoke tests use Node 22", () => {
 
 test("root repository tooling declares its exact Node floor", () => {
   const rootPackage = readJson("package.json");
-  const rootLock = readJson("package-lock.json");
   const contributing = readFileSync("CONTRIBUTING.md", "utf8");
+  const bootstrap = readFileSync("scripts/bootstrap.mjs", "utf8");
 
-  assert.equal(rootPackage.engines.node, ">=22.12.0");
-  assert.equal(rootLock.packages[""].engines.node, ">=22.12.0");
-  assert.match(contributing, /Repository tooling requires Node\.js 22\.12\.0 or later\./);
+  assert.equal(rootPackage.engines.node, ">=22.13.0");
+  assert.match(bootstrap, /^export const MIN_NODE = "22\.13\.0";$/mu);
+  assert.match(contributing, /Repository tooling requires Node\.js 22\.13\.0 or later,/);
 });
 
 test("type-aware manifest keeps every runtime and package surface in parity", () => {
@@ -432,7 +510,7 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   const workspaceVersion = cargo.match(/^\[workspace\.package\]\nversion = "([^"]+)"/mu)?.[1];
   assert.ok(workspaceVersion, "Cargo.toml must declare workspace.package.version");
 
-  const manifest = readJson("crates/api/type-aware-protocol.json");
+  const manifest = readJson("crates/engine/type-aware-protocol.json");
   const sidecarPackage = readJson("tools/type-aware-sidecar/package.json");
   const sidecarLock = readJson("tools/type-aware-sidecar/package-lock.json");
   const generated = readFileSync("tools/type-aware-sidecar/src/generated-protocol.mjs", "utf8");
@@ -458,11 +536,21 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   ];
 
   assert.equal(manifest.schema_version, 1);
-  assert.equal(manifest.wire_protocol_version, 7);
+  // scripts/type-aware-protocol-contract.test.mjs ties this version to a hash
+  // of the wire contract, so a contract change must raise it.
+  assert.ok(
+    Number.isInteger(manifest.wire_protocol_version) && manifest.wire_protocol_version >= 8,
+  );
+  assert.equal(
+    JSON.parse(readFileSync("crates/type-aware/type-aware-protocol-contract.json", "utf8"))
+      .wire_protocol_version,
+    manifest.wire_protocol_version,
+  );
   assert.equal(manifest.semantic_schema_version, 3);
   assert.equal(manifest.analysis_operation, "semantic-queries");
   assert.equal(manifest.status_operation, "status");
   assert.equal(manifest.mutant_typecheck_operation, "mutant-typecheck");
+  assert.equal(manifest.call_evidence_operation, "call-evidence");
   assert.deepEqual(manifest.query_operations, [
     "symbol-use",
     "symbol-trace",
@@ -480,7 +568,10 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   assert.equal(defaultBackend.package, "typescript");
   assert.equal(sidecarPackage.dependencies.typescript, defaultBackend.version);
   for (const backend of optionalBackends) {
-    assert.equal(sidecarPackage.peerDependencies[backend.package], backend.version);
+    // npm excludes prerelease versions such as tsrs `0.20.1-ts7.1.0-beta` from
+    // every bounded range, so `*` is the one peer range that accepts any
+    // installed tsrs without a warning. The sidecar enforces the real range.
+    assert.equal(sidecarPackage.peerDependencies[backend.package], "*");
     assert.equal(sidecarPackage.peerDependenciesMeta[backend.package].optional, true);
     assert.equal(sidecarPackage.devDependencies[backend.package], backend.version);
     assert.equal(sidecarLock.packages[`node_modules/${backend.package}`].version, backend.version);
@@ -496,7 +587,7 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   assert.deepEqual(sidecarLock.packages[""].bin, sidecarPackage.bin);
   assert.ok(sidecarPackage.files.includes("fallow-type-aware.mjs"));
   assert.ok(sidecarPackage.files.includes("src"));
-  assert.match(generated, /Generated from crates\/api\/type-aware-protocol\.json/u);
+  assert.match(generated, /Generated from crates\/engine\/type-aware-protocol\.json/u);
   assert.match(vscodePackager, /cpSync\(join\(sourceRoot, "src"\)/u);
   for (const packageName of bundledBackends) {
     assert.match(vscodeTargets, new RegExp(packageName.replace("/", "\\/"), "u"));
@@ -651,7 +742,7 @@ test("FALLOW_FORMAT docs include every GitHub-native format", () => {
 
 test("the analysis clock env var is documented where users look for it", () => {
   const clock = readFileSync("crates/engine/src/clock.rs", "utf8");
-  const name = clock.match(/pub const CLOCK_EPOCH_ENV: &str = "([^"]+)";/u);
+  const name = clock.match(/pub\(crate\) const CLOCK_EPOCH_ENV: &str = "([^"]+)";/u);
   assert.ok(name, "clock.rs must declare the reference-epoch environment variable");
 
   const docs = readFileSync("docs/environment-variables.md", "utf8");
@@ -664,46 +755,152 @@ test("the analysis clock env var is documented where users look for it", () => {
   );
 });
 
-test("narrator comment guard runs for commits, Claude, and CI", () => {
+test("comment quality guard runs for commits, Claude edits, and CI", () => {
   const preCommit = readFileSync("hk.pkl", "utf8");
   const claudeSettings = readFileSync(".claude/settings.json", "utf8");
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
 
   assert.match(preCommit, /check-comment-quality\.mjs --staged/u);
   assert.match(claudeSettings, /check-comment-quality\.mjs.*--working-tree.*--claude-hook/u);
+  assert.match(claudeSettings, /"matcher": "Edit\|Write\|MultiEdit"/u);
+  assert.match(claudeSettings, /check-comment-quality\.mjs\\" --claude-pre-tool/u);
   assert.match(ci, /node scripts\/check-comment-quality\.mjs --all/u);
 });
 
-test("Miri cfg guard runs for commits and on every pull request", () => {
-  const preCommit = readFileSync("hk.pkl", "utf8");
-  const ci = readFileSync(".github/workflows/ci.yml", "utf8");
-  const jsLint = /\n  js-lint:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
+test("the API facade boundary also covers scripts, manifests and documentation", () => {
+  // cargo-fallow checks Rust sources. Apply the same rule to all tracked text.
+  const rule = readFileSync("Cargo.toml", "utf8")
+    .split("[[workspace.metadata.fallow.boundaries.sources]]")
+    .find((section) => section.trimStart().startsWith('rule = "no-api-facade"'));
+  assert.ok(rule, "missing no-api-facade rule");
+  const paths = JSON.parse(rule.match(/^paths = (.+)$/mu)[1]);
+  const deny = JSON.parse(rule.match(/^deny = (.+)$/mu)[1]);
+  // Match bare names as well as imports and paths. A longer identifier is a different name.
+  const names = deny.map((name) => name.replace(/(?:::|\/)$/u, ""));
+  const patterns = names.flatMap((name) => ["-e", name]);
+  const matches = spawnSync("git", ["grep", "-I", "-F", "-w", "-o", ...patterns, "--", ...paths], {
+    encoding: "utf8",
+  });
+  assert.equal(matches.status, 0, matches.stderr);
+  const [moduleName, packageName, sourceRoot] = names;
+  const allowed = [
+    // Four dated entries record the Rust imports that shipped in those releases.
+    ...Array(4).fill(`docs/backwards-compatibility.md:${moduleName}`),
+    // The oracles need all three names to run tests in historical checkouts.
+    ...[moduleName, packageName, sourceRoot].map(
+      (name) => `scripts/oracle-proof/legacy-api.mjs:${name}`,
+    ),
+    // The version check reads a moved constant at its old place on `main`.
+    `scripts/check-version-bumps.mjs:${sourceRoot}`,
+    // Hash method 2 includes the original source root in the protocol pin.
+    `scripts/type-aware-protocol-contract.mjs:${sourceRoot}`,
+  ];
+  assert.deepEqual(matches.stdout.trim().split(/\r?\n/u).toSorted(), allowed.toSorted());
+});
 
-  assert.match(preCommit, /node scripts\/check-miri-cfg\.mjs/u);
-  // The Miri job is path-filtered. The script tests hold the repository-level
-  // Miri cfg test, so they must stay in a job with no path filter.
-  assert.doesNotMatch(jsLint.split("steps:")[0], /^\s+if:/mu);
-  assert.match(jsLint, /node --test scripts\/\*\.test\.mjs/u);
+test("Miri cfg guard runs for pushes and on every pull request", () => {
+  const hooks = readFileSync("hk.pkl", "utf8");
+  const command = readFileSync("scripts/hook-cargo-fallow.sh", "utf8");
+  const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+  const manifest = readFileSync("Cargo.toml", "utf8");
+  const job = /\n  cargo-fallow:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
+
+  // `cargo fallow check` runs the boundary rules, unless the command selects
+  // other checks.
+  const prePush = /\["pre-push"\][\s\S]*$/u.exec(hooks)?.[0] ?? "";
+  assert.match(prePush, /sh scripts\/hook-cargo-fallow\.sh origin\/main upstream\/main/u);
+  const checks = command.match(/exec cargo fallow check .*/gu) ?? [];
+  assert.equal(checks.length, 2);
+  for (const check of checks) {
+    assert.match(check, /--fail-on-issues/u);
+    assert.doesNotMatch(check, /--(?:only|skip)\b/u);
+  }
+  // Without a `command` input, the action runs `cargo fallow check`.
+  assert.match(job, /uses: fallow-rs\/cargo-fallow@/u);
+  assert.doesNotMatch(job, /^\s+(?:command|args|fail-on-issues):/mu);
+  // A finding in the baseline does not fail the check. Only the complexity
+  // check can have accepted findings, so no boundary violation can hide.
+  const baseline = readJson("cargo-fallow-baseline.json");
+  assert.deepEqual([...new Set(baseline.findings.map(({ check }) => check))], ["complexity"]);
+  assert.match(
+    manifest,
+    /rule = "miri-build-compiles"\nbuilds = \[\["test"\], \["test", "miri"\]\]/u,
+  );
+  // The Miri job is path-filtered, so the cfg rule must run in a job with no
+  // path filter.
+  assert.doesNotMatch(job.split("steps:")[0], /^\s+if:/mu);
 });
 
 test("file-size guard runs for commits and on every pull request", () => {
   const preCommit = readFileSync("hk.pkl", "utf8");
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
-  const jsLint = /\n  js-lint:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
+  const job = /\n  cargo-fallow:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
 
-  assert.match(preCommit, /node scripts\/check-file-size\.mjs --staged/u);
+  assert.match(preCommit, /staged\("scripts\/hook-file-size\.mjs"/u);
+  assert.match(preCommit, /cargo fallow size --staged --fail-on-growth/u);
   // A path filter on the job would let a pull request skip the step.
-  assert.doesNotMatch(jsLint.split("steps:")[0], /^\s+if:/mu);
-  assert.match(jsLint, /node scripts\/check-file-size\.mjs --base "origin\/\$BASE_REF"/u);
+  assert.doesNotMatch(job.split("steps:")[0], /^\s+if:/mu);
+  // `base: auto` gives the check step the merge base, so `check` enforces
+  // the file-growth gate.
+  assert.match(job, /baseline: cargo-fallow-baseline\.json\n\s+base: auto/u);
+  // A rebase commits resolved conflicts without the pre-commit hook. So the
+  // pre-push check must also enforce the file-growth gate against the base.
+  const prePush = /\["pre-push"\][\s\S]*$/u.exec(preCommit)?.[0] ?? "";
+  assert.match(prePush, /sh scripts\/hook-cargo-fallow\.sh origin\/main upstream\/main/u);
+});
+
+test("fallow audit holds the file-length rule for .mjs and .ts files", () => {
+  const hooks = readFileSync("hk.pkl", "utf8");
+  const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+  const config = readJson(".fallowrc.json");
+  const gate = readJson("scripts/fallow-file-length.json");
+  const selfAnalyze = /\n  fallow-self-analyze:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
+  const filter = /\n {12}self-analyze:\n((?: {14}- .*\n)+)/u.exec(ci)?.[1] ?? "";
+
+  // The overrides live in the gate config only. In .fallowrc.json they would
+  // change each `fallow health` run in the repository, also the snapshot
+  // tests of fixtures that read the root config.
+  assert.equal(config.health?.thresholdOverrides, undefined);
+  const [limit] = gate.health.thresholdOverrides;
+  assert.deepEqual(limit.files, ["**/*.mjs", "**/*.ts"]);
+  assert.equal(limit.maxFileLines, 2000);
+  assert.equal(gate.extends, "../.fallowrc.json");
+  assert.equal(gate.audit.worsened, "error");
+
+  const preCommit = /\["pre-commit"\][\s\S]*?(?=\n  \["commit-msg"\])/u.exec(hooks)?.[0] ?? "";
+  const prePush = /\["pre-push"\][\s\S]*$/u.exec(hooks)?.[0] ?? "";
+  assert.match(preCommit, /sh scripts\/hook-file-length\.sh HEAD/u);
+  assert.match(prePush, /sh scripts\/hook-file-length\.sh origin\/main upstream\/main/u);
+
+  // The job has a path filter, so the filter must hold each file type that
+  // the rule checks and the two config files.
+  for (const pattern of [
+    "'**/*.mjs'",
+    "'**/*.ts'",
+    "'.fallowrc.json'",
+    "'scripts/fallow-file-length.json'",
+  ]) {
+    assert.ok(filter.includes(pattern), `self-analyze filter misses ${pattern}`);
+  }
+  assert.match(
+    selfAnalyze,
+    /audit --config scripts\/fallow-file-length\.json --base HEAD\^1 --no-css/u,
+  );
+  // A partial clone with full history makes the git churn of
+  // `health --targets` fetch blobs one at a time.
+  assert.match(selfAnalyze, /fetch-depth: 2/u);
+  assert.doesNotMatch(selfAnalyze, /filter: blob:none/u);
 });
 
 /**
  * The envelope named `name` and every envelope embedding it, mapped to the numeric
  * `schema_version` it publishes. An envelope is a definition whose
  * `schema_version` property carries a `const` (or an `enum` of the closed
- * numeric set a shared CLI/programmatic shape uses).
+ * numeric set a shared CLI/programmatic shape uses). The walk does not go
+ * past an envelope in `stopAt`: an envelope that embeds it is reached only
+ * through other paths.
  */
-const envelopesEmbedding = (definitions, name) => {
+const envelopesEmbedding = (definitions, name, stopAt = new Set()) => {
   const parents = new Map();
   const collect = (node, owner) => {
     if (Array.isArray(node)) {
@@ -724,7 +921,9 @@ const envelopesEmbedding = (definitions, name) => {
   const reached = new Set([name]);
   const stack = [name];
   while (stack.length > 0) {
-    for (const parent of parents.get(stack.pop()) ?? []) {
+    const node = stack.pop();
+    if (node !== name && stopAt.has(node)) continue;
+    for (const parent of parents.get(node) ?? []) {
       if (!reached.has(parent)) {
         reached.add(parent);
         stack.push(parent);
@@ -744,6 +943,64 @@ const envelopesEmbedding = (definitions, name) => {
   }
   return versions;
 };
+
+/**
+ * Each envelope that keeps its `schema_version` while a contract that it
+ * embeds dropped a required field. An embedded envelope that bumped its own
+ * version carries the change: docs/backwards-compatibility.md (#5767) keeps
+ * the root version of audit and combined for a section change.
+ */
+const droppedRequiredBreaks = (before, after) => {
+  const breaks = [];
+  for (const [name, schema] of Object.entries(before)) {
+    if (!(name in after)) continue;
+    const lost = (schema.required ?? []).filter(
+      (field) => !(after[name].required ?? []).includes(field),
+    );
+    if (lost.length === 0) continue;
+
+    const oldVersions = envelopesEmbedding(before, name);
+    const bumped = new Set(
+      [...envelopesEmbedding(after, name)]
+        .filter(([envelope, version]) => oldVersions.get(envelope) !== version)
+        .map(([envelope]) => envelope),
+    );
+    for (const [envelope, version] of envelopesEmbedding(after, name, bumped)) {
+      if (oldVersions.get(envelope) === version) {
+        breaks.push(
+          `${envelope} still publishes schema_version ${version} while ${name} dropped required ${lost.join(", ")}`,
+        );
+      }
+    }
+  }
+  return breaks;
+};
+
+test("schema policy stops at an embedded envelope that bumped its own version", () => {
+  // docs/backwards-compatibility.md (#5767): an audit or combined section
+  // carries its own schema_version, so a change inside the section bumps
+  // the section and not the root.
+  const definitions = (sectionVersion, required) => ({
+    Root: {
+      properties: { schema_version: { const: 5 }, section: { $ref: "#/definitions/Section" } },
+    },
+    Section: {
+      properties: {
+        schema_version: { const: sectionVersion },
+        body: { $ref: "#/definitions/Body" },
+      },
+    },
+    Body: { required },
+  });
+  const before = definitions(1, ["count"]);
+  const bumped = definitions(2, []);
+  const frozen = definitions(1, []);
+  assert.deepEqual(droppedRequiredBreaks(before, bumped), []);
+  assert.deepEqual(droppedRequiredBreaks(before, frozen), [
+    "Section still publishes schema_version 1 while Body dropped required count",
+    "Root still publishes schema_version 5 while Body dropped required count",
+  ]);
+});
 
 test("schema policy includes a standalone envelope when its own fields change", () => {
   const definitions = {
@@ -770,25 +1027,7 @@ test("a required output field cannot be dropped at a frozen schema_version", (t)
 
   const before = JSON.parse(previous.stdout).definitions;
   const after = readJson("docs/output-schema.json").definitions;
-
-  const breaks = [];
-  for (const [name, schema] of Object.entries(before)) {
-    if (!(name in after)) continue;
-    const lost = (schema.required ?? []).filter(
-      (field) => !(after[name].required ?? []).includes(field),
-    );
-    if (lost.length === 0) continue;
-
-    const oldVersions = envelopesEmbedding(before, name);
-    const newVersions = envelopesEmbedding(after, name);
-    for (const [envelope, version] of newVersions) {
-      if (oldVersions.get(envelope) === version) {
-        breaks.push(
-          `${envelope} still publishes schema_version ${version} while ${name} dropped required ${lost.join(", ")}`,
-        );
-      }
-    }
-  }
+  const breaks = droppedRequiredBreaks(before, after);
 
   assert.deepEqual(
     breaks,
@@ -803,7 +1042,20 @@ test("a required output field cannot be dropped at a frozen schema_version", (t)
  * may carry `reachability_caveats[]`. The count drifted once already: a commit
  * added the ninth array and updated only the compatibility doc, leaving the
  * changelog telling readers that eight carry it and that the ninth stays out.
+ * The newest changelog statement must match: an unreleased fragment in
+ * `changelog.d/` comes before `CHANGELOG.md`, so a released entry keeps the
+ * count of its own release.
  */
+/** The unreleased changelog fragments, sorted by name, then `CHANGELOG.md`. */
+const newestChangelogText = () =>
+  [
+    ...readdirSync("changelog.d")
+      .filter((name) => name.endsWith(".md"))
+      .toSorted()
+      .map((name) => readFileSync(join("changelog.d", name), "utf8")),
+    readFileSync("CHANGELOG.md", "utf8"),
+  ].join("\n");
+
 test("the caveat array count in the docs matches the findings that carry one", () => {
   const findings = readFileSync("crates/types/src/output_dead_code.rs", "utf8");
   const carriers = [...findings.matchAll(/pub reachability_caveats: Vec<ReachabilityCaveat>,/gu)]
@@ -834,7 +1086,7 @@ test("the caveat array count in the docs matches the findings that carry one", (
     carriers,
   );
   assert.equal(
-    counted(readFileSync("CHANGELOG.md", "utf8"), /(\w+) arrays carry it:/u, "CHANGELOG.md"),
+    counted(newestChangelogText(), /(\w+) arrays carry it:/u, "the newest changelog entry"),
     carriers,
   );
 });
@@ -850,20 +1102,30 @@ const releasedSkillFiles = (name) => {
   return walk("").toSorted();
 };
 
-test("released skills agree across the npm package, the CLI embed, and agent install", () => {
+test("released skills agree across the npm package, the fallow-output embed, and agent install", () => {
   const released = releasedSkillNames(".");
   assert.deepEqual(released, ["fallow", "fallow-setup"]);
 
-  const buildScript = readFileSync("crates/cli/build.rs", "utf8");
-  const embedded = [...buildScript.matchAll(/^ {8}"([a-z-]+)",\n {8}&\[\n([\s\S]*?)^ {8}\],/gmu)];
+  const buildScript = readFileSync("crates/output/build/embed_skills.rs", "utf8");
+  const embedded = [
+    ...buildScript.matchAll(
+      /^ {8}"([a-z-]+)",\n {8}&\[\n([\s\S]*?)^ {8}\],\n(?: {8}\/\/.*\n)* {8}&\[([^\]]*)\],/gmu,
+    ),
+  ];
   assert.deepEqual(
     embedded.map(([, name]) => name),
     released,
-    "crates/cli/build.rs must embed every released skill in the same order",
+    "crates/output/build/embed_skills.rs must embed every released skill in the same order",
   );
-  for (const [, name, list] of embedded) {
-    const files = [...list.matchAll(/"([^"]+)"/gu)].map(([, path]) => path).toSorted();
-    assert.deepEqual(files, releasedSkillFiles(name), `build.rs file list for ${name}`);
+  for (const [, name, list, dirs] of embedded) {
+    const listed = [...list.matchAll(/"([^"]+)"/gu)].map(([, path]) => path);
+    const fromDirs = [...dirs.matchAll(/"([^"]+)"/gu)].flatMap(([, dir]) =>
+      readdirSync(join("npm/fallow/skills", name, dir))
+        .filter((file) => file.endsWith(".md"))
+        .map((file) => `${dir}/${file}`),
+    );
+    const files = [...listed, ...fromDirs].toSorted();
+    assert.deepEqual(files, releasedSkillFiles(name), `embed_skills.rs file list for ${name}`);
   }
 
   const install = readFileSync("crates/cli/src/agent_install/skill.rs", "utf8");
@@ -882,8 +1144,8 @@ test("fallow-setup skill keeps its trigger and the responsibility split", () => 
   assert.ok(description.length <= 1536, `description has ${description.length} characters`);
   assert.ok(skill.split("\n").length < 500, "SKILL.md must stay short; detail goes to references");
   for (const required of [
-    "fallow recommend --format json --quiet",
-    "fallow agent install --dry-run",
+    "fallow setup recommend --format json --quiet",
+    "fallow setup agent install --dry-run",
     "Oxfmt",
     "Oxlint",
     "tsc --noEmit",
@@ -891,4 +1153,244 @@ test("fallow-setup skill keeps its trigger and the responsibility split", () => 
   ]) {
     assert.ok(skill.includes(required), `fallow-setup SKILL.md is missing: ${required}`);
   }
+});
+
+test("the fallow crate is published in lockstep with fallow-cli", () => {
+  const workspace = readFileSync("Cargo.toml", "utf8");
+  const version = /^\[workspace\.package\]\nversion = "([^"]+)"/mu.exec(workspace)?.[1];
+  assert.ok(version, "the workspace has a version");
+  const manifest = readFileSync("packaging/crates-io/fallow/Cargo.toml", "utf8");
+  // An installed version blocks a second `cargo install`, so the wrapper must move
+  // with each release and pin the matching fallow-cli.
+  assert.match(manifest, new RegExp(`^name = "fallow"\\nversion = "${version}"$`, "mu"));
+  assert.match(manifest, new RegExp(`^fallow-cli = "=${version}"$`, "mu"));
+
+  const release = readFileSync(".github/workflows/release.yml", "utf8");
+  const cli = release.indexOf("fallow-cli fallow-mcp; do");
+  const wrapper = release.indexOf("--manifest-path packaging/crates-io/fallow/Cargo.toml");
+  assert.ok(cli > 0, "the release publishes fallow-cli");
+  assert.ok(wrapper > cli, "the release publishes the fallow crate after fallow-cli");
+
+  const sync = readFileSync("scripts/sync-npm-versions.sh", "utf8");
+  assert.match(sync, /packaging\/crates-io\/fallow\/Cargo\.toml/u);
+});
+
+test("the extension pnpm project enforces the 7-day minimum release age", () => {
+  // pnpm 11 ignores pnpm keys in `.npmrc`, so the age limit must be in
+  // `pnpm-workspace.yaml` of the extension.
+  const settings = readFileSync("editors/vscode/pnpm-workspace.yaml", "utf8");
+  assert.match(settings, /^minimumReleaseAge: 10080$/mu);
+});
+
+test("no tracked .npmrc holds the pnpm minimum-release-age key", () => {
+  // pnpm 11 ignores pnpm keys in `.npmrc`. A key there gives a false sense
+  // of protection, so the age limit belongs in `pnpm-workspace.yaml`.
+  const listed = spawnSync("git", ["ls-files", "*.npmrc", ".npmrc"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const files = listed.stdout.split("\n").filter(Boolean);
+  assert.ok(files.includes("editors/vscode/.npmrc"));
+  for (const file of files) {
+    const npmrc = readFileSync(file, "utf8");
+    assert.doesNotMatch(npmrc, /^minimum-release-age=/mu, `${file}: pnpm 11 ignores this key`);
+  }
+});
+
+test("fallow skill routes feedback requests to fallow feedback", () => {
+  const skill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
+  const description = skill.match(/^description: (.+)$/mu)?.[1] ?? "";
+  const whenToUse = skill.match(/^## When to Use\n([\s\S]*?)\n## /mu)?.[1] ?? "";
+  assert.ok(description.length <= 1536, `description has ${description.length} characters`);
+  assert.ok(skill.split("\n").length < 500, "SKILL.md must stay short; detail goes to references");
+  assert.match(description, /\bfallow feedback\b/u, "description must route to fallow feedback");
+  assert.match(whenToUse, /`fallow feedback`/u, "When to Use must name `fallow feedback`");
+  const rule = skill.match(/^17\. \*\*Preview `fallow feedback`.*$/mu)?.[0] ?? "";
+  for (const required of [
+    "--type <kind>",
+    "`feature`",
+    "only after the user approves",
+    "--yes --confirm <digest>",
+    "`submit: true`",
+    "`new_issue_url`",
+  ]) {
+    assert.ok(rule.includes(required), `feedback rule 17 is missing: ${required}`);
+  }
+});
+
+test("fallow skill includes pre-edit graph orientation and anti-split-gaming rules", () => {
+  const skill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
+  const orientationRule =
+    skill.match(
+      /^18\. \*\*Check coupling and boundaries before you edit shared modules\*\*.*$/mu,
+    )?.[0] ?? "";
+  for (const required of [
+    "`fallow guard <files>`",
+    "`fallow trace <file>:<symbol>`",
+    "`fallow trace --path <from> <to>`",
+    "`fallow dead-code --type-aware --symbol-impact <file>:<export>`",
+    "`fallow audit`",
+    "end-of-change check",
+  ]) {
+    assert.ok(
+      orientationRule.includes(required),
+      `pre-edit orientation rule 18 is missing: ${required}`,
+    );
+  }
+
+  const complexityRule =
+    skill.match(/^19\. \*\*Simplify control flow to resolve complexity findings\*\*.*$/mu)?.[0] ??
+    "";
+  for (const required of [
+    "`fallow audit`",
+    "`fallow health`",
+    "single-use helpers",
+    "`cleared_complexity.functions[].expanded_cognitive`",
+  ]) {
+    assert.ok(complexityRule.includes(required), `complexity rule 19 is missing: ${required}`);
+  }
+});
+
+const INTEGRATION_HUB_CRATES = ["cli", "type-aware", "mcp", "engine", "multicall"];
+const STANDALONE_INTEGRATION_ALLOWLIST = new Set([
+  "crates/engine/tests/finding_id_filter.rs",
+  "crates/type-aware/tests/mutation_corpus.rs",
+  "crates/cli/tests/drift/main.rs",
+]);
+
+const featureGatedTestPaths = (manifestText) => {
+  const paths = new Set();
+  for (const block of manifestText.split(/^\[\[test\]\]\r?$/mu).slice(1)) {
+    const body = block.split(/^\[/mu)[0];
+    const featuresMatch = /^\s*required-features\s*=\s*\[([^\]]*)\]/mu.exec(body);
+    if (!featuresMatch || !/["'][^"']+["']/u.test(featuresMatch[1])) continue;
+    const pathMatch = /^\s*path\s*=\s*["']([^"']+)["']/mu.exec(body);
+    if (pathMatch) {
+      paths.add(pathMatch[1]);
+      continue;
+    }
+    const nameMatch = /^\s*name\s*=\s*["']([^"']+)["']/mu.exec(body);
+    if (nameMatch) {
+      paths.add(`tests/${nameMatch[1]}.rs`);
+      paths.add(`tests/${nameMatch[1]}/main.rs`);
+    }
+  }
+  return paths;
+};
+
+const discoveredIntegrationBinaries = (crateDir, entries) => {
+  const binaries = [];
+  for (const entry of entries) {
+    if (entry.isFile && entry.name.endsWith(".rs")) {
+      binaries.push({
+        relativeToCrate: `tests/${entry.name}`,
+        repoPath: `crates/${crateDir}/tests/${entry.name}`,
+      });
+    } else if (entry.isDirectory && entry.name !== "integration" && entry.hasMainRs) {
+      binaries.push({
+        relativeToCrate: `tests/${entry.name}/main.rs`,
+        repoPath: `crates/${crateDir}/tests/${entry.name}/main.rs`,
+      });
+    }
+  }
+  return binaries;
+};
+
+const unexpectedStandaloneIntegrationTests = (crateDir, entries, manifestText) => {
+  const featureGated = featureGatedTestPaths(manifestText);
+  return discoveredIntegrationBinaries(crateDir, entries)
+    .filter(
+      ({ relativeToCrate, repoPath }) =>
+        !featureGated.has(relativeToCrate) && !STANDALONE_INTEGRATION_ALLOWLIST.has(repoPath),
+    )
+    .map(({ repoPath }) => repoPath);
+};
+
+test("integration-hub crates keep new suites inside tests/integration/main.rs", () => {
+  const unexpected = [];
+  const seenAllowlisted = new Set();
+
+  for (const crateDir of INTEGRATION_HUB_CRATES) {
+    const testsDir = join("crates", crateDir, "tests");
+    const entries = readdirSync(testsDir, { withFileTypes: true }).map((entry) => ({
+      name: entry.name,
+      isFile: entry.isFile(),
+      isDirectory: entry.isDirectory(),
+      hasMainRs: entry.isDirectory() && readdirSync(join(testsDir, entry.name)).includes("main.rs"),
+    }));
+    const manifestText = readFileSync(join("crates", crateDir, "Cargo.toml"), "utf8");
+    for (const { repoPath } of discoveredIntegrationBinaries(crateDir, entries)) {
+      if (STANDALONE_INTEGRATION_ALLOWLIST.has(repoPath)) {
+        seenAllowlisted.add(repoPath);
+      }
+    }
+    unexpected.push(...unexpectedStandaloneIntegrationTests(crateDir, entries, manifestText));
+  }
+
+  assert.deepEqual(
+    unexpected,
+    [],
+    `add new integration suites as modules in tests/integration/main.rs instead of standalone binaries: ${unexpected.join(", ")}`,
+  );
+  assert.deepEqual(
+    [...seenAllowlisted].toSorted(),
+    [...STANDALONE_INTEGRATION_ALLOWLIST].toSorted(),
+    "remove deleted files from STANDALONE_INTEGRATION_ALLOWLIST",
+  );
+
+  // Mutation controls: unapproved .rs files, subdirectory main.rs binaries, and empty
+  // required-features all fail; non-empty feature-gated name-only and explicit paths pass.
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [
+        { name: "stray_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+        { name: "new_dir", isFile: false, isDirectory: true, hasMainRs: true },
+        { name: "integration", isFile: false, isDirectory: true, hasMainRs: true },
+      ],
+      "",
+    ),
+    ["crates/cli/tests/stray_suite.rs", "crates/cli/tests/new_dir/main.rs"],
+  );
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [{ name: "empty_gate.rs", isFile: true, isDirectory: false, hasMainRs: false }],
+      '[[test]]\nname = "empty_gate"\npath = "tests/empty_gate.rs"\nrequired-features = []\n',
+    ),
+    ["crates/cli/tests/empty_gate.rs"],
+  );
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [
+        { name: "gated_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+        { name: "inferred_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+      ],
+      '[[test]]\r\nname = "gated_suite"\r\npath = \'tests/gated_suite.rs\'\r\nrequired-features = ["test-sidecar-key"]\r\n\r\n[[test]]\r\nname = "inferred_suite"\r\nrequired-features = ["test-sidecar-key"]\r\n',
+    ),
+    [],
+  );
+});
+
+test("Grok Build uses the current product name across the workspace", () => {
+  const legacy = "Cursor";
+  const result = spawnSync(
+    "git",
+    ["grep", "-Inw", legacy, "--", ".", ":!CHANGELOG.md", ":!**/CHANGELOG.md", ":!changelog.d/**"],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.ok(result.status === 0 || result.status === 1, result.stderr);
+  const violations = result.stdout.split("\n").filter((line) => {
+    if (line.startsWith("scripts/repository-policy.test.mjs:")) return false;
+    const text = line
+      .replaceAll(`formerly ${legacy}`, "")
+      .replaceAll(`${legacy} is now Grok Build. Use 'grok'.`, "")
+      .replaceAll(`Fallow: Inspect Symbol at ${legacy}`, "")
+      .replaceAll(`${legacy} past the last fully-consumed root template body`, "")
+      .replaceAll(/\b(?:std::io::|syn::buffer::)Cursor\b|\bCursor(?=::new\(|<'| \{)/gu, "")
+      .replaceAll(/use std::io::\{(?:BufReader, Cursor|Cursor, Write)\}/gu, "");
+    return new RegExp(`\\b${legacy}\\b`, "u").test(text);
+  });
+  assert.deepEqual(violations, []);
 });

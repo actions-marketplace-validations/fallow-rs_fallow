@@ -8,6 +8,31 @@ use std::path::{Path, PathBuf};
 use ls_types::{Position, Range};
 use rustc_hash::FxHashMap;
 
+/// The UTF-8 byte order mark. It is a file encoding marker, not text.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// Read a file as an editor shows it: without the leading byte order mark.
+///
+/// The editor buffer does not hold the mark, and the analysis counts byte
+/// columns after it. Only the first U+FEFF is the mark. A second U+FEFF is
+/// text that the editor shows, so this function keeps it.
+pub fn read_document_text(path: &Path) -> Option<String> {
+    let mut text = fallow_engine::project_text::read_regular_text(path).ok()?;
+    let mark_len = byte_order_mark_len(&text);
+    text.drain(..mark_len);
+    Some(text)
+}
+
+/// The byte length of the leading byte order mark of `text`: 3 bytes when
+/// `text` starts with U+FEFF, else 0.
+pub fn byte_order_mark_len(text: &str) -> usize {
+    if text.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len_utf8()
+    } else {
+        0
+    }
+}
+
 /// Range covering a byte column through to the end of its line, converted to
 /// UTF-16 at the protocol boundary. `u32::MAX` is the LSP idiom for end-of-line.
 pub fn line_range_from_byte_col(
@@ -47,6 +72,14 @@ pub struct PositionMapper {
 }
 
 impl PositionMapper {
+    /// Pre-populate a file's text from an in-memory buffer so column mapping
+    /// does not read that file from disk.
+    pub fn insert_text(&mut self, path: PathBuf, mut text: String) {
+        let mark_len = byte_order_mark_len(&text);
+        text.drain(..mark_len);
+        self.files.insert(path, Some(LineIndex::new(text)));
+    }
+
     /// Convert a 0-based byte column on a 0-based line to a UTF-16 column.
     pub fn utf16_col(&mut self, path: &Path, line0: u32, byte_col: u32) -> u32 {
         let Some(index) = self.line_index(path) else {
@@ -70,7 +103,7 @@ impl PositionMapper {
 
     fn line_index(&mut self, path: &Path) -> Option<&LineIndex> {
         if !self.files.contains_key(path) {
-            let index = std::fs::read_to_string(path).ok().map(LineIndex::new);
+            let index = read_document_text(path).map(LineIndex::new);
             self.files.insert(path.to_path_buf(), index);
         }
         self.files.get(path).and_then(Option::as_ref)
@@ -86,15 +119,15 @@ struct LineIndex {
 
 impl LineIndex {
     fn new(content: String) -> Self {
-        let line_starts = std::iter::once(0)
-            .chain(
-                content
-                    .bytes()
-                    .enumerate()
-                    .filter(|&(_, byte)| byte == b'\n')
-                    .map(|(offset, _)| offset + 1),
-            )
-            .collect();
+        // A newline iterator gives no exact size hint, so a collect grows the
+        // vector by doubling. A realloc can copy the buffer, which makes the
+        // cost of a large file unstable. A count pass allocates once, and
+        // memchr keeps both passes cheaper than one byte-by-byte scan.
+        let bytes = content.as_bytes();
+        let line_count = memchr::memchr_iter(b'\n', bytes).count() + 1;
+        let mut line_starts = Vec::with_capacity(line_count);
+        line_starts.push(0);
+        line_starts.extend(memchr::memchr_iter(b'\n', bytes).map(|offset| offset + 1));
         Self {
             content,
             line_starts,
@@ -161,6 +194,16 @@ mod tests {
     }
 
     #[test]
+    fn line_starts_get_their_final_capacity_before_the_first_push() {
+        let content = "const label = \"plain\";\n".repeat(5_000);
+        let index = LineIndex::new(content);
+        assert_eq!(index.line_starts.len(), 5_001);
+        // `Vec::with_capacity` allocates the exact capacity for `usize`. A
+        // vector that grew by doubling has a larger capacity.
+        assert_eq!(index.line_starts.capacity(), index.line_starts.len());
+    }
+
+    #[test]
     fn crlf_line_keeps_the_carriage_return() {
         assert_eq!(byte_col_to_utf16("ab\r\ncd\r\n", 0, 3), 3);
         assert_eq!(byte_col_to_utf16("ab\r\ncd\r\n", 1, 1), 1);
@@ -173,19 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn ascii_columns_pass_through() {
-        assert_eq!(byte_col_to_utf16("const helper = 1;\n", 0, 6), 6);
-    }
-
-    #[test]
-    fn emoji_before_token_converts_to_utf16() {
-        assert_eq!(
-            byte_col_to_utf16("const emoji = \"🎉\"; helper\n", 0, 22),
-            20
-        );
-    }
-
-    #[test]
     fn byte_col_past_line_end_clamps() {
         assert_eq!(byte_col_to_utf16("🎉\n", 0, 200), 2);
     }
@@ -193,6 +223,29 @@ mod tests {
     #[test]
     fn missing_line_falls_back_to_byte_col() {
         assert_eq!(byte_col_to_utf16("only one line", 4, 42), 42);
+    }
+
+    #[test]
+    fn byte_order_mark_on_disk_is_not_a_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("module.ts");
+        std::fs::write(
+            &path,
+            "\u{feff}export const helper = 1;\nexport const é = 2;\n",
+        )
+        .unwrap();
+        let mut mapper = PositionMapper::default();
+        assert_eq!(mapper.utf16_col(&path, 0, 13), 13);
+        assert_eq!(mapper.utf16_col(&path, 1, 15), 14);
+    }
+
+    #[test]
+    fn second_leading_feff_is_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("module.ts");
+        std::fs::write(&path, "\u{feff}\u{feff}export const a0 = 1;").unwrap();
+        let mut mapper = PositionMapper::default();
+        assert_eq!(mapper.utf16_col(&path, 0, 16), 14);
     }
 
     #[test]

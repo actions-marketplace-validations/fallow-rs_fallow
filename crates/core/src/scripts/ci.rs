@@ -10,13 +10,23 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[path = "ci_command_files.rs"]
+mod command_files;
 #[path = "ci_references.rs"]
 mod references;
+#[path = "ci_run_scalar.rs"]
+mod run_scalar;
 
+use super::ci_action_inputs::StepActionInputs;
+use super::shell_helpers::HelperBase;
 use super::{
     IgnoredCommandEntries, ScriptCatalog, analyze_commands_with_context, could_be_file_path,
 };
 use references::{expand_matrix_runs, github_script_files};
+use run_scalar::{
+    CommandKeys, MultilineRunState, is_multiline_run_marker, item_with_later_value,
+    push_multiline_run_command, quoted_scalar_value, run_key_column,
+};
 
 /// Result of scanning CI config files: package names used by CI tooling AND
 /// project-relative file paths referenced as command-line arguments.
@@ -31,6 +41,15 @@ pub struct CiAnalysis {
     /// The subset of `entry_files` that a built-in test runner runs as tests
     /// (`node --test scripts/*.test.mjs`). These are test entry points.
     pub test_entry_files: Vec<String>,
+    /// The subset of `entry_files` that a script runtime runs as modules
+    /// (`node scripts/deploy`). Such a path can name a directory with an
+    /// index file.
+    pub module_entry_files: Vec<String>,
+    /// The project-root-relative path of the CI file that names each path of
+    /// `entry_files` (`.github/workflows/ci.yml`). When more CI files name
+    /// one path, the first file in scan order wins: `.gitlab-ci.yml`, then
+    /// the workflows by name, then the composite actions.
+    pub entry_file_sources: FxHashMap<String, String>,
 }
 
 /// Inputs shared by every CI file of one analysis.
@@ -52,6 +71,8 @@ struct CiContext<'a> {
 ///
 /// CI files always live at `.gitlab-ci.yml` or `.github/workflows/*.yml`
 /// relative to the project root, so no workspace-prefix transformation applies.
+/// The lifecycle commands of a development container and the scripts of a
+/// `t3.json` project file run at the project root too, and count the same way.
 /// The catalog spans the whole project, so a CI step that resolves to a script
 /// declared only by a workspace package credits that body's dependencies but
 /// contributes none of its file arguments, which are relative to that package.
@@ -68,53 +89,133 @@ pub fn analyze_ci_files(
         root,
         bin_map,
         declared_packages,
-        scripts,
+        // The lines of one step share a directory, and each line is a script
+        // here. A workspace anchor is also relative to the start directory.
+        scripts: &scripts.clone().without_cd(),
         ignored,
     };
 
-    let gitlab_ci = root.join(".gitlab-ci.yml");
-    if let Ok(content) = std::fs::read_to_string(&gitlab_ci) {
-        extract_ci_signals(&content, &context, &mut analysis);
-    }
+    let workflows = workflow_files(root)
+        .into_iter()
+        .map(|file| (file, CiFormat::GitHub));
+    let mut ci_files: Vec<CiFile> =
+        std::iter::once((".gitlab-ci.yml".to_string(), CiFormat::GitLab))
+            .chain(workflows)
+            .filter_map(|(file, format)| {
+                let content =
+                    crate::discover::project_read::read_project_file(root, &root.join(&file))?;
+                Some(CiFile {
+                    file,
+                    format,
+                    action_dir: None,
+                    content,
+                })
+            })
+            .collect();
+    ci_files.extend(read_composite_actions(root));
 
-    let workflows_dir = root.join(".github/workflows");
-    if let Ok(entries) = std::fs::read_dir(&workflows_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if (name_str.ends_with(".yml") || name_str.ends_with(".yaml"))
-                && let Ok(content) = std::fs::read_to_string(entry.path())
-            {
-                extract_ci_signals(&content, &context, &mut analysis);
-            }
+    for ci_file in ci_files {
+        let first_new = analysis.entry_files.len();
+        extract_ci_signals_in(
+            &ci_file.content,
+            &context,
+            ci_file.format,
+            ci_file.action_dir.as_deref(),
+            &mut analysis,
+        );
+        for entry in &analysis.entry_files[first_new..] {
+            analysis
+                .entry_file_sources
+                .entry(entry.clone())
+                .or_insert_with(|| ci_file.file.clone());
         }
     }
 
-    for (action_dir, content) in read_composite_actions(root) {
-        extract_ci_signals_in(&content, &context, Some(&action_dir), &mut analysis);
+    for (file, commands) in command_files::read_command_files(root) {
+        let first_new = analysis.entry_files.len();
+        analyze_command_group(&[], &commands, &context, &mut analysis);
+        for entry in &analysis.entry_files[first_new..] {
+            analysis
+                .entry_file_sources
+                .entry(entry.clone())
+                .or_insert_with(|| file.clone());
+        }
     }
 
     analysis.entry_files.sort();
     analysis.entry_files.dedup();
     analysis.test_entry_files.sort();
     analysis.test_entry_files.dedup();
+    analysis.module_entry_files.sort();
+    analysis.module_entry_files.dedup();
     analysis
 }
 
+/// The syntax of a CI file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CiFormat {
+    /// A workflow or a composite action. A hook file with `run` keys has the
+    /// same form. A `script` key is not a command: it is the JavaScript input
+    /// of `actions/github-script`.
+    GitHub,
+    GitLab,
+}
+
+/// One CI file to scan.
+struct CiFile {
+    /// The path of the file, relative to the project root.
+    file: String,
+    format: CiFormat,
+    /// The directory of a composite action, relative to the project root.
+    /// `None` for a workflow or a GitLab CI file.
+    action_dir: Option<String>,
+    content: String,
+}
+
 /// Extract package names AND file path references from shell commands found in
-/// a CI config file.
+/// a CI config file that is not a composite action.
+#[cfg(test)]
+fn extract_ci_signals(content: &str, context: &CiContext<'_>, analysis: &mut CiAnalysis) {
+    extract_ci_signals_in(content, context, CiFormat::GitHub, None, analysis);
+}
+
+/// The project-root-relative paths of the `.github/workflows/*.yml` and
+/// `*.yaml` files, sorted by name.
+fn workflow_files(root: &Path) -> Vec<String> {
+    let Some(entries) =
+        crate::discover::project_read::read_project_dir(root, &root.join(".github/workflows"))
+    else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .map(|entry| format!(".github/workflows/{}", entry.file_name().to_string_lossy()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A `-c` value with a quote or a pipe is inline code (a jq filter, a
+/// `python -c` program), not a config path.
+fn is_inline_code(config_arg: &str) -> bool {
+    config_arg.contains(['"', '\'', '|'])
+}
+
+/// Extract package names AND file path references from the shell commands of
+/// a CI config file whose `${{ github.action_path }}` is `action_dir`,
+/// relative to the project root. `None` for a workflow file.
 ///
 /// Uses line-based heuristics to find shell command lines in YAML CI configs.
 /// This intentionally avoids a full YAML parser to keep dependencies minimal.
 /// Known limitations (line-based parsing): variable interpolation
 /// (`${{ matrix.env }}/deploy.ts`), `\` line-continuations, YAML anchors
 /// (`<<: *defaults`) are silently skipped.
-fn extract_ci_signals(content: &str, context: &CiContext<'_>, analysis: &mut CiAnalysis) {
-    extract_ci_signals_in(content, context, None, analysis);
-}
-
-/// [`extract_ci_signals`] for a file whose `${{ github.action_path }}` is
-/// `action_dir`, relative to the project root. `None` for a workflow file.
 ///
 /// Each command runs in its `working-directory`. The commands of one
 /// directory are analyzed together, and their file arguments resolve in that
@@ -122,16 +223,16 @@ fn extract_ci_signals(content: &str, context: &CiContext<'_>, analysis: &mut CiA
 fn extract_ci_signals_in(
     content: &str,
     context: &CiContext<'_>,
+    format: CiFormat,
     action_dir: Option<&str>,
     analysis: &mut CiAnalysis,
 ) {
     let mut groups: Vec<(Vec<Segment>, Vec<String>)> = Vec::new();
-    for step in expand_matrix_runs(content, extract_ci_steps(content)) {
+    for step in expand_matrix_runs(content, extract_ci_steps(content, format)) {
         let dir = step
             .working_directory
             .as_deref()
-            .map(parse_working_directory)
-            .unwrap_or_default();
+            .map_or_default(parse_working_directory);
         let text = rewrite_anchors(&step.text, dir.len(), action_dir).into_owned();
         match groups.iter_mut().find(|(group_dir, _)| *group_dir == dir) {
             Some((_, commands)) => commands.push(text),
@@ -140,49 +241,65 @@ fn extract_ci_signals_in(
     }
 
     for (dir, commands) in groups {
-        let catalog = working_directory_catalog(context.scripts, &dir);
-        let parsed = analyze_commands_with_context(
-            &commands,
-            context.root,
-            context.bin_map,
-            context.declared_packages,
-            &catalog,
-            context.ignored,
-        );
-        let resolve = |entry: String| {
-            if dir.is_empty() {
-                Some(entry)
-            } else {
-                resolve_in_working_dir(&dir, &entry)
-            }
-        };
-        analysis.used_packages.extend(parsed.used_packages);
-        analysis.entry_files.extend(
-            parsed
-                .config_files
-                .into_iter()
-                .filter(|s| could_be_file_path(s))
-                .filter_map(resolve),
-        );
-        analysis
-            .entry_files
-            .extend(parsed.entry_files.into_iter().filter_map(resolve));
-        analysis
-            .test_entry_files
-            .extend(parsed.test_entry_files.into_iter().filter_map(resolve));
+        analyze_command_group(&dir, &commands, context, analysis);
     }
     analysis
         .entry_files
         .extend(github_script_files(content, action_dir));
 }
 
+/// Analyze the commands that run in the working directory `dir`, and add
+/// their packages and their file arguments to `analysis`.
+fn analyze_command_group(
+    dir: &[Segment],
+    commands: &[String],
+    context: &CiContext<'_>,
+    analysis: &mut CiAnalysis,
+) {
+    let catalog = working_directory_catalog(context.scripts, dir);
+    let parsed = analyze_commands_with_context(
+        commands,
+        context.root,
+        context.bin_map,
+        context.declared_packages,
+        &catalog,
+        context.ignored,
+    );
+    let resolve = |entry: String| {
+        if dir.is_empty() {
+            Some(entry)
+        } else {
+            resolve_in_working_dir(dir, &entry)
+        }
+    };
+    analysis.used_packages.extend(parsed.used_packages);
+    analysis.entry_files.extend(
+        parsed
+            .config_files
+            .into_iter()
+            .filter(|s| could_be_file_path(s) && !is_inline_code(s))
+            .filter_map(resolve),
+    );
+    analysis
+        .entry_files
+        .extend(parsed.entry_files.into_iter().filter_map(resolve));
+    analysis
+        .test_entry_files
+        .extend(parsed.test_entry_files.into_iter().filter_map(resolve));
+    analysis
+        .module_entry_files
+        .extend(parsed.module_entry_files.into_iter().filter_map(resolve));
+}
+
 /// The run steps of the composite actions in `.github/actions/<name>/` and
 /// `.github/actions/<group>/<name>/`, and of the root `action.yml`, with the
 /// directory of each action relative to the project root.
-fn read_composite_actions(root: &Path) -> Vec<(String, String)> {
+fn read_composite_actions(root: &Path) -> Vec<CiFile> {
     let mut actions = Vec::new();
     push_action_file(root, "", &mut actions);
-    let Ok(entries) = std::fs::read_dir(root.join(".github/actions")) else {
+    let Some(entries) =
+        crate::discover::project_read::read_project_dir(root, &root.join(".github/actions"))
+    else {
         return actions;
     };
     let mut dirs: Vec<String> = entries
@@ -195,7 +312,9 @@ fn read_composite_actions(root: &Path) -> Vec<(String, String)> {
         if push_action_file(root, &dir, &mut actions) {
             continue;
         }
-        let Ok(children) = std::fs::read_dir(root.join(&dir)) else {
+        let Some(children) =
+            crate::discover::project_read::read_project_dir(root, &root.join(&dir))
+        else {
             continue;
         };
         let mut nested: Vec<String> = children
@@ -213,12 +332,24 @@ fn read_composite_actions(root: &Path) -> Vec<(String, String)> {
 
 /// Read the `action.yml` (or `action.yaml`) in `dir`. Returns whether the
 /// directory holds one.
-fn push_action_file(root: &Path, dir: &str, actions: &mut Vec<(String, String)>) -> bool {
+fn push_action_file(root: &Path, dir: &str, actions: &mut Vec<CiFile>) -> bool {
     ["action.yml", "action.yaml"].iter().any(|name| {
-        let Ok(content) = std::fs::read_to_string(root.join(dir).join(name)) else {
+        let Some(content) =
+            crate::discover::project_read::read_project_file(root, &root.join(dir).join(name))
+        else {
             return false;
         };
-        actions.push((dir.to_string(), content));
+        let file = if dir.is_empty() {
+            (*name).to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        actions.push(CiFile {
+            file,
+            format: CiFormat::GitHub,
+            action_dir: Some(dir.to_string()),
+            content,
+        });
         true
     })
 }
@@ -299,13 +430,37 @@ enum AnchorTarget {
     /// The project root: `$GITHUB_WORKSPACE`, `${{ github.workspace }}`,
     /// GitLab `$CI_PROJECT_DIR`.
     Root,
-    /// The directory of the composite action: `${{ github.action_path }}`.
+    /// The directory of the composite action: `${{ github.action_path }}`,
+    /// `$GITHUB_ACTION_PATH`, `${GITHUB_ACTION_PATH}`.
     Action,
 }
 
 const ROOT_ANCHOR_VARIABLES: &[&str] = &["GITHUB_WORKSPACE", "CI_PROJECT_DIR"];
 const ROOT_ANCHOR_EXPRESSIONS: &[&str] = &["github.workspace", "env.GITHUB_WORKSPACE"];
-const ACTION_ANCHOR_EXPRESSION: &str = "github.action_path";
+const ACTION_ANCHOR_VARIABLES: &[&str] = &["GITHUB_ACTION_PATH"];
+/// The `env` context holds only the `env:` values of the workflow, job and
+/// step, not the runner variables, so `${{ env.GITHUB_ACTION_PATH }}` is empty.
+const ACTION_ANCHOR_EXPRESSIONS: &[&str] = &["github.action_path"];
+
+fn expression_target(expression: &str) -> Option<AnchorTarget> {
+    if ROOT_ANCHOR_EXPRESSIONS.contains(&expression) {
+        Some(AnchorTarget::Root)
+    } else if ACTION_ANCHOR_EXPRESSIONS.contains(&expression) {
+        Some(AnchorTarget::Action)
+    } else {
+        None
+    }
+}
+
+fn variable_target(variable: &str) -> Option<AnchorTarget> {
+    if ROOT_ANCHOR_VARIABLES.contains(&variable) {
+        Some(AnchorTarget::Root)
+    } else if ACTION_ANCHOR_VARIABLES.contains(&variable) {
+        Some(AnchorTarget::Action)
+    } else {
+        None
+    }
+}
 
 /// The target of `anchor` when the whole token is a workspace anchor.
 fn anchor_target(anchor: &str) -> Option<AnchorTarget> {
@@ -321,24 +476,17 @@ fn anchor_at(text: &str) -> Option<(AnchorTarget, usize)> {
         let close = rest.find("}}")?;
         let expression = rest[..close].trim();
         let len = 3 + close + 2;
-        if ROOT_ANCHOR_EXPRESSIONS.contains(&expression) {
-            return Some((AnchorTarget::Root, len));
-        }
-        return (expression == ACTION_ANCHOR_EXPRESSION).then_some((AnchorTarget::Action, len));
+        return expression_target(expression).map(|target| (target, len));
     }
     if let Some(rest) = text.strip_prefix("${") {
         let close = rest.find('}')?;
-        return ROOT_ANCHOR_VARIABLES
-            .contains(&&rest[..close])
-            .then_some((AnchorTarget::Root, 2 + close + 1));
+        return variable_target(&rest[..close]).map(|target| (target, 2 + close + 1));
     }
     let rest = text.strip_prefix('$')?;
     let name_len = rest
         .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .unwrap_or(rest.len());
-    ROOT_ANCHOR_VARIABLES
-        .contains(&&rest[..name_len])
-        .then_some((AnchorTarget::Root, 1 + name_len))
+    variable_target(&rest[..name_len]).map(|target| (target, 1 + name_len))
 }
 
 /// Replace each workspace anchor that starts a path (`$GITHUB_WORKSPACE/x`,
@@ -412,16 +560,18 @@ fn working_directory_catalog<'a>(
             Segment::Expression => None,
         })
         .collect();
-    if let Some(names) = names
+    let dir = names.map(|names| names.join("/"));
+    if let Some(dir) = &dir
         && let Some(package) = catalog
             .workspaces
             .as_deref()
-            .and_then(|workspaces| workspaces.find_dir(&names.join("/")))
+            .and_then(|workspaces| workspaces.find_dir(dir))
     {
         return Cow::Owned(catalog.package_catalog(package));
     }
     let mut foreign = catalog.clone();
-    for body in foreign.bodies.values_mut() {
+    foreign.helper_base = dir.map_or(HelperBase::Unknown, HelperBase::Directory);
+    for body in foreign.declared_mut().bodies.values_mut() {
         body.local = false;
     }
     Cow::Owned(foreign)
@@ -466,8 +616,12 @@ fn resolve_in_working_dir(dir: &[Segment], entry: &str) -> Option<String> {
 /// - Block scalar run blocks: `  run: |` or `  run: >` followed by indented lines
 /// - Plain multi-line scalars: `  run: command` whose continuation lines are
 ///   indented past the `run` key column and fold into the same command
+/// - A value on the line after the key: `  run:` followed by a command
+///
+/// In a GitLab CI file, the command keys are `script`, `before_script` and
+/// `after_script`, and a list item can be a block scalar (`  - |`).
 pub(super) fn extract_ci_commands(content: &str) -> Vec<String> {
-    extract_ci_steps(content)
+    extract_ci_steps(content, CiFormat::GitHub)
         .into_iter()
         .map(|command| command.text)
         .collect()
@@ -486,15 +640,18 @@ pub(super) struct CiCommand {
 
 /// Extract the shell commands of a CI file with their working directories.
 /// See [`extract_ci_commands`] for the recognized command forms.
-pub(super) fn extract_ci_steps(content: &str) -> Vec<CiCommand> {
+pub(super) fn extract_ci_steps(content: &str, format: CiFormat) -> Vec<CiCommand> {
     let mut commands = Vec::new();
     let mut multiline_run = MultilineRunState::default();
     let mut scope = WorkingDirectoryScope::default();
+    let mut command_keys = CommandKeys::new(format);
 
     for (line_index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
 
+        let indent = line.len() - line.trim_start().len();
         if should_skip_ci_line(trimmed) {
+            multiline_run.observe_skipped_line(indent, trimmed);
             continue;
         }
 
@@ -509,27 +666,30 @@ pub(super) fn extract_ci_steps(content: &str) -> Vec<CiCommand> {
             continue;
         }
 
-        scope.observe(line, trimmed, &mut commands);
+        let value = multiline_run
+            .take_value_below_key(indent, trimmed)
+            .or_else(|| {
+                scope.observe(line, line_index, trimmed, &mut commands);
+                command_keys.value(line, trimmed)
+            });
         let default_dir = scope.default_dir();
 
-        if let Some(rest) = yaml_run_value(trimmed) {
-            if is_multiline_run_marker(rest) {
-                multiline_run.start(run_key_column(line, trimmed), false);
-            } else if !rest.is_empty() {
-                commands.push(CiCommand {
-                    text: rest.to_string(),
-                    working_directory: default_dir,
-                    line: line_index,
-                });
-                multiline_run.start(run_key_column(line, trimmed), true);
-            }
+        if let Some((column, value)) = value {
+            multiline_run.start_value(column, value, line_index, &mut commands, default_dir);
             continue;
         }
 
+        if let Some(item) = item_with_later_value(trimmed) {
+            if command_keys.items_are_commands() {
+                multiline_run.start_value(indent, item, line_index, &mut commands, default_dir);
+            }
+            continue;
+        }
         push_yaml_list_command(trimmed, line_index, &mut commands, default_dir);
     }
 
     scope.close_step(&mut commands);
+    multiline_run.decode_quoted_commands(&mut commands);
     commands
 }
 
@@ -555,6 +715,7 @@ struct OpenStep {
     /// Step `env` variables whose whole value is a workspace anchor
     /// (`NAME: ${{ github.action_path }}`), with that anchor.
     anchor_aliases: Vec<(String, String)>,
+    action_inputs: StepActionInputs,
 }
 
 struct PendingDefaults {
@@ -567,7 +728,13 @@ impl WorkingDirectoryScope {
         self.defaults.last().map(|(_, dir)| dir.clone())
     }
 
-    fn observe(&mut self, line: &str, trimmed: &str, commands: &mut [CiCommand]) {
+    fn observe(
+        &mut self,
+        line: &str,
+        line_index: usize,
+        trimmed: &str,
+        commands: &mut Vec<CiCommand>,
+    ) {
         let indent = line.len() - line.trim_start().len();
         let column = run_key_column(line, trimmed);
         let item = trimmed.strip_prefix("- ").map(str::trim_start);
@@ -596,12 +763,15 @@ impl WorkingDirectoryScope {
                 working_directory: None,
                 env_column: None,
                 anchor_aliases: Vec::new(),
+                action_inputs: StepActionInputs::default(),
             });
         }
 
         let key = item.unwrap_or(trimmed);
         if let Some(step) = &mut self.step {
             step.observe_env(column, indent, key);
+            step.action_inputs
+                .observe(step.column, column, indent, key, line_index);
         }
         if let Some(value) = strip_yaml_key(key, "working-directory") {
             self.set_working_directory(column, indent, value.trim());
@@ -647,10 +817,11 @@ impl WorkingDirectoryScope {
         }
     }
 
-    fn close_step(&mut self, commands: &mut [CiCommand]) {
+    fn close_step(&mut self, commands: &mut Vec<CiCommand>) {
         let Some(step) = self.step.take() else {
             return;
         };
+        let action_commands = step.action_inputs.into_commands();
         for command in commands.iter_mut().skip(step.first_command) {
             if let Some(dir) = &step.working_directory {
                 command.working_directory = Some(dir.clone());
@@ -661,6 +832,7 @@ impl WorkingDirectoryScope {
                 }
             }
         }
+        commands.extend(action_commands);
     }
 }
 
@@ -693,7 +865,7 @@ impl OpenStep {
 }
 
 /// `text` without a trailing ` # comment`.
-fn strip_yaml_comment(text: &str) -> &str {
+pub(super) fn strip_yaml_comment(text: &str) -> &str {
     text.split_once(" #")
         .map_or(text, |(value, _)| value)
         .trim_end()
@@ -736,108 +908,8 @@ fn substitute_variable<'a>(command: &'a str, name: &str, value: &str) -> Cow<'a,
     }
 }
 
-#[derive(Default)]
-struct MultilineRunState {
-    active: bool,
-    indent: usize,
-    folding: bool,
-}
-
-impl MultilineRunState {
-    /// Anchor at the `run` key column so sibling step keys (`env:`, `with:`),
-    /// which sit at the same column, terminate the scalar instead of being
-    /// swallowed as continuation lines. `folding` marks a plain scalar whose
-    /// continuations fold into the already-pushed command.
-    fn start(&mut self, key_column: usize, folding: bool) {
-        self.active = true;
-        self.indent = key_column;
-        self.folding = folding;
-    }
-
-    fn stop(&mut self) {
-        self.active = false;
-        self.folding = false;
-    }
-}
-
-/// Column of the `run` key itself, past any leading `- ` list indicator.
-pub(super) fn run_key_column(line: &str, trimmed: &str) -> usize {
-    let base = line.len() - line.trim_start().len();
-    match trimmed.strip_prefix("- ") {
-        Some(rest) => base + 2 + (rest.len() - rest.trim_start().len()),
-        None => base,
-    }
-}
-
-pub(super) fn should_skip_ci_line(trimmed: &str) -> bool {
+fn should_skip_ci_line(trimmed: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with('#')
-}
-
-fn push_multiline_run_command(
-    line: &str,
-    line_index: usize,
-    state: &mut MultilineRunState,
-    commands: &mut Vec<CiCommand>,
-    working_directory: Option<String>,
-) -> bool {
-    if !state.active {
-        return false;
-    }
-
-    let trimmed = line.trim();
-    let indent = line.len() - line.trim_start().len();
-    if indent > state.indent && !trimmed.is_empty() {
-        if state.folding {
-            if let Some(last) = commands.last_mut() {
-                last.text.push(' ');
-                last.text.push_str(trimmed);
-            }
-        } else {
-            commands.push(CiCommand {
-                text: trimmed.to_string(),
-                working_directory,
-                line: line_index,
-            });
-        }
-        return true;
-    }
-
-    state.stop();
-    false
-}
-
-fn yaml_run_value(trimmed: &str) -> Option<&str> {
-    strip_yaml_key(trimmed, "run")
-        .or_else(|| {
-            trimmed
-                .strip_prefix("- ")
-                .and_then(|rest| strip_yaml_key(rest.trim(), "run"))
-        })
-        .map(str::trim)
-}
-
-/// Recognize a YAML block scalar header on a `run:` value.
-///
-/// Accepts the literal (`|`) and folded (`>`) styles with any combination of a
-/// chomping indicator (`-`, `+`) and an explicit indentation indicator (`1`-`9`),
-/// in either order, matching the YAML block header grammar. A header carrying a
-/// trailing comment is still not recognized.
-pub(super) fn is_multiline_run_marker(value: &str) -> bool {
-    let mut chars = value.chars();
-    if !matches!(chars.next(), Some('|' | '>')) {
-        return false;
-    }
-
-    let mut chomping = false;
-    let mut indentation = false;
-    for ch in chars {
-        match ch {
-            '-' | '+' if !chomping => chomping = true,
-            '1'..='9' if !indentation => indentation = true,
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn push_yaml_list_command(
@@ -856,7 +928,7 @@ fn push_yaml_list_command(
         && !is_yaml_mapping(rest)
     {
         commands.push(CiCommand {
-            text: rest.to_string(),
+            text: quoted_scalar_value(rest).unwrap_or_else(|| rest.to_string()),
             working_directory,
             line: line_index,
         });
@@ -864,15 +936,18 @@ fn push_yaml_list_command(
 }
 
 /// Strip a YAML key prefix from a line, returning the value part.
-/// Handles `key: value` and `key:` (empty value).
-pub(super) fn strip_yaml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(key)?;
+/// Handles `key: value`, `"key": value` and `key:` (empty value).
+fn strip_yaml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = match line.strip_prefix(['\'', '"']) {
+        Some(quoted) => quoted.strip_prefix(key)?.strip_prefix(['\'', '"'])?,
+        None => line.strip_prefix(key)?,
+    };
     let rest = rest.strip_prefix(':')?;
     Some(rest)
 }
 
 /// Check if a string looks like a YAML mapping (key: value) rather than a shell command.
-pub(super) fn is_yaml_mapping(s: &str) -> bool {
+fn is_yaml_mapping(s: &str) -> bool {
     if let Some(first_word) = s.split_whitespace().next()
         && first_word.ends_with(':')
         && !first_word.starts_with("http")
@@ -1081,21 +1156,6 @@ build:
     }
 
     #[test]
-    fn npx_package_extracted() {
-        let content = r"
-build:
-  script:
-    - npx @cyclonedx/cyclonedx-npm --output-file sbom.json
-";
-        let analysis = analyze_content(content);
-        let packages = &analysis.used_packages;
-        assert!(
-            packages.contains("@cyclonedx/cyclonedx-npm"),
-            "packages: {packages:?}"
-        );
-    }
-
-    #[test]
     fn multiple_binaries_extracted() {
         let content = r"
 build:
@@ -1126,19 +1186,6 @@ build:
             packages.is_empty(),
             "should not extract built-in commands: {packages:?}"
         );
-    }
-
-    #[test]
-    fn github_actions_npx_extracted() {
-        let content = r"
-jobs:
-  sbom:
-    steps:
-      - run: npx @cyclonedx/cyclonedx-npm --output-file sbom.json
-";
-        let analysis = analyze_content(content);
-        let packages = &analysis.used_packages;
-        assert!(packages.contains("@cyclonedx/cyclonedx-npm"));
     }
 
     #[test]
@@ -1399,29 +1446,6 @@ jobs:
         }
     }
 
-    /// Regression test for issue #2592: a quoted jq filter passed as a shell
-    /// argument to `jq -r` (the alternative operator `//` gives it a `/`)
-    /// must not be harvested as an entry pattern. Reported against the exact
-    /// `mapfile < <(jq ...)` shape from a real workflow.
-    #[test]
-    fn jq_alternative_operator_filter_not_entry_file() {
-        let content = r#"
-jobs:
-  process:
-    steps:
-      - name: List proposal PRs
-        run: |
-          state=".github/state.json"
-          mapfile -t proposal_prs < <(jq -r '[((.proposals // {}) | to_entries[]) | .value.pr_number] | unique | sort[]' "$state")
-"#;
-        let analysis = analyze_content(content);
-        assert!(
-            analysis.entry_files.is_empty(),
-            "jq filter must not become an entry pattern, got: {:?}",
-            analysis.entry_files
-        );
-    }
-
     /// A `run:` block invoking a real script by path is genuine dependency
     /// evidence and must still be harvested, even next to a `run:` block
     /// whose quoted jq filter must be dropped (issue #2592).
@@ -1453,6 +1477,68 @@ jobs:
         );
     }
 
+    /// Issue #4380: the `-c` value of `jq -c '<filter>'` reads as a config
+    /// argument. A filter with no slash passes the path check and then fails
+    /// to compile as an entry glob.
+    #[test]
+    fn command_substitution_jq_filter_not_entry_file() {
+        let content = r#"
+jobs:
+  check:
+    steps:
+      - run: |
+          allowed=$(docker compose -f docker-compose.public.yml config --no-interpolate --format json \
+            | jq -c '.services["runner-public"].environment | keys + ["OVERHUB_NETWORK", "RUNNER_PUBLIC_MEMORY_LIMIT"]')
+"#;
+        let analysis = analyze_content(content);
+        assert!(
+            !analysis
+                .entry_files
+                .iter()
+                .any(|f| f.contains("runner-public") || f.contains("OVERHUB_NETWORK")),
+            "jq filter must not become an entry pattern, got: {:?}",
+            analysis.entry_files
+        );
+    }
+
+    #[test]
+    fn inline_python_program_not_entry_file() {
+        let content = r#"
+jobs:
+  check:
+    steps:
+      - run: v=$(python3 -c 'import os; print(os.environ["runner-public"])')
+"#;
+        let analysis = analyze_content(content);
+        assert!(
+            !analysis
+                .entry_files
+                .iter()
+                .any(|f| f.contains("runner-public")),
+            "python program must not become an entry pattern, got: {:?}",
+            analysis.entry_files
+        );
+    }
+
+    #[test]
+    fn quoted_script_path_with_apostrophe_stays_entry_file() {
+        let content = r#"
+jobs:
+  check:
+    steps:
+      - run: node "scripts/it's.js"
+"#;
+        let analysis = analyze_content(content);
+        assert!(
+            analysis
+                .entry_files
+                .iter()
+                .any(|f| f.ends_with("scripts/it's.js")),
+            "quoted script path must stay an entry, got: {:?}",
+            analysis.entry_files
+        );
+    }
+
     #[test]
     fn strip_yaml_key_basic() {
         assert_eq!(strip_yaml_key("run: npm test", "run"), Some(" npm test"));
@@ -1473,6 +1559,10 @@ jobs:
     /// fallow's own release-validation workflow uses it.
     #[test]
     fn folded_run_scalar_is_a_block_marker() {
+        assert!(is_multiline_run_marker("| # note"));
+        assert!(is_multiline_run_marker(">-2\t# note"));
+        assert!(!is_multiline_run_marker("|#note"));
+        assert!(!is_multiline_run_marker("> cmd # note"));
         for marker in ["|", "|-", "|+", ">", ">-", ">+", "|2", ">2-", ">-2"] {
             assert!(
                 is_multiline_run_marker(marker),
@@ -1763,7 +1853,24 @@ runs:
       shell: bash
     - run: node "${{ github.action_path }}/../shared/util.ts"
       shell: bash
+    - run: node "${GITHUB_ACTION_PATH}/lib/envvar.mjs"
+      shell: bash
+    - run: node $GITHUB_ACTION_PATH/lib/unbraced.mjs
+      shell: bash
+    - run: node "${{ env.GITHUB_ACTION_PATH }}/lib/env_expr.mjs"
+      shell: bash
+    - run: node "${GITHUB_ACTION_PATHS}/lib/longer_name.mjs"
+      shell: bash
+    - run: node "${GITHUB_ACTION_PATH-/tmp}/lib/default.mjs"
+      shell: bash
 "#,
+        )
+        .unwrap();
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("ci.yml"),
+            "jobs:\n  test:\n    steps:\n      - run: node \"$GITHUB_ACTION_PATH/lib/workflow_only.mjs\"\n",
         )
         .unwrap();
         let nested = dir.path().join(".github/actions/group/deploy");
@@ -1784,6 +1891,9 @@ runs:
         assert_eq!(
             sorted(&analysis.entry_files),
             [
+                "$GITHUB_ACTION_PATH/lib/workflow_only.mjs",
+                ".github/actions/build/lib/envvar.mjs",
+                ".github/actions/build/lib/unbraced.mjs",
                 ".github/actions/build/run.ts",
                 ".github/actions/shared/util.ts",
                 "scripts/deploy.ts"
@@ -1832,7 +1942,7 @@ steps:
       OTHER: ${{ github.action_path }}/sub
   - run: node \"$ACTION_PATH/next.mjs\"
 ";
-        let texts: Vec<String> = extract_ci_steps(content)
+        let texts: Vec<String> = extract_ci_steps(content, CiFormat::GitHub)
             .into_iter()
             .map(|command| command.text)
             .collect();

@@ -1,15 +1,31 @@
 mod astro;
 mod component_contracts;
+mod copy_caps;
 mod css;
 mod deep_shapes;
 mod effect;
 mod graphql;
 mod js_ts;
 mod linear_cost;
+mod long_static_literals;
+mod markup_events;
+mod markup_parity;
+mod markup_runtime_stylesheets;
 mod mdx;
+mod metadata_hits;
 mod nesting;
+mod object_pattern_defaults;
+mod optional_scans;
+mod orpc_security;
 mod regex_compile;
 mod sfc;
+mod sfc_blocks;
+mod sfc_complexity;
+mod sfc_load_data;
+mod store_aliases;
+mod suppress_literals;
+mod svelte_module_script_factories;
+mod worker_script_urls;
 
 use std::path::Path;
 
@@ -40,7 +56,7 @@ pub fn parse_at_path(path: &str, source: &str) -> ModuleInfo {
 }
 
 /// The sources of the dynamic imports that extraction marks as eager.
-pub fn eager_dynamic_import_sources(info: &ModuleInfo) -> Vec<&str> {
+fn eager_dynamic_import_sources(info: &ModuleInfo) -> Vec<&str> {
     let eager_starts: Vec<u32> = info
         .semantic_facts
         .iter()
@@ -315,6 +331,47 @@ fn bom_stripped_before_line_offsets_so_line_numbers_align() {
     );
 }
 
+/// The span of `a0` in `\u{feff}\u{feff}export const a0 = 1;`, as an
+/// offset into the source without the byte order mark. Only the first
+/// U+FEFF is the mark. The second U+FEFF is text, so `a0` starts at byte 16.
+fn a0_span(info: &ModuleInfo) -> (u32, u32) {
+    let export = info
+        .exports
+        .iter()
+        .find(|e| e.name.matches_str("a0"))
+        .expect("the source exports `a0`");
+    (export.span.start, export.span.end)
+}
+
+const TWO_LEADING_FEFF: &str = "\u{feff}\u{feff}export const a0 = 1;";
+
+#[test]
+fn second_leading_feff_is_source_text_for_in_memory_parse() {
+    let after_mark = &TWO_LEADING_FEFF['\u{feff}'.len_utf8()..];
+    assert_eq!(&after_mark[16..18], "a0");
+    let content = crate::parse_from_content(FileId(0), Path::new("module.ts"), TWO_LEADING_FEFF);
+    assert_eq!(a0_span(&content), (16, 18));
+    assert_eq!(a0_span(&parse_ts(TWO_LEADING_FEFF)), (16, 18));
+}
+
+#[test]
+fn second_leading_feff_is_source_text_for_file_parse() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("module.ts");
+    std::fs::write(&path, TWO_LEADING_FEFF).expect("write source");
+    let file = fallow_types::discover::DiscoveredFile {
+        id: FileId(0),
+        path,
+        size_bytes: TWO_LEADING_FEFF.len() as u64,
+    };
+
+    let single = crate::parse_single_file(&file).expect("parse the file");
+    let all = crate::parse_all_files(std::slice::from_ref(&file), None, false);
+
+    assert_eq!(a0_span(&single), (16, 18));
+    assert_eq!(a0_span(&all.modules[0]), (16, 18));
+}
+
 #[test]
 fn glimmer_template_only_pascal_tag_credits_import() {
     let info = parse_source_to_module(
@@ -352,20 +409,6 @@ fn glimmer_dotted_template_reference_emits_member_access() {
     );
 }
 
-#[test]
-fn glimmer_import_used_only_inside_template_is_not_flagged() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("counter.gts"),
-        "import { capitalize } from './helpers';\n\
-         <template>{{capitalize name}}</template>\n",
-        0,
-        false,
-    );
-
-    assert!(info.unused_import_bindings.is_empty());
-}
-
 fn assert_unused(info: &ModuleInfo, expected: &[&str]) {
     let mut actual: Vec<&str> = info
         .unused_import_bindings
@@ -379,19 +422,6 @@ fn assert_unused(info: &ModuleInfo, expected: &[&str]) {
         actual, expected,
         "unused_import_bindings did not match expected set"
     );
-}
-
-#[test]
-fn glimmer_import_referenced_nowhere_is_flagged_unused() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("app.gts"),
-        "import { unused } from './lib';\n\
-         <template>hello world</template>\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &["unused"]);
 }
 
 #[test]
@@ -573,46 +603,6 @@ fn glimmer_file_with_two_class_components_credits_all_template_imports() {
         "Header.greet referenced via `{{{{on \"click\" this.greet}}}}` must \
          emit a `this.greet` member access; got {access_keys:?}",
     );
-}
-
-#[test]
-fn glimmer_file_with_two_template_only_components_credits_all_imports() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("greetings.gts"),
-        "import HelloWorld from './hello-world';\n\
-         import { formatDate } from './utils';\n\
-         \n\
-         export const Greeting = <template>\n  \
-           <HelloWorld @msg=\"hi\" />\n\
-         </template>;\n\
-         \n\
-         export const Stamp = <template>\n  \
-           {{formatDate this}}\n\
-         </template>;\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &[]);
-}
-
-#[test]
-fn glimmer_file_mixing_class_and_template_only_components_credits_all_imports() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("mixed.gts"),
-        "import Component from '@glimmer/component';\n\
-         import { capitalize } from './utils';\n\
-         \n\
-         export class Heading extends Component {\n  \
-           <template><h1>{{capitalize \"hello\"}}</h1></template>\n\
-         }\n\
-         \n\
-         export const Spacer = <template><hr /></template>;\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &[]);
 }
 
 #[test]

@@ -9,7 +9,7 @@
 //! normally. Most children register one PID; subprocess wrappers can register
 //! a dedicated process tree so signal cleanup also terminates descendants.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,13 @@ pub type ProcessTreeHandle = Arc<ProcessTree>;
 /// the second-and-onwards entries.
 static DRAINING: AtomicU64 = AtomicU64::new(0);
 
+/// True after a drain deleted the registered paths.
+static DRAINED: AtomicBool = AtomicBool::new(false);
+
+/// The time that a second drain waits for the first one, on top of the drain
+/// budget: the path deletion tries each path for up to half a second.
+const DRAIN_WAIT_EXTRA: Duration = Duration::from_secs(2);
+
 fn registry() -> &'static Mutex<FxHashMap<u64, KillTarget>> {
     REGISTRY.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
@@ -47,13 +54,31 @@ pub fn register_process_tree(process_tree: ProcessTreeHandle) -> u64 {
     register_target(KillTarget::ProcessTree(process_tree))
 }
 
+/// A target that registers after a drain began misses the drain snapshot,
+/// so it is killed at once. The drain sets `DRAINING` before it takes the
+/// registry lock for the snapshot, so each target is in the snapshot or
+/// sees the flag.
 fn register_target(target: KillTarget) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, target);
+    if let Some(late) = insert_unless_draining(registry(), &DRAINING, id, target) {
+        kill_target(&late);
+    }
     id
+}
+
+/// Inserts `target`, or gives it back when `draining` is set.
+fn insert_unless_draining(
+    registry: &Mutex<FxHashMap<u64, KillTarget>>,
+    draining: &AtomicU64,
+    id: u64,
+    target: KillTarget,
+) -> Option<KillTarget> {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if draining.load(Ordering::SeqCst) != 0 {
+        return Some(target);
+    }
+    registry.insert(id, target);
+    None
 }
 
 /// Remove the registry entry for `id`. Idempotent.
@@ -80,8 +105,10 @@ pub fn is_registered(id: u64) -> bool {
 /// lock under signal storm.
 pub fn drain_and_kill() {
     if !begin_drain() {
+        wait_for_drain();
         return;
     }
+    crate::cleanup_paths::close_registry();
     let targets: Vec<KillTarget> = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -89,25 +116,53 @@ pub fn drain_and_kill() {
         .map(|(_id, target)| target)
         .collect();
     kill_and_wait(&targets);
+    crate::cleanup_paths::delete_registered();
+    DRAINED.store(true, Ordering::SeqCst);
+}
+
+/// Waits until the drain of another thread deleted the registered paths.
+/// On Windows each console event calls the handler on its own thread, so a
+/// second Ctrl+C can come while the first drain runs. Its exit must not cut
+/// that drain short. The wait is bounded: a drain that hangs must not keep
+/// the process alive.
+fn wait_for_drain() {
+    let deadline = Instant::now() + drain_budget() + DRAIN_WAIT_EXTRA;
+    while !DRAINED.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Like [`drain_and_kill`], but returns at once when another thread holds
 /// the registry lock. A panic hook calls this: a blocking lock would
 /// deadlock when the panicking thread itself holds the lock.
 pub fn try_drain_and_kill() {
-    let targets: Vec<KillTarget> = match registry().try_lock() {
+    let targets = match registry().try_lock() {
         Ok(mut guard) => drain_targets(&mut guard),
         Err(TryLockError::Poisoned(error)) => drain_targets(&mut error.into_inner()),
         Err(TryLockError::WouldBlock) => return,
     };
+    // Another drain owns the shutdown and deletes the paths after its
+    // children end. A deletion here could run under live children.
+    let Some(targets) = targets else {
+        return;
+    };
     kill_and_wait(&targets);
+    crate::cleanup_paths::try_delete_registered();
+    DRAINED.store(true, Ordering::SeqCst);
 }
 
-fn drain_targets(registry: &mut FxHashMap<u64, KillTarget>) -> Vec<KillTarget> {
+/// The targets of the registry, or `None` when another drain already began.
+fn drain_targets(registry: &mut FxHashMap<u64, KillTarget>) -> Option<Vec<KillTarget>> {
     if !begin_drain() {
-        return Vec::new();
+        return None;
     }
-    registry.drain().map(|(_id, target)| target).collect()
+    crate::cleanup_paths::close_registry();
+    Some(registry.drain().map(|(_id, target)| target).collect())
+}
+
+/// True after a drain began.
+pub fn is_draining() -> bool {
+    DRAINING.load(Ordering::SeqCst) != 0
 }
 
 fn begin_drain() -> bool {
@@ -200,10 +255,13 @@ pub fn pid_is_alive(pid: u32) -> bool {
 pub fn pid_is_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+    // Without `PROCESS_SYNCHRONIZE` the wait always fails, and an exited
+    // process looks alive while another handle to it is open.
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: OpenProcess takes plain values and returns null on failure.
-    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    let handle: HANDLE = unsafe { OpenProcess(access, FALSE, pid) };
     if handle.is_null() {
         return false;
     }
@@ -236,7 +294,7 @@ const fn drain_budget() -> Duration {
 
 #[cfg(test)]
 #[cfg_attr(
-    unix,
+    any(unix, windows),
     expect(
         clippy::expect_used,
         reason = "test setup failures should fail at the exact setup operation"
@@ -254,6 +312,20 @@ mod tests {
         assert!(!is_registered(id));
         deregister(id);
         assert!(!is_registered(id));
+    }
+
+    /// `Child` keeps its handle after `wait`, so the process object still
+    /// exists when the check runs.
+    #[cfg(windows)]
+    #[test]
+    fn an_exited_process_with_an_open_handle_is_not_alive() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn cmd");
+        child.wait().expect("wait for cmd");
+        assert!(!pid_is_alive(child.id()));
+        assert!(pid_is_alive(std::process::id()));
     }
 
     /// A panic on a thread that holds the registry lock must not deadlock
@@ -299,7 +371,7 @@ mod tests {
         command
             .args([
                 "-c",
-                "sleep 600 & child=$!; printf '%s' \"$child\" > child.pid; wait \"$child\"",
+                "sleep 600 & child=$!; printf '%s' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait \"$child\"",
             ])
             .current_dir(root.path());
         crate::process_tree::configure_std_command(&mut command);
@@ -384,6 +456,26 @@ mod tests {
             !alive,
             "killed and unreaped process tree still counts as alive"
         );
+    }
+
+    /// A mutation companion can start while the signal thread kills the
+    /// drained children. It is not in the drain snapshot, so the
+    /// registration must give it back for an immediate kill.
+    #[test]
+    fn a_target_that_registers_during_a_drain_is_given_back() {
+        let local = Mutex::new(FxHashMap::default());
+        let draining = AtomicU64::new(0);
+        assert!(insert_unless_draining(&local, &draining, 1, KillTarget::Process(42)).is_none());
+        draining.store(1, Ordering::SeqCst);
+        let late = insert_unless_draining(&local, &draining, 2, KillTarget::Process(43));
+        assert!(matches!(late, Some(KillTarget::Process(43))));
+        let registered: Vec<u64> = local
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(registered, vec![1]);
     }
 
     #[test]

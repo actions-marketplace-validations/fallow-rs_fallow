@@ -9,6 +9,9 @@ const FAULTS = "test/faults.test.ts";
 const CONCURRENT = "test/concurrent.test.ts";
 const UNHANDLED = "test/unhandled.test.ts";
 const id = (name, file = FILE) => `${file}::${name}`;
+// Without a thread CPU clock (Node before 22.19 and 23.9), a loop timeout
+// uses wall time, and the run result has no `loop_timeout` flag.
+const HAS_THREAD_CLOCK = typeof process.threadCpuUsage === "function";
 const withoutMessage = ({ message: _message, ...entry }) => entry;
 
 for (const { packageName, version } of VITEST_MAJORS) {
@@ -19,7 +22,7 @@ for (const { packageName, version } of VITEST_MAJORS) {
     let dryRun;
     let nextId = 1;
 
-    const request = (message) => companion.request({ v: 1, id: nextId++, ...message });
+    const request = (message) => companion.request({ id: nextId++, ...message });
 
     const run = (mutantId, testIds, timeoutMs = 10_000) =>
       request({
@@ -62,6 +65,10 @@ for (const { packageName, version } of VITEST_MAJORS) {
         bail: true,
         fresh_modules_per_run: true,
         batch_mutants: false,
+        replay: true,
+        record: true,
+        adopt: true,
+        worker_check: true,
       });
       assert.deepEqual(ready.notes, []);
     });
@@ -200,11 +207,66 @@ for (const { packageName, version } of VITEST_MAJORS) {
       const started = performance.now();
       const result = await run("m5", [id("pauses", FAULTS)], 500);
       assert.equal(result.status, "timeout", JSON.stringify(result));
+      assert.equal(result.loop_timeout, undefined, "the test timeout is no loop timeout");
       assert.equal(result.killed_by, null);
       assert.deepEqual(result.tests.map(withoutMessage), [
         { test_id: id("pauses", FAULTS), status: "fail", failure_kind: "timeout" },
       ]);
       assert.ok(performance.now() - started < 10_000, "the run waited for the project timeout");
+    });
+
+    test(
+      "an endless loop through the active mutant times out at loop_budget_ms in the same companion",
+      { timeout: 20_000 },
+      async () => {
+        const started = performance.now();
+        const result = await request({
+          type: "run",
+          mutant_id: "m11",
+          test_ids: [id("spins", FAULTS)],
+          timeout_ms: 60_000,
+          loop_budget_ms: 200,
+          bail: true,
+        });
+        assert.equal(result.status, "timeout", JSON.stringify(result));
+        assert.equal(result.loop_timeout, HAS_THREAD_CLOCK || undefined);
+        assert.equal(result.killed_by, null);
+        assert.deepEqual(result.tests.map(withoutMessage), [
+          { test_id: id("spins", FAULTS), status: "fail", failure_kind: "timeout" },
+        ]);
+        assert.ok(performance.now() - started < 10_000, "the run waited past the loop budget");
+        const control = await run(null, [id("spins", FAULTS)]);
+        assert.equal(control.status, "survived", JSON.stringify(control));
+      },
+    );
+
+    test(
+      "an endless loop through other instrumented code times out at loop_budget_ms",
+      { timeout: 20_000 },
+      async () => {
+        const result = await request({
+          type: "run",
+          mutant_id: "m13",
+          test_ids: [id("drains", FAULTS)],
+          timeout_ms: 60_000,
+          loop_budget_ms: 200,
+          bail: true,
+        });
+        assert.equal(result.status, "timeout", JSON.stringify(result));
+        assert.equal(result.loop_timeout, HAS_THREAD_CLOCK || undefined);
+      },
+    );
+
+    test("fake time in a test does not reach the loop budget", async () => {
+      const result = await request({
+        type: "run",
+        mutant_id: "m12",
+        test_ids: [id("spins on fake time", FAULTS)],
+        timeout_ms: 60_000,
+        loop_budget_ms: 1_000,
+        bail: true,
+      });
+      assert.equal(result.status, "survived", JSON.stringify(result));
     });
 
     test("a run after a short timeout_ms uses the next timeout_ms", async () => {
@@ -218,20 +280,18 @@ for (const { packageName, version } of VITEST_MAJORS) {
       assert.equal(result.tests_executed, 1);
       assert.deepEqual(result.tests, [{ test_id: id("settles", FAULTS), status: "pass" }]);
       assert.equal(result.killed_by, null);
-      assert.deepEqual(
-        result.unhandled_errors?.map(({ message, file }) => ({ message, file })),
-        [{ message: "late unhandled", file: FAULTS }],
-      );
+      assert.deepEqual(result.unhandled_errors, [
+        { message: "late unhandled", file: FAULTS, origin: "unhandled" },
+      ]);
     });
 
     test("a mutant that breaks the module load is killed, not a runtime error", async () => {
       const result = await run("m7", [id("settles", FAULTS)]);
       assert.equal(result.status, "killed", JSON.stringify(result));
       assert.equal(result.tests_executed, 0);
-      assert.deepEqual(
-        result.unhandled_errors.map(({ message, file }) => ({ message, file })),
-        [{ message: "load failure", file: FAULTS }],
-      );
+      assert.deepEqual(result.unhandled_errors, [
+        { message: "load failure", file: FAULTS, origin: "module" },
+      ]);
     });
 
     test("a control run with a null mutant_id runs the original code through the run path", async () => {
@@ -246,7 +306,7 @@ for (const { packageName, version } of VITEST_MAJORS) {
       const result = await request({ type: "dry_run", test_files: [UNHANDLED] });
       assert.equal(result.type, "dry_run_result", JSON.stringify(result));
       assert.deepEqual(result.unhandled_errors, [
-        { message: "baseline unhandled", file: UNHANDLED },
+        { message: "baseline unhandled", file: UNHANDLED, origin: "unhandled" },
       ]);
       assert.deepEqual(dryRun.unhandled_errors, []);
     });

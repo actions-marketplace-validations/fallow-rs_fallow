@@ -6,7 +6,10 @@ use rustc_hash::FxHashSet;
 
 use fallow_config::{ResolvedConfig, RulesConfig, Severity};
 use fallow_types::discover::StableFileKey;
+use fallow_types::results::SecurityFinding;
 
+#[doc(hidden)]
+pub use crate::results::SharedDeadCodeAnalysisArtifacts;
 pub use crate::results::{
     AnalysisResults, DeadCodeAnalysis, DeadCodeAnalysisArtifacts, DeadCodeAnalysisOutput,
     DeadCodeAnalysisWithHashes, derive_security_severity, enable_security_rules,
@@ -21,11 +24,17 @@ pub use crate::effective_severity::{
 
 #[path = "dead_code_config_patterns.rs"]
 mod config_patterns;
+#[path = "dead_code_override_globs.rs"]
+mod override_globs;
 pub use config_patterns::config_pattern_diagnostics;
 
+use crate::result_scope::{
+    Anchor, ComponentRule, OwnerRule, ProjectFinding, ResultScope, SiteRule,
+};
 use crate::{
     EngineResult, change_scope::ChangeScope,
     session::analyze_dead_code_with_parse_result_from_config, source::ModuleInfo,
+    workspace_scope::WorkspaceScope,
 };
 
 /// Run dead-code analysis from pre-parsed modules.
@@ -45,7 +54,7 @@ pub(crate) fn analyze_with_parse_result(
 /// Every producer calls this on the full result set, before the workspace,
 /// scope, changed-file, ignore, baseline and rule filters. A filter then never
 /// changes the id of a finding that stays in the report.
-pub fn stamp_finding_ids(results: &mut AnalysisResults, root: &Path) {
+pub(crate) fn stamp_finding_ids(results: &mut AnalysisResults, root: &Path) {
     fallow_types::identity::stamp_dead_code_finding_ids(results, root);
 }
 
@@ -103,7 +112,7 @@ impl FindingIdFilter {
 
     /// The requested ids that a finding in `results` carries. Reads only.
     #[must_use]
-    pub fn present(&self, results: &mut AnalysisResults) -> FxHashSet<String> {
+    pub(crate) fn present(&self, results: &mut AnalysisResults) -> FxHashSet<String> {
         fallow_types::identity::present_dead_code_finding_ids(results, &self.set)
     }
 
@@ -113,7 +122,7 @@ impl FindingIdFilter {
     /// of this run removed. `run_reasons` are the options of this run that
     /// can hide a finding without a fix. `rule-off` is added when the rule of
     /// a missing id is `off` in `config`.
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         results: &mut AnalysisResults,
         config: &ResolvedConfig,
@@ -176,7 +185,7 @@ impl FindingIdTrace {
             .extend(self.before_stage.drain().filter(|id| !after.contains(id)));
     }
 
-    /// Apply the filter and build the answer. See [`FindingIdFilter::apply`].
+    /// Apply the filter and report which requested IDs survived each stage.
     pub fn finish(
         self,
         results: &mut AnalysisResults,
@@ -196,10 +205,23 @@ const ANALYSIS_FINGERPRINT_SCHEME: &str = "af1";
 const IGNORE_FILE_NAMES: &[&str] = &[".gitignore", ".ignore"];
 
 /// Non-source files that import resolution and entry-point discovery read,
-/// in every directory: manifests and TypeScript or JavaScript project files.
+/// in every directory: manifests, TypeScript or JavaScript project files, and
+/// the files that can name a Tailwind config file.
 /// The built-in and external plugin config patterns are added to these.
-const RESOLUTION_FILE_GLOBS: &[&str] =
-    &["**/package.json", "**/tsconfig*.json", "**/jsconfig*.json"];
+const RESOLUTION_FILE_GLOBS: &[&str] = &[
+    "**/package.json",
+    "**/tsconfig*.json",
+    "**/jsconfig*.json",
+    // These files can name a Tailwind config file.
+    "**/components.json",
+    "**/.oxfmtrc*",
+    "**/.oxlintrc*",
+    "**/*.{pcss,postcss,sss}",
+];
+
+/// The non-source files in hidden directories of the root. The fingerprint walk
+/// skips these directories.
+const HIDDEN_INPUT_FILES: &[&str] = &[".vscode/settings.json"];
 
 /// The maximum depth of a followed tsconfig `extends` chain.
 const MAX_EXTENDS_DEPTH: usize = 8;
@@ -213,11 +235,12 @@ const MAX_EXTENDS_DEPTH: usize = 8;
 ///   external plugins, rule packs);
 /// - the settings that a surface changes after resolution: production mode,
 ///   `includeEntryExports`, `showCascade`, the effective rules, the type-aware mode,
-///   requirement and project list, the file size limit;
+///   requirement, unresolved types policy and project list, the file size limit;
 /// - the root-relative path and content of the repository ignore files, the
 ///   `package.json` files, the `tsconfig*.json` and `jsconfig*.json` files and
-///   the `extends` files they name, and every file that matches a built-in or
-///   external plugin config pattern.
+///   the `extends` files they name, the files that can name a Tailwind config
+///   file, and every file that matches a built-in or external plugin config
+///   pattern.
 ///
 /// File content is normalized (CRLF to LF, trailing newlines removed) and the
 /// entries are sorted, so two checkouts of one commit give the same value on
@@ -230,7 +253,7 @@ pub fn analysis_fingerprint(config: &ResolvedConfig) -> String {
 
 /// [`analysis_fingerprint`] for an explicit fallow version.
 #[must_use]
-pub fn analysis_fingerprint_for_version(config: &ResolvedConfig, version: &str) -> String {
+fn analysis_fingerprint_for_version(config: &ResolvedConfig, version: &str) -> String {
     let rules = serde_json::to_string(&config.rules).unwrap_or_default();
     let projects: Vec<String> = config
         .type_aware
@@ -239,9 +262,10 @@ pub fn analysis_fingerprint_for_version(config: &ResolvedConfig, version: &str) 
         .map(|project| root_relative_text(&config.root, project))
         .collect();
     let type_aware = format!(
-        "{}:{}:{}",
+        "{}:{}:{}:{}",
         config.type_aware.enabled,
         serde_json::to_string(&config.type_aware.require).unwrap_or_default(),
+        serde_json::to_string(&config.type_aware.unresolved_types).unwrap_or_default(),
         projects.join("|")
     );
     let max_file_size = config
@@ -252,22 +276,23 @@ pub fn analysis_fingerprint_for_version(config: &ResolvedConfig, version: &str) 
         ANALYSIS_FINGERPRINT_SCHEME,
         version,
         &config.detection_config_digest,
-        if config.production {
+        if config.production() {
             "production"
         } else {
             "all"
         },
-        if config.include_entry_exports {
+        if config.include_entry_exports() {
             "entry-exports"
         } else {
             "no-entry-exports"
         },
-        if config.show_cascade {
+        if config.show_cascade() {
             "cascade-shown"
         } else {
             "cascade-hidden"
         },
         &rules,
+        &config.rules.unserialized_settings(),
         &type_aware,
         &max_file_size,
         &input_files,
@@ -301,21 +326,19 @@ fn normalized_text(content: &[u8]) -> String {
 /// would prune directories on one machine and not on another. It skips hidden
 /// directories (the fallow cache lives there) and `node_modules`.
 fn fingerprint_walk_builder(root: &Path) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .filter_entry(|entry| {
-            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            if !is_dir || entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            !name.starts_with('.') && name != "node_modules"
-        });
-    builder
+    let sources = fallow_config::IgnoreFileSources {
+        git_ignore: true,
+        git_exclude: true,
+        git_global: false,
+    };
+    fallow_config::checked_walk_builder(root, sources, fallow_config::WalkKind::Serial, |entry| {
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if !is_dir || entry.depth() == 0 {
+            return true;
+        }
+        let name = entry.file_name().to_string_lossy();
+        !name.starts_with('.') && name != "node_modules"
+    })
 }
 
 /// The globs of the non-source files the analysis reads to resolve imports
@@ -360,8 +383,13 @@ fn input_files_digest(config: &ResolvedConfig) -> String {
     let root = config.root.as_path();
     let globs = resolution_file_globs(config);
     let mut files: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    if let Ok(content) = std::fs::read(root.join(".git/info/exclude")) {
+    if let Some(content) = read_input_file(root, &root.join(".git/info/exclude"), true) {
         files.insert(".git/info/exclude".to_owned(), normalized_text(&content));
+    }
+    for name in HIDDEN_INPUT_FILES {
+        if let Some(content) = read_input_file(root, &root.join(name), false) {
+            files.insert((*name).to_owned(), normalized_text(&content));
+        }
     }
     let mut project_configs: Vec<PathBuf> = Vec::new();
     for entry in fingerprint_walk_builder(root).build().flatten() {
@@ -376,10 +404,10 @@ fn input_files_digest(config: &ResolvedConfig) -> String {
         if !is_ignore_file && !globs.is_match(relative) {
             continue;
         }
-        if config.ignore_patterns.is_match(relative) {
+        if config.is_path_ignored(relative) {
             continue;
         }
-        if let Ok(content) = std::fs::read(entry.path()) {
+        if let Some(content) = read_input_file(root, entry.path(), is_ignore_file) {
             let key = StableFileKey::from_relative(relative).as_str().to_owned();
             files.insert(key, normalized_text(&content));
             if is_project_config_name(&name) {
@@ -397,47 +425,142 @@ fn input_files_digest(config: &ResolvedConfig) -> String {
     fallow_types::identity::fnv1a64_parts(&parts)
 }
 
-/// Follow the `extends` chain of one tsconfig or jsconfig file and add each
-/// file it names, also a file the walk did not see: one in a hidden
-/// directory, outside the root, or in `node_modules`.
+/// The content of one fingerprint input file: a regular file inside `root`
+/// with at most [`fallow_io::read_guard::DEFAULT_MAX_READ_BYTES`] bytes.
+///
+/// An ignore file passes the ignore file check of the walk instead, so a FIFO
+/// or a link to a device is never opened, and a link to a file elsewhere in
+/// the repository is read, as the walk reads it.
+fn read_input_file(root: &Path, path: &Path, is_ignore_file: bool) -> Option<Vec<u8>> {
+    if is_ignore_file {
+        if !fallow_config::readable_ignore_file(path, root) {
+            return None;
+        }
+        return fallow_io::read_guard::read_bytes_bounded(
+            path,
+            fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+        )
+        .ok();
+    }
+    fallow_io::read_guard::read_bytes_inside(
+        root,
+        path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    )
+    .ok()
+}
+
+/// Follow the `extends` and in-root `references` chains of one tsconfig or
+/// jsconfig file and add each file they name, including files the walk did not
+/// see (for example in a hidden directory or under a custom config filename).
 fn add_extends_chain(
     root: &Path,
     project_config: &Path,
     files: &mut std::collections::BTreeMap<String, String>,
 ) {
     let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+    seen.insert(fallow_config::tsconfig_dedup_key(project_config));
     let mut frontier: Vec<(PathBuf, usize)> = vec![(project_config.to_path_buf(), 0)];
     while let Some((current, depth)) = frontier.pop() {
-        if depth >= MAX_EXTENDS_DEPTH || !seen.insert(current.clone()) {
+        if depth >= MAX_EXTENDS_DEPTH {
             continue;
         }
-        for target in read_extends(&current).unwrap_or_default() {
-            let Some(next) = resolve_extends_target(root, &current, &target) else {
-                continue;
-            };
-            if let Ok(content) = std::fs::read(&next) {
-                files.insert(extends_key(root, &next), normalized_text(&content));
-                frontier.push((next, depth + 1));
+        let Some((extends_targets, reference_targets)) = read_project_config_links(&current) else {
+            continue;
+        };
+        for target in extends_targets {
+            if let Some(next) = resolve_extends_target(root, &current, &target) {
+                record_extends_target(root, next, depth + 1, &mut seen, files, &mut frontier);
+            }
+        }
+        for target in reference_targets {
+            if let Some(next) = resolve_reference_target(&current, &target) {
+                record_reference_target(root, next, depth + 1, &mut seen, files, &mut frontier);
             }
         }
     }
 }
 
-/// The `extends` targets of a tsconfig or jsconfig file: one string or an
-/// array of strings.
-fn read_extends(path: &Path) -> Option<Vec<String>> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = fallow_config::jsonc::parse_to_value(&content).ok()?;
-    match value.get("extends")? {
-        serde_json::Value::String(target) => Some(vec![target.clone()]),
-        serde_json::Value::Array(items) => Some(
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-        ),
-        _ => None,
+fn record_extends_target(
+    root: &Path,
+    next: PathBuf,
+    next_depth: usize,
+    seen: &mut FxHashSet<PathBuf>,
+    files: &mut std::collections::BTreeMap<String, String>,
+    frontier: &mut Vec<(PathBuf, usize)>,
+) {
+    if !seen.insert(fallow_config::tsconfig_dedup_key(&next)) {
+        return;
     }
+    if let Ok(content) = fallow_io::read_guard::read_bytes_bounded(
+        &next,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) {
+        files.insert(extends_key(root, &next), normalized_text(&content));
+        frontier.push((next, next_depth));
+    }
+}
+
+fn record_reference_target(
+    root: &Path,
+    next: PathBuf,
+    next_depth: usize,
+    seen: &mut FxHashSet<PathBuf>,
+    files: &mut std::collections::BTreeMap<String, String>,
+    frontier: &mut Vec<(PathBuf, usize)>,
+) {
+    let key = fallow_config::tsconfig_dedup_key(&next);
+    if seen.contains(&key) {
+        return;
+    }
+    if let Ok(content) = fallow_io::read_guard::read_bytes_inside(
+        root,
+        &next,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) {
+        seen.insert(key);
+        files.insert(extends_key(root, &next), normalized_text(&content));
+        frontier.push((next, next_depth));
+    }
+}
+
+/// The `extends` and `references[].path` targets of a tsconfig or jsconfig file.
+fn read_project_config_links(path: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    let content = fallow_io::read_guard::read_to_string_bounded(
+        path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    )
+    .ok()?;
+    let value: serde_json::Value =
+        fallow_config::jsonc::parse_to_value(content.trim_start_matches('\u{FEFF}')).ok()?;
+    let extends = match value.get("extends") {
+        Some(serde_json::Value::String(target)) => vec![target.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let references = value
+        .get("references")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path")?.as_str().map(str::to_owned))
+        .collect();
+    Some((extends, references))
+}
+
+/// The tsconfig file a `references[].path` entry names relative to `from`.
+fn resolve_reference_target(from: &Path, target: &str) -> Option<PathBuf> {
+    let normalized = target.replace('\\', "/");
+    let joined = fallow_io::path_guard::lexically_normalized(&from.parent()?.join(normalized));
+    let candidate = if joined.extension().is_some_and(|ext| ext == "json") {
+        joined
+    } else {
+        joined.join("tsconfig.json")
+    };
+    candidate.is_file().then_some(candidate)
 }
 
 /// The file an `extends` target names: a relative path from the extending
@@ -464,8 +587,7 @@ fn extends_key(root: &Path, path: &Path) -> String {
             format!(
                 "extends:{}",
                 path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|name| name.to_string_lossy().into_owned())
             )
         },
         |relative| StableFileKey::from_relative(relative).as_str().to_owned(),
@@ -479,7 +601,7 @@ fn finding_id_rule_is_off(id: &str, config: &ResolvedConfig) -> bool {
     let Some(kind) = id
         .split(':')
         .nth(1)
-        .and_then(fallow_types::suppress::IssueKind::parse)
+        .and_then(fallow_types::rules::Rule::from_code)
     else {
         return false;
     };
@@ -496,18 +618,62 @@ fn finding_id_rule_is_off(id: &str, config: &ResolvedConfig) -> bool {
 ///
 /// The full cross-workspace graph is still built before this helper runs, so
 /// cross-package imports are resolved. Only reported findings are narrowed.
-pub fn filter_to_workspaces(results: &mut AnalysisResults, ws_roots: &[PathBuf]) {
-    let any_under = |path: &Path| ws_roots.iter().any(|root| path.starts_with(root));
-    let pkg_jsons = ws_roots
-        .iter()
-        .map(|root| root.join("package.json"))
-        .collect::<Vec<_>>();
-    let in_pkg_jsons = |path: &Path| pkg_jsons.iter().any(|pkg| path == pkg);
+pub fn filter_to_workspaces(results: &mut AnalysisResults, scope: &WorkspaceScope) {
+    let members = WorkspaceMembers {
+        scope,
+        manifests: scope
+            .roots()
+            .iter()
+            .map(|root| root.join("package.json"))
+            .collect(),
+    };
+    crate::result_scope::retain_in_scope(results, &members);
+}
 
-    filter_workspace_source_findings(results, &any_under);
-    filter_workspace_dependency_findings(results, &any_under, &in_pkg_jsons);
-    filter_workspace_graph_findings(results, &any_under);
-    filter_workspace_policy_findings(results, &any_under);
+/// A workspace selection as a result scope.
+struct WorkspaceMembers<'a> {
+    scope: &'a WorkspaceScope,
+    /// The `package.json` of each selected root.
+    manifests: Vec<PathBuf>,
+}
+
+impl ResultScope for WorkspaceMembers<'_> {
+    fn keeps(&self, anchor: Anchor<'_>) -> bool {
+        match anchor {
+            Anchor::Line { path, .. } | Anchor::File { path } => self.scope.contains(path),
+        }
+    }
+
+    /// A dependency finding stays when its manifest is the manifest of a
+    /// selected root. Catalogs and overrides belong to the whole project, so a
+    /// workspace selection drops them.
+    fn keeps_project_finding(&self, finding: ProjectFinding<'_>) -> bool {
+        match finding {
+            ProjectFinding::ManifestDependency { manifest } => {
+                self.manifests.iter().any(|pkg| manifest == pkg)
+            }
+            ProjectFinding::CatalogReference { path } => self.scope.contains(path),
+            ProjectFinding::CatalogEntry
+            | ProjectFinding::EmptyCatalogGroup { .. }
+            | ProjectFinding::DependencyOverride { .. } => false,
+        }
+    }
+
+    fn keeps_security_finding(&self, finding: &SecurityFinding) -> bool {
+        self.scope.contains(&finding.path)
+    }
+
+    fn site_rule(&self) -> SiteRule {
+        SiteRule::AnySite
+    }
+
+    fn owner_rule(&self) -> OwnerRule {
+        OwnerRule::TrimOwners
+    }
+
+    fn component_rule(&self) -> ComponentRule {
+        ComponentRule::All
+    }
 }
 
 /// The scope of one dead-code run, as the surface resolved it.
@@ -515,9 +681,8 @@ pub fn filter_to_workspaces(results: &mut AnalysisResults, ws_roots: &[PathBuf])
 /// Every field is optional. A field that is `None` does not narrow the run.
 #[derive(Debug, Clone, Copy)]
 pub struct DeadCodeScope<'a> {
-    /// `--workspace`, `--changed-workspaces` and a positional path: the union
-    /// of these roots.
-    pub workspace_roots: Option<&'a [PathBuf]>,
+    /// `--workspace`, `--changed-workspaces` and a positional path.
+    pub workspace_roots: Option<&'a WorkspaceScope>,
     /// The resolved change scope: a global changed-file set or the
     /// configured package baselines.
     pub changes: Option<&'a ChangeScope>,
@@ -542,8 +707,10 @@ pub fn apply_scope(
     scope: &DeadCodeScope<'_>,
     config: &ResolvedConfig,
 ) {
-    // Chain scopes depend on source-owned enforcement, which must resolve before filtering.
+    // The component scopes read source-owned enforcement (prop-drilling chains, thin
+    // wrappers, duplicate prop shapes), so the severities must resolve before filtering.
     crate::effective_severity::apply_prop_drilling_severities(results, config);
+    crate::effective_severity::apply_component_shape_severities(results, config);
     if let Some(roots) = scope.workspace_roots {
         filter_to_workspaces(results, roots);
     }
@@ -558,6 +725,59 @@ pub fn apply_scope(
         clear_dependency_findings(results);
     }
     filter_configured_ignored_findings(results, config);
+    scope_public_package_candidates(scope, config);
+}
+
+/// Narrow the `public-package-candidate` hints in the diagnostic registry to
+/// the scope of the run. A surface that reads the registry after
+/// [`apply_scope`] gets the narrowed set.
+fn scope_public_package_candidates(scope: &DeadCodeScope<'_>, config: &ResolvedConfig) {
+    if scope.narrows() {
+        fallow_config::retain_workspace_diagnostics(config, |diagnostic| {
+            scope.keeps_diagnostic(diagnostic)
+        });
+    }
+}
+
+/// Narrow the `public-package-candidate` hints in `diagnostics` to the scope
+/// of the run, for a surface that read its diagnostics before [`apply_scope`].
+pub fn scope_workspace_diagnostics(
+    diagnostics: &mut Vec<fallow_config::WorkspaceDiagnostic>,
+    scope: &DeadCodeScope<'_>,
+) {
+    if scope.narrows() {
+        diagnostics.retain(|diagnostic| scope.keeps_diagnostic(diagnostic));
+    }
+}
+
+impl DeadCodeScope<'_> {
+    /// Whether the scope narrows the run at all.
+    fn narrows(&self) -> bool {
+        self.workspace_roots.is_some() || self.is_partial()
+    }
+
+    /// Whether the scope reports the findings of some files only.
+    fn is_partial(&self) -> bool {
+        self.changes.is_some_and(|changes| !changes.is_full())
+            || self.diff.is_some()
+            || self.files.is_some()
+    }
+
+    /// Whether a run with this scope keeps `diagnostic`.
+    ///
+    /// A workspace scope keeps the hint of each package inside the scope. A
+    /// change, diff or file scope reports the findings of some files, and the
+    /// hint counts the findings of a whole package, so such a run drops every
+    /// hint. Every other kind stays.
+    fn keeps_diagnostic(&self, diagnostic: &fallow_config::WorkspaceDiagnostic) -> bool {
+        if diagnostic.kind.public_package_candidate().is_none() {
+            return true;
+        }
+        !self.is_partial()
+            && self
+                .workspace_roots
+                .is_none_or(|roots| roots.contains(&diagnostic.path))
+    }
 }
 
 fn clear_dependency_findings(results: &mut AnalysisResults) {
@@ -570,11 +790,10 @@ fn clear_dependency_findings(results: &mut AnalysisResults) {
 }
 
 /// Scope dead-code results to findings affected by changed files.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "fallow standardizes on FxHashSet across the workspace"
-)]
-pub fn filter_by_changed_files(results: &mut AnalysisResults, changed_files: &FxHashSet<PathBuf>) {
+pub(crate) fn filter_by_changed_files(
+    results: &mut AnalysisResults,
+    changed_files: &FxHashSet<PathBuf>,
+) {
     crate::changed_files::filter_results_by_changed_files(results, changed_files);
 }
 
@@ -593,195 +812,6 @@ pub fn filter_configured_ignored_findings(results: &mut AnalysisResults, config:
     });
 }
 
-fn filter_workspace_source_findings(
-    results: &mut AnalysisResults,
-    any_under: &dyn Fn(&Path) -> bool,
-) {
-    results
-        .unused_files
-        .retain(|finding| any_under(&finding.file.path));
-    results
-        .unused_exports
-        .retain(|finding| any_under(&finding.export.path));
-    results
-        .unused_types
-        .retain(|finding| any_under(&finding.export.path));
-    results
-        .private_type_leaks
-        .retain(|finding| any_under(&finding.leak.path));
-    results
-        .deprecated_exports_in_use
-        .retain(|finding| any_under(&finding.export.path));
-    results
-        .unused_enum_members
-        .retain(|finding| any_under(&finding.member.path));
-    results
-        .unused_class_members
-        .retain(|finding| any_under(&finding.member.path));
-    results
-        .unused_store_members
-        .retain(|finding| any_under(&finding.member.path));
-    results
-        .unprovided_injects
-        .retain(|finding| any_under(&finding.inject.path));
-    results
-        .unrendered_components
-        .retain(|finding| any_under(&finding.component.path));
-    results
-        .unused_component_props
-        .retain(|finding| any_under(&finding.prop.path));
-    results
-        .absent_component_props
-        .retain(|finding| any_under(&finding.prop.path));
-    results
-        .unused_component_emits
-        .retain(|finding| any_under(&finding.emit.path));
-    results
-        .unused_component_inputs
-        .retain(|finding| any_under(&finding.input.path));
-    results
-        .unused_component_outputs
-        .retain(|finding| any_under(&finding.output.path));
-    results
-        .unused_svelte_events
-        .retain(|finding| any_under(&finding.event.path));
-    results
-        .unused_effect_layers
-        .retain(|finding| any_under(&finding.layer.path));
-    results
-        .unused_tagged_errors
-        .retain(|finding| any_under(&finding.error.path));
-    results
-        .unproduced_catch_tags
-        .retain(|finding| any_under(&finding.catch_tag.path));
-    results
-        .unused_server_actions
-        .retain(|finding| any_under(&finding.action.path));
-    results
-        .unused_load_data_keys
-        .retain(|finding| any_under(&finding.key.path));
-    results
-        .unresolved_imports
-        .retain(|finding| any_under(&finding.import.path));
-}
-
-fn filter_workspace_dependency_findings(
-    results: &mut AnalysisResults,
-    any_under: &dyn Fn(&Path) -> bool,
-    in_pkg_jsons: &dyn Fn(&Path) -> bool,
-) {
-    results
-        .unused_dependencies
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-    results
-        .unused_dev_dependencies
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-    results
-        .unused_optional_dependencies
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-    results
-        .type_only_dependencies
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-    results
-        .test_only_dependencies
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-    results
-        .dev_dependencies_in_production
-        .retain(|finding| in_pkg_jsons(&finding.dep.path));
-
-    results.unlisted_dependencies.retain(|finding| {
-        finding
-            .dep
-            .imported_from
-            .iter()
-            .any(|source| any_under(&source.path))
-    });
-    results.unused_dependency_overrides.clear();
-    results.misconfigured_dependency_overrides.clear();
-}
-
-fn filter_workspace_graph_findings(
-    results: &mut AnalysisResults,
-    any_under: &dyn Fn(&Path) -> bool,
-) {
-    for duplicate in &mut results.duplicate_exports {
-        duplicate
-            .export
-            .locations
-            .retain(|location| any_under(&location.path));
-    }
-    results
-        .duplicate_exports
-        .retain(|duplicate| duplicate.export.locations.len() >= 2);
-
-    results
-        .circular_dependencies
-        .retain(|cycle| cycle.cycle.files.iter().any(|path| any_under(path)));
-
-    results
-        .re_export_cycles
-        .retain(|cycle| cycle.cycle.files.iter().any(|path| any_under(path)));
-
-    results
-        .package_cycles
-        .retain(|cycle| cycle.cycle.edges.iter().any(|edge| any_under(&edge.path)));
-}
-
-fn filter_workspace_policy_findings(
-    results: &mut AnalysisResults,
-    any_under: &dyn Fn(&Path) -> bool,
-) {
-    results
-        .boundary_violations
-        .retain(|finding| any_under(&finding.violation.from_path));
-    results
-        .boundary_coverage_violations
-        .retain(|finding| any_under(&finding.violation.path));
-    results
-        .boundary_call_violations
-        .retain(|finding| any_under(&finding.violation.path));
-    results
-        .policy_violations
-        .retain(|finding| any_under(&finding.violation.path));
-
-    results
-        .stale_suppressions
-        .retain(|finding| any_under(&finding.path));
-
-    results
-        .security_findings
-        .retain(|finding| any_under(&finding.path));
-    results
-        .security_unresolved_callee_diagnostics
-        .retain(|finding| any_under(&finding.path));
-
-    results.unused_catalog_entries.clear();
-    results.empty_catalog_groups.clear();
-    results
-        .unresolved_catalog_references
-        .retain(|finding| any_under(&finding.reference.path));
-
-    results
-        .invalid_client_exports
-        .retain(|finding| any_under(&finding.export.path));
-
-    results
-        .mixed_client_server_barrels
-        .retain(|finding| any_under(&finding.barrel.path));
-
-    results
-        .misplaced_directives
-        .retain(|finding| any_under(&finding.directive_site.path));
-
-    results
-        .route_collisions
-        .retain(|finding| any_under(&finding.collision.path));
-
-    results
-        .dynamic_segment_name_conflicts
-        .retain(|finding| any_under(&finding.conflict.path));
-}
-
 /// Remove findings whose effective severity is `Off` from an analysis result.
 ///
 /// Every surface that reports findings runs this pass: the `check` command
@@ -795,7 +825,7 @@ fn filter_workspace_policy_findings(
 /// appended.
 ///
 /// When overrides are configured, per-file rule resolution is used for
-/// file-scoped issue types. Circular dependencies resolve against every file in
+/// file-scoped rules. Circular dependencies resolve against every file in
 /// the cycle. Non-file-scoped issues (unused deps, unlisted deps, duplicate
 /// exports) use the base rules only.
 pub fn apply_rule_severities(results: &mut AnalysisResults, config: &ResolvedConfig) {
@@ -812,26 +842,27 @@ pub fn apply_rule_severities(results: &mut AnalysisResults, config: &ResolvedCon
     apply_base_collection_rules(results, rules);
     hide_cascade_findings(results, config);
     apply_effective_severities(results, config);
+    crate::dead_code_export_hints::add_unused_export_config_actions(results, config);
 }
 
-/// Hide the export and member findings of unused files.
+/// Hide the export, member and namespace-escape findings of unused files.
 ///
 /// Deleting an unused file removes every unused export, unused type, unused
-/// class member and unused enum member in it, so these findings add no
-/// information to the report. The pass runs inside the rule pass, so every
-/// surface that reports findings hides the same set.
+/// class member, unused enum member and namespace escape in it, so these
+/// findings add no information to the report. The pass runs inside the rule
+/// pass, so every surface that reports findings hides the same set.
 ///
 /// A finding is hidden only when the report lists its file in
 /// `unused_files`, or when an inline `fallow-ignore-file unused-file` comment
-/// suppressed that file. A scope, an issue-type selection without unused
+/// suppressed that file. A scope, a rule selection without unused
 /// files, an `ignoreFindings` pattern or an `off` rule that removes the file
-/// from the report therefore hides nothing in that file. The issue-type
+/// from the report therefore hides nothing in that file. The rule
 /// filters clear the suppressed files too, so they must run before this pass.
 /// The baseline runs after this pass, so a baseline entry for the unused file
 /// does not make its findings visible again. `showCascade` keeps every
 /// finding.
-pub fn hide_cascade_findings(results: &mut AnalysisResults, config: &ResolvedConfig) {
-    if config.show_cascade {
+fn hide_cascade_findings(results: &mut AnalysisResults, config: &ResolvedConfig) {
+    if config.show_cascade() {
         return;
     }
     let reported = results.unused_files.iter().map(|f| &f.file.path);
@@ -851,6 +882,15 @@ fn apply_base_collection_rules(results: &mut AnalysisResults, rules: &RulesConfi
     if rules.unused_dependencies == Severity::Off {
         results.unused_dependencies.clear();
     }
+    if rules.unconsumed_workspace_exports == Severity::Off {
+        results.unconsumed_workspace_exports.clear();
+    }
+    if rules.unused_package_imports == Severity::Off {
+        results.unused_package_imports.clear();
+    }
+    if rules.missing_package_targets == Severity::Off {
+        results.missing_package_targets.clear();
+    }
     if rules.unused_dev_dependencies == Severity::Off {
         results.unused_dev_dependencies.clear();
     }
@@ -860,8 +900,14 @@ fn apply_base_collection_rules(results: &mut AnalysisResults, rules: &RulesConfi
     if rules.unlisted_dependencies == Severity::Off {
         results.unlisted_dependencies.clear();
     }
+    if rules.unlisted_binaries == Severity::Off {
+        results.unlisted_binaries.clear();
+    }
     if rules.duplicate_exports == Severity::Off {
         results.duplicate_exports.clear();
+    }
+    if rules.duplicate_export_aliases == Severity::Off {
+        results.duplicate_export_aliases.clear();
     }
     if rules.type_only_dependencies == Severity::Off {
         results.type_only_dependencies.clear();
@@ -883,7 +929,11 @@ fn apply_base_collection_rules(results: &mut AnalysisResults, rules: &RulesConfi
     }
     if rules.boundary_violation == Severity::Off {
         results.boundary_violations.clear();
+    }
+    if rules.boundary_coverage == Severity::Off {
         results.boundary_coverage_violations.clear();
+    }
+    if rules.boundary_call_violation == Severity::Off {
         results.boundary_call_violations.clear();
     }
     if rules.policy_violation == Severity::Off {
@@ -959,10 +1009,52 @@ fn apply_core_dead_code_override_rules(results: &mut AnalysisResults, config: &R
             .unused_store_members
             != Severity::Off
     });
+    results.unused_namespace_members.retain(|m| {
+        config
+            .resolve_rules_for_path(&m.member.path)
+            .unused_namespace_members
+            != Severity::Off
+    });
+    results.unused_protected_class_members.retain(|m| {
+        config
+            .resolve_rules_for_path(&m.member.path)
+            .unused_protected_class_members
+            != Severity::Off
+    });
+    results.namespace_escapes.retain(|e| {
+        config
+            .resolve_rules_for_path(&e.escape.path)
+            .namespace_escapes
+            != Severity::Off
+    });
+    results.test_only_exports.retain(|t| {
+        config
+            .resolve_rules_for_path(&t.export.path)
+            .test_only_exports
+            != Severity::Off
+    });
+    results
+        .test_only_files
+        .retain(|t| config.resolve_rules_for_path(&t.file.path).test_only_files != Severity::Off);
+    results
+        .low_signal_tests
+        .retain(|t| config.resolve_rules_for_path(&t.test.path).low_signal_tests != Severity::Off);
+    results.missing_unique_constraints.retain(|c| {
+        config
+            .resolve_rules_for_path(&c.create.path)
+            .missing_unique_constraints
+            != Severity::Off
+    });
     results.unprovided_injects.retain(|f| {
         config
             .resolve_rules_for_path(&f.inject.path)
             .unprovided_injects
+            != Severity::Off
+    });
+    results.writes_outside_transaction.retain(|f| {
+        config
+            .resolve_rules_for_path(&f.write.path)
+            .writes_outside_transaction
             != Severity::Off
     });
     results.unresolved_imports.retain(|i| {
@@ -996,6 +1088,12 @@ fn apply_component_dead_code_override_rules(
             .absent_component_props
             != Severity::Off
     });
+    results.constant_parameters.retain(|p| {
+        config
+            .resolve_rules_for_path(&p.parameter.path)
+            .constant_parameters
+            != Severity::Off
+    });
     results.unused_component_emits.retain(|e| {
         config
             .resolve_rules_for_path(&e.emit.path)
@@ -1024,6 +1122,12 @@ fn apply_component_dead_code_override_rules(
         config
             .resolve_rules_for_path(&e.layer.path)
             .unused_effect_layers
+            != Severity::Off
+    });
+    results.duplicate_export_aliases.retain(|finding| {
+        config
+            .resolve_rules_for_path(&finding.alias.path)
+            .duplicate_export_aliases
             != Severity::Off
     });
     results.unused_tagged_errors.retain(|e| {
@@ -1060,6 +1164,12 @@ fn apply_catalog_override_rules(results: &mut AnalysisResults, config: &Resolved
         } else {
             rules.stale_suppressions != Severity::Off
         }
+    });
+    results.suppressed_semantic_groups.retain(|g| {
+        config
+            .resolve_rules_for_path(&g.stale_entry.path)
+            .stale_suppressions
+            != Severity::Off
     });
     results.unresolved_catalog_references.retain(|r| {
         config
@@ -1161,6 +1271,33 @@ fn clear_base_core_dead_code(results: &mut AnalysisResults, rules: &RulesConfig)
     if rules.unused_store_members == Severity::Off {
         results.unused_store_members.clear();
     }
+    if rules.unused_namespace_members == Severity::Off {
+        results.unused_namespace_members.clear();
+    }
+    if rules.unused_protected_class_members == Severity::Off {
+        results.unused_protected_class_members.clear();
+    }
+    if rules.namespace_escapes == Severity::Off {
+        results.namespace_escapes.clear();
+    }
+    if rules.test_only_exports == Severity::Off {
+        results.test_only_exports.clear();
+    }
+    if rules.test_only_files == Severity::Off {
+        results.test_only_files.clear();
+    }
+    if rules.unconsumed_workspace_exports == Severity::Off {
+        results.unconsumed_workspace_exports.clear();
+    }
+    if rules.unused_package_imports == Severity::Off {
+        results.unused_package_imports.clear();
+    }
+    if rules.missing_package_targets == Severity::Off {
+        results.missing_package_targets.clear();
+    }
+    if rules.low_signal_tests == Severity::Off {
+        results.low_signal_tests.clear();
+    }
     if rules.unprovided_injects == Severity::Off {
         results.unprovided_injects.clear();
     }
@@ -1179,6 +1316,9 @@ fn clear_base_component_dead_code(results: &mut AnalysisResults, rules: &RulesCo
     }
     if rules.absent_component_props == Severity::Off {
         results.absent_component_props.clear();
+    }
+    if rules.constant_parameters == Severity::Off {
+        results.constant_parameters.clear();
     }
     if rules.unused_component_emits == Severity::Off {
         results.unused_component_emits.clear();
@@ -1212,6 +1352,12 @@ fn clear_base_component_dead_code(results: &mut AnalysisResults, rules: &RulesCo
 /// Apply base stale-suppression retention and clear framework findings whose
 /// base rule is Off.
 fn clear_base_suppression_and_framework(results: &mut AnalysisResults, rules: &RulesConfig) {
+    if rules.writes_outside_transaction == Severity::Off {
+        results.writes_outside_transaction.clear();
+    }
+    if rules.missing_unique_constraints == Severity::Off {
+        results.missing_unique_constraints.clear();
+    }
     results.stale_suppressions.retain(|s| {
         if s.missing_reason {
             rules.require_suppression_reason != Severity::Off
@@ -1219,6 +1365,9 @@ fn clear_base_suppression_and_framework(results: &mut AnalysisResults, rules: &R
             rules.stale_suppressions != Severity::Off
         }
     });
+    if rules.stale_suppressions == Severity::Off {
+        results.suppressed_semantic_groups.clear();
+    }
     if rules.invalid_client_export == Severity::Off {
         results.invalid_client_exports.clear();
     }
@@ -1246,13 +1395,13 @@ fn apply_boundary_override_rules(results: &mut AnalysisResults, config: &Resolve
     results.boundary_coverage_violations.retain(|v| {
         config
             .resolve_rules_for_path(&v.violation.path)
-            .boundary_violation
+            .boundary_coverage
             != Severity::Off
     });
     results.boundary_call_violations.retain(|v| {
         config
             .resolve_rules_for_path(&v.violation.path)
-            .boundary_violation
+            .boundary_call_violation
             != Severity::Off
     });
     results.policy_violations.retain(|v| {
@@ -1264,782 +1413,5 @@ fn apply_boundary_override_rules(results: &mut AnalysisResults, config: &Resolve
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use fallow_config::{WorkspaceDiagnostic, WorkspaceDiagnosticKind};
-    use fallow_types::output_dead_code::{
-        BoundaryViolationFinding, CircularDependencyFinding, DuplicateExportFinding,
-        PrivateTypeLeakFinding, UnlistedDependencyFinding, UnusedClassMemberFinding,
-        UnusedEnumMemberFinding, UnusedExportFinding, UnusedFileFinding, UnusedTypeFinding,
-    };
-    use fallow_types::results::{
-        BoundaryViolation, CircularDependency, DuplicateExport, DuplicateLocation, ImportSite,
-        PrivateTypeLeak, UnlistedDependency, UnusedExport, UnusedFile, UnusedMember,
-    };
-
-    #[test]
-    fn finding_id_filter_keeps_request_order_and_drops_duplicates() {
-        let a = "dc1:unused-export:0123456789abcdef";
-        let b = "dc1:unused-file:0123456789abcdef~1";
-
-        let filter = FindingIdFilter::parse(&[b, a, b])
-            .expect("valid ids")
-            .expect("a filter");
-
-        assert_eq!(filter.requested, vec![b.to_owned(), a.to_owned()]);
-        assert_eq!(FindingIdFilter::parse::<&str>(&[]), Ok(None));
-    }
-
-    #[test]
-    fn normalized_text_ignores_line_endings_and_trailing_newlines() {
-        assert_eq!(normalized_text(b"dist\r\nbuild\r\n"), "dist\nbuild");
-        assert_eq!(normalized_text(b"dist\nbuild\n\n"), "dist\nbuild");
-        assert_eq!(normalized_text(b"dist\nbuild"), "dist\nbuild");
-        assert_ne!(
-            normalized_text(b"dist\nbuild"),
-            normalized_text(b"dist\nbuilt")
-        );
-    }
-
-    #[test]
-    fn a_crlf_checkout_has_the_same_fingerprint_as_an_lf_checkout() {
-        let write_project = |line_end: &str| {
-            let dir = tempfile::tempdir().expect("project");
-            let root = dir.path();
-            std::fs::create_dir_all(root.join("src")).expect("src");
-            std::fs::write(
-                root.join(".gitignore"),
-                format!("dist{line_end}coverage{line_end}"),
-            )
-            .expect("gitignore");
-            std::fs::write(
-                root.join("package.json"),
-                format!("{{{line_end}  \"name\": \"crlf\"{line_end}}}{line_end}"),
-            )
-            .expect("package.json");
-            dir
-        };
-        let config_at = |root: &std::path::Path| {
-            fallow_config::FallowConfig::default().resolve(
-                root.to_path_buf(),
-                fallow_config::OutputFormat::Json,
-                1,
-                true,
-                true,
-                None,
-            )
-        };
-        let lf = write_project("\n");
-        let crlf = write_project("\r\n");
-
-        assert_eq!(
-            analysis_fingerprint_for_version(&config_at(lf.path()), "1.0.0"),
-            analysis_fingerprint_for_version(&config_at(crlf.path()), "1.0.0")
-        );
-    }
-
-    #[test]
-    fn a_tsconfig_extends_target_outside_the_walk_is_an_input() {
-        let dir = tempfile::tempdir().expect("project");
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".config")).expect("hidden dir");
-        std::fs::write(
-            root.join("tsconfig.json"),
-            r#"{ "extends": "./.config/tsconfig.base.json" }"#,
-        )
-        .expect("tsconfig");
-        let base = root.join(".config/tsconfig.base.json");
-        std::fs::write(&base, r#"{ "compilerOptions": { "baseUrl": "." } }"#).expect("base");
-        let config = fallow_config::FallowConfig::default().resolve(
-            root.to_path_buf(),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        let before = analysis_fingerprint_for_version(&config, "1.0.0");
-
-        std::fs::write(&base, r#"{ "compilerOptions": { "baseUrl": "src" } }"#).expect("edit");
-
-        assert_ne!(analysis_fingerprint_for_version(&config, "1.0.0"), before);
-    }
-
-    #[test]
-    fn analysis_fingerprint_depends_on_the_version_and_not_on_the_root() {
-        let config_at = |root: &std::path::Path| {
-            fallow_config::FallowConfig::default().resolve(
-                root.to_path_buf(),
-                fallow_config::OutputFormat::Json,
-                1,
-                true,
-                true,
-                None,
-            )
-        };
-        let a = tempfile::tempdir().expect("project a");
-        let b = tempfile::tempdir().expect("project b");
-        let config_a = config_at(a.path());
-        let config_b = config_at(b.path());
-
-        let base = analysis_fingerprint_for_version(&config_a, "1.0.0");
-        assert!(base.starts_with("af1:"), "{base}");
-        assert_eq!(base, analysis_fingerprint_for_version(&config_a, "1.0.0"));
-        assert_eq!(base, analysis_fingerprint_for_version(&config_b, "1.0.0"));
-        assert_ne!(base, analysis_fingerprint_for_version(&config_a, "1.0.1"));
-    }
-
-    #[test]
-    fn finding_id_filter_refuses_a_malformed_id() {
-        let error = FindingIdFilter::parse(&["dc1:unused-export:helper"])
-            .expect_err("malformed id refused");
-
-        assert!(error.contains("dc1:unused-export:helper"), "{error}");
-    }
-
-    #[test]
-    fn finding_id_rule_is_off_reads_rules_and_overrides() {
-        let id = "dc1:unused-export:0123456789abcdef";
-        let mut config = fallow_config::FallowConfig::default().resolve(
-            PathBuf::from("/repo"),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        assert!(!finding_id_rule_is_off(id, &config));
-
-        config.rules.unused_exports = Severity::Off;
-        assert!(finding_id_rule_is_off(id, &config));
-        assert!(!finding_id_rule_is_off(
-            "dc1:unused-file:0123456789abcdef",
-            &config
-        ));
-
-        let with_override = serde_json::from_str::<fallow_config::FallowConfig>(
-            r#"{"overrides":[{"files":["src/a.ts"],"rules":{"unused-exports":"off"}}]}"#,
-        )
-        .expect("config parses")
-        .resolve(
-            PathBuf::from("/repo"),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        assert!(finding_id_rule_is_off(id, &with_override));
-    }
-
-    #[test]
-    fn workspace_filter_keeps_findings_under_workspace_root() {
-        let root = PathBuf::from("/repo/packages/app");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/unused.ts"),
-            }));
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/repo/packages/docs/src/unused.ts"),
-            }));
-
-        filter_to_workspaces(&mut results, std::slice::from_ref(&root));
-
-        assert_eq!(results.unused_files.len(), 1);
-        assert_eq!(
-            results.unused_files[0].file.path,
-            root.join("src/unused.ts")
-        );
-    }
-
-    #[test]
-    fn configured_filter_removes_findings_added_after_engine_analysis() {
-        let project = tempfile::tempdir().expect("project");
-        let config = serde_json::from_str::<fallow_config::FallowConfig>(
-            r#"{"ignoreFindings":["src/hidden.ts"]}"#,
-        )
-        .expect("config parses")
-        .resolve(
-            project.path().to_path_buf(),
-            fallow_config::OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        );
-        let mut results = AnalysisResults::default();
-        results
-            .private_type_leaks
-            .push(PrivateTypeLeakFinding::with_actions(PrivateTypeLeak {
-                path: project.path().join("src/hidden.ts"),
-                export_name: "publicApi".to_string(),
-                type_name: "PrivateShape".to_string(),
-                line: 1,
-                col: 0,
-                span_start: 0,
-                semantic: None,
-            }));
-        results
-            .boundary_violations
-            .push(BoundaryViolationFinding::with_actions(BoundaryViolation {
-                from_path: project.path().join("src/hidden.ts"),
-                to_path: project.path().join("src/data.ts"),
-                from_zone: "ui".to_string(),
-                to_zone: "data".to_string(),
-                import_specifier: "./data".to_string(),
-                line: 1,
-                col: 0,
-                via_path: None,
-            }));
-
-        filter_configured_ignored_findings(&mut results, &config);
-
-        assert!(results.private_type_leaks.is_empty());
-        assert_eq!(results.boundary_violations.len(), 1);
-    }
-
-    fn unmatched_patterns(diagnostics: &[WorkspaceDiagnostic]) -> Vec<(&'static str, String)> {
-        diagnostics
-            .iter()
-            .filter_map(|diagnostic| match &diagnostic.kind {
-                WorkspaceDiagnosticKind::IgnoreFindingsPatternUnmatched { pattern } => {
-                    Some(("ignoreFindings", pattern.clone()))
-                }
-                WorkspaceDiagnosticKind::IgnoreDependenciesGlobUnmatched { pattern } => {
-                    Some(("ignoreDependencies", pattern.clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn write_manifest(root: &Path, dependencies: &str) {
-        std::fs::write(
-            root.join("package.json"),
-            format!(
-                r#"{{"name":"app","private":true,"main":"src/index.ts","dependencies":{dependencies}}}"#
-            ),
-        )
-        .expect("write package.json");
-    }
-
-    #[test]
-    fn config_pattern_diagnostics_describe_the_latest_pass_only() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        std::fs::create_dir_all(root.join("src")).expect("create src");
-        std::fs::write(root.join("src/index.ts"), "export const main = 1;\n").expect("write entry");
-        std::fs::write(root.join("src/orphan.ts"), "export const orphan = 1;\n")
-            .expect("write orphan");
-        write_manifest(root, r#"{"@acme/lib":"1.0.0"}"#);
-        let config = serde_json::from_str::<fallow_config::FallowConfig>(
-            r#"{"ignoreDependencies":["@acme/*","@typo/*"],"ignoreFindings":["src/legcy/**"]}"#,
-        )
-        .expect("config parses")
-        .resolve(
-            root.to_path_buf(),
-            fallow_config::OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        );
-
-        crate::session::AnalysisSession::from_resolved_config(config.clone())
-            .expect("session")
-            .analyze_dead_code()
-            .expect("first pass");
-        assert_eq!(
-            unmatched_patterns(&config_pattern_diagnostics(&config, true)),
-            vec![
-                ("ignoreFindings", "src/legcy/**".to_owned()),
-                ("ignoreDependencies", "@typo/*".to_owned()),
-            ]
-        );
-        assert_eq!(
-            unmatched_patterns(&config_pattern_diagnostics(&config, false)),
-            vec![("ignoreFindings", "src/legcy/**".to_owned())],
-            "a run that reports no dependency findings omits the dependency globs"
-        );
-
-        // A long-lived process keeps the config. The second pass must not
-        // inherit the `@acme/*` hit of the first pass.
-        write_manifest(root, r#"{"react":"1.0.0"}"#);
-        crate::session::AnalysisSession::from_resolved_config(config.clone())
-            .expect("session")
-            .analyze_dead_code()
-            .expect("second pass");
-        assert_eq!(
-            unmatched_patterns(&config_pattern_diagnostics(&config, true)),
-            vec![
-                ("ignoreFindings", "src/legcy/**".to_owned()),
-                ("ignoreDependencies", "@acme/*".to_owned()),
-                ("ignoreDependencies", "@typo/*".to_owned()),
-            ]
-        );
-    }
-
-    fn config_with_override(
-        pattern: &str,
-        configure: impl FnOnce(&mut fallow_config::PartialRulesConfig),
-    ) -> ResolvedConfig {
-        let mut partial = fallow_config::PartialRulesConfig::default();
-        configure(&mut partial);
-        fallow_config::FallowConfig {
-            rules: RulesConfig {
-                private_type_leaks: Severity::Warn,
-                ..RulesConfig::default()
-            },
-            overrides: vec![fallow_config::ConfigOverride {
-                files: vec![pattern.to_string()],
-                rules: partial,
-            }],
-            ..fallow_config::FallowConfig::default()
-        }
-        .resolve(
-            PathBuf::from("/project"),
-            fallow_config::OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        )
-    }
-
-    fn unused_export(path: &str) -> UnusedExportFinding {
-        UnusedExportFinding::with_actions(UnusedExport {
-            path: PathBuf::from(path),
-            export_name: "Unused".to_string(),
-            is_type_only: false,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        })
-    }
-
-    fn private_type_leak(path: &str) -> PrivateTypeLeakFinding {
-        PrivateTypeLeakFinding::with_actions(PrivateTypeLeak {
-            path: PathBuf::from(path),
-            export_name: "Unused".to_string(),
-            type_name: "Props".to_string(),
-            line: 1,
-            col: 0,
-            span_start: 0,
-            semantic: None,
-        })
-    }
-
-    fn overridden_fixture() -> AnalysisResults {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(unused_export("/project/src/ui/kit.ts"));
-        results
-            .unused_exports
-            .push(unused_export("/project/src/lib/util.ts"));
-        results
-            .private_type_leaks
-            .push(private_type_leak("/project/src/ui/kit.ts"));
-        results
-            .private_type_leaks
-            .push(private_type_leak("/project/src/lib/util.ts"));
-        results
-    }
-
-    #[test]
-    fn rule_severities_drop_findings_only_on_overridden_paths() {
-        let config = config_with_override("src/ui/**", |rules| {
-            rules.unused_exports = Some(Severity::Off);
-            rules.private_type_leaks = Some(Severity::Off);
-        });
-        let mut results = overridden_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        assert_eq!(
-            results
-                .unused_exports
-                .iter()
-                .map(|finding| finding.export.path.clone())
-                .collect::<Vec<_>>(),
-            vec![PathBuf::from("/project/src/lib/util.ts")]
-        );
-        assert_eq!(
-            results
-                .private_type_leaks
-                .iter()
-                .map(|finding| finding.leak.path.clone())
-                .collect::<Vec<_>>(),
-            vec![PathBuf::from("/project/src/lib/util.ts")]
-        );
-    }
-
-    #[test]
-    fn rule_severities_are_idempotent() {
-        // The editor path resolves severities once after analysis and again
-        // after type-aware reconciliation, so a second pass must not change
-        // the result set.
-        let config = config_with_override("src/ui/**", |rules| {
-            rules.unused_exports = Some(Severity::Off);
-            rules.private_type_leaks = Some(Severity::Off);
-        });
-
-        let mut once = overridden_fixture();
-        apply_rule_severities(&mut once, &config);
-        let mut twice = overridden_fixture();
-        apply_rule_severities(&mut twice, &config);
-        apply_rule_severities(&mut twice, &config);
-
-        assert_eq!(
-            once.unused_exports
-                .iter()
-                .map(|finding| finding.export.path.clone())
-                .collect::<Vec<_>>(),
-            twice
-                .unused_exports
-                .iter()
-                .map(|finding| finding.export.path.clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            once.private_type_leaks
-                .iter()
-                .map(|finding| finding.leak.path.clone())
-                .collect::<Vec<_>>(),
-            twice
-                .private_type_leaks
-                .iter()
-                .map(|finding| finding.leak.path.clone())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn rule_severities_keep_a_cycle_when_any_member_file_stays_enabled() {
-        let config = config_with_override("src/ui/**", |rules| {
-            rules.circular_dependencies = Some(Severity::Off);
-        });
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/src/ui/a.ts"),
-                        PathBuf::from("/project/src/lib/b.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/src/ui/c.ts"),
-                        PathBuf::from("/project/src/ui/d.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-
-        apply_rule_severities(&mut results, &config);
-
-        assert_eq!(results.circular_dependencies.len(), 1);
-        assert_eq!(
-            results.circular_dependencies[0].cycle.files[0],
-            PathBuf::from("/project/src/ui/a.ts")
-        );
-    }
-
-    #[test]
-    fn rule_severities_clear_base_rules_without_overrides() {
-        let config = fallow_config::FallowConfig {
-            rules: RulesConfig {
-                unused_exports: Severity::Off,
-                private_type_leaks: Severity::Warn,
-                ..RulesConfig::default()
-            },
-            ..fallow_config::FallowConfig::default()
-        }
-        .resolve(
-            PathBuf::from("/project"),
-            fallow_config::OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        );
-        let mut results = overridden_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        assert!(results.unused_exports.is_empty());
-        assert_eq!(results.private_type_leaks.len(), 2);
-    }
-
-    const DEAD_FILE: &str = "/project/src/dead.ts";
-    const LIVE_FILE: &str = "/project/src/live.ts";
-
-    fn resolve(config: fallow_config::FallowConfig) -> ResolvedConfig {
-        config.resolve(
-            PathBuf::from("/project"),
-            fallow_config::OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        )
-    }
-
-    fn member(path: &str, kind: fallow_types::extract::MemberKind) -> UnusedMember {
-        UnusedMember {
-            path: PathBuf::from(path),
-            parent_name: "Parent".to_string(),
-            member_name: "member".to_string(),
-            kind,
-            line: 2,
-            col: 0,
-        }
-    }
-
-    fn unused_type(path: &str) -> UnusedTypeFinding {
-        let mut export = unused_export(path).export;
-        export.is_type_only = true;
-        UnusedTypeFinding::with_actions(export)
-    }
-
-    /// One finding of each cascade kind in `DEAD_FILE` and in `LIVE_FILE`,
-    /// plus findings of other kinds that touch `DEAD_FILE`.
-    fn cascade_fixture() -> AnalysisResults {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from(DEAD_FILE),
-            }));
-        for path in [DEAD_FILE, LIVE_FILE] {
-            results.unused_exports.push(unused_export(path));
-            results.unused_types.push(unused_type(path));
-            results
-                .unused_enum_members
-                .push(UnusedEnumMemberFinding::with_actions(member(
-                    path,
-                    fallow_types::extract::MemberKind::EnumMember,
-                )));
-            results
-                .unused_class_members
-                .push(UnusedClassMemberFinding::with_actions(member(
-                    path,
-                    fallow_types::extract::MemberKind::ClassMethod,
-                )));
-        }
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "Shared".to_string(),
-                locations: [DEAD_FILE, LIVE_FILE]
-                    .iter()
-                    .map(|path| DuplicateLocation {
-                        path: PathBuf::from(path),
-                        line: 1,
-                        col: 0,
-                    })
-                    .collect(),
-            }));
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![PathBuf::from(DEAD_FILE), PathBuf::from(LIVE_FILE)],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "left-pad".to_string(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from(DEAD_FILE),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-        results
-            .boundary_violations
-            .push(BoundaryViolationFinding::with_actions(BoundaryViolation {
-                from_path: PathBuf::from(DEAD_FILE),
-                to_path: PathBuf::from(LIVE_FILE),
-                from_zone: "ui".to_string(),
-                to_zone: "data".to_string(),
-                import_specifier: "./live".to_string(),
-                line: 1,
-                col: 0,
-                via_path: None,
-            }));
-        results
-    }
-
-    fn cascade_paths(results: &AnalysisResults) -> Vec<Vec<PathBuf>> {
-        vec![
-            results
-                .unused_exports
-                .iter()
-                .map(|f| f.export.path.clone())
-                .collect(),
-            results
-                .unused_types
-                .iter()
-                .map(|f| f.export.path.clone())
-                .collect(),
-            results
-                .unused_enum_members
-                .iter()
-                .map(|f| f.member.path.clone())
-                .collect(),
-            results
-                .unused_class_members
-                .iter()
-                .map(|f| f.member.path.clone())
-                .collect(),
-        ]
-    }
-
-    #[test]
-    fn rule_pass_hides_the_cascade_kinds_of_unused_files() {
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        let live = vec![PathBuf::from(LIVE_FILE)];
-        assert_eq!(cascade_paths(&results), vec![live; 4]);
-        assert_eq!(results.cascade_hidden, 4);
-        assert_eq!(results.cascade.hidden.len(), 4);
-        assert_eq!(results.unused_files.len(), 1, "the unused file stays");
-    }
-
-    #[test]
-    fn rule_pass_keeps_other_kinds_in_unused_files() {
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        assert_eq!(results.duplicate_exports.len(), 1);
-        assert_eq!(results.circular_dependencies.len(), 1);
-        assert_eq!(results.unlisted_dependencies.len(), 1);
-        assert_eq!(results.boundary_violations.len(), 1);
-    }
-
-    #[test]
-    fn show_cascade_keeps_every_finding() {
-        let config = resolve(fallow_config::FallowConfig {
-            show_cascade: true,
-            ..fallow_config::FallowConfig::default()
-        });
-        let mut results = cascade_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        let both = vec![PathBuf::from(DEAD_FILE), PathBuf::from(LIVE_FILE)];
-        assert_eq!(cascade_paths(&results), vec![both; 4]);
-        assert_eq!(results.cascade_hidden, 0);
-    }
-
-    #[test]
-    fn unused_files_rule_off_for_the_file_keeps_its_findings() {
-        let config = config_with_override("src/dead.ts", |rules| {
-            rules.unused_files = Some(Severity::Off);
-        });
-        let mut results = cascade_fixture();
-
-        apply_rule_severities(&mut results, &config);
-
-        assert!(results.unused_files.is_empty());
-        let both = vec![PathBuf::from(DEAD_FILE), PathBuf::from(LIVE_FILE)];
-        assert_eq!(cascade_paths(&results), vec![both; 4]);
-        assert_eq!(results.cascade_hidden, 0);
-    }
-
-    #[test]
-    fn a_suppressed_unused_file_still_hides_its_findings() {
-        // An inline `fallow-ignore-file unused-file` comment removes the file
-        // from `unused_files`, and the detector records it as suppressed.
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-        results.unused_files.clear();
-        results.cascade.suppressed_unused_files = vec![PathBuf::from(DEAD_FILE)];
-
-        apply_rule_severities(&mut results, &config);
-
-        let live = vec![PathBuf::from(LIVE_FILE)];
-        assert_eq!(cascade_paths(&results), vec![live; 4]);
-        assert_eq!(results.cascade_hidden, 4);
-    }
-
-    #[test]
-    fn a_file_missing_from_the_report_hides_nothing() {
-        // An issue-type filter without `unused-files`, a scope or a rule can
-        // remove the unused file from the report. Its findings must then stay,
-        // or the report loses them without a pointer to the file.
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-        results.unused_files.clear();
-
-        apply_rule_severities(&mut results, &config);
-
-        let both = vec![PathBuf::from(DEAD_FILE), PathBuf::from(LIVE_FILE)];
-        assert_eq!(cascade_paths(&results), vec![both; 4]);
-        assert_eq!(results.cascade_hidden, 0);
-    }
-
-    #[test]
-    fn cascade_hiding_is_idempotent() {
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-
-        apply_rule_severities(&mut results, &config);
-        apply_rule_severities(&mut results, &config);
-
-        assert_eq!(results.cascade_hidden, 4);
-        assert_eq!(results.cascade.hidden.len(), 4);
-    }
-
-    #[test]
-    fn cascade_hidden_serializes_only_when_not_zero() {
-        let config = resolve(fallow_config::FallowConfig::default());
-        let mut results = cascade_fixture();
-        let before = serde_json::to_value(&results).expect("serializes");
-        assert!(before.get("cascade_hidden").is_none());
-
-        apply_rule_severities(&mut results, &config);
-
-        let after = serde_json::to_value(&results).expect("serializes");
-        assert_eq!(after["cascade_hidden"], 4);
-        assert!(after.get("cascade").is_none());
-    }
-}
+#[path = "dead_code_tests.rs"]
+mod tests;

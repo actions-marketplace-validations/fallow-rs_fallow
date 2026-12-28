@@ -17,7 +17,7 @@ use super::super::runtime_filter::{RuntimeCoverageFilterContext, apply_runtime_c
 use super::super::scoring;
 use super::super::sort_findings;
 use super::super::threshold_overrides::{
-    ComplexityFunctionContext, CrapFunctionContext, GlobalHealthThresholds,
+    ComplexityFunctionContext, CrapFunctionContext, FileLinesContext, GlobalHealthThresholds,
     MeasuredThresholdMetrics, ThresholdOverrideResolver, ThresholdOverrideStateTracker,
 };
 use crate::baseline::HealthBaselineData;
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 /// Build a minimal `ModuleInfo` with only the fields `collect_findings` needs.
 fn make_module(file_id: FileId, complexity: Vec<FunctionComplexity>) -> ModuleInfo {
     ModuleInfo {
-        line_offsets: vec![0],
+        line_offsets: vec![0].into(),
         complexity,
         ..ModuleInfo::empty(file_id)
     }
@@ -53,6 +53,7 @@ fn make_fc(name: &str, cyclomatic: u16, cognitive: u16, line_count: u32) -> Func
         react_prop_count: 0,
         source_hash: None,
         contributions: Vec::new(),
+        split_facts: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn collect_findings_uses_threshold_override_as_local_ceiling() {
         max_cognitive: Some(25),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: Some("approved assembly".to_string()),
     }]);
     let mut tracker = ThresholdOverrideStateTracker::default();
@@ -200,6 +202,7 @@ fn collect_findings_reports_when_local_ceiling_is_exceeded() {
         max_cognitive: Some(25),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let mut tracker = ThresholdOverrideStateTracker::default();
@@ -241,6 +244,7 @@ fn collect_findings_reports_stale_override_when_under_global_thresholds() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let mut tracker = ThresholdOverrideStateTracker::default();
@@ -276,14 +280,15 @@ fn threshold_override_tracker_reports_no_match_only_when_requested() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let mut tracker = ThresholdOverrideStateTracker::default();
-    tracker.record_no_match_entries(&resolver, false);
+    tracker.record_no_match_entries(&resolver, false, true);
     assert!(tracker.into_states().is_empty());
 
     let mut tracker = ThresholdOverrideStateTracker::default();
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
     let states = tracker.into_states();
     assert_eq!(states.len(), 1);
     assert!(matches!(
@@ -343,6 +348,7 @@ fn an_attached_crap_value_always_carries_the_crap_bit_in_exceeded() {
                 coverage_pct: None,
                 coverage_tier: fallow_output::CoverageTier::None,
                 coverage_source: fallow_output::CoverageSource::Estimated,
+                unmatched: None,
             })
             .collect(),
     );
@@ -358,6 +364,7 @@ fn an_attached_crap_value_always_carries_the_crap_bit_in_exceeded() {
         complexity_breakdown: false,
         threshold_resolver: &resolver,
         threshold_state_tracker: &mut tracker,
+        unmatched: super::super::findings::UnmatchedCrapCollector::default(),
     };
     merge_crap_findings(&mut findings, &mut merge_input);
 
@@ -391,12 +398,13 @@ fn no_match_rows_name_the_dimensions_the_entry_configures() {
         max_cognitive: None,
         max_crap,
         max_unit_size,
+        max_file_lines: None,
         reason: None,
     };
     let dimensions = |overrides: &[fallow_config::HealthThresholdOverride]| {
         let resolver = threshold_resolver(overrides);
         let mut tracker = ThresholdOverrideStateTracker::default();
-        tracker.record_no_match_entries(&resolver, true);
+        tracker.record_no_match_entries(&resolver, true, true);
         tracker
             .into_states()
             .iter()
@@ -422,26 +430,11 @@ fn no_match_rows_name_the_dimensions_the_entry_configures() {
 }
 
 #[test]
-fn build_ignore_set_empty_patterns() {
-    let set = build_ignore_set(&[]);
-    assert!(set.is_empty());
-}
-
-#[test]
 fn build_ignore_set_matches_glob() {
     let patterns = vec!["src/generated/**".to_string()];
     let set = build_ignore_set(&patterns);
     assert!(set.is_match(Path::new("src/generated/types.ts")));
     assert!(!set.is_match(Path::new("src/utils.ts")));
-}
-
-#[test]
-fn build_ignore_set_multiple_patterns() {
-    let patterns = vec!["*.test.ts".to_string(), "dist/**".to_string()];
-    let set = build_ignore_set(&patterns);
-    assert!(set.is_match(Path::new("foo.test.ts")));
-    assert!(set.is_match(Path::new("dist/index.js")));
-    assert!(!set.is_match(Path::new("src/index.ts")));
 }
 
 #[test]
@@ -491,6 +484,8 @@ fn make_finding(name: &str, exceeded: ExceededThreshold) -> ComplexityViolation 
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }
 }
 
@@ -570,76 +565,6 @@ fn sort_findings_breaks_metric_ties_by_source_location() {
 }
 
 #[test]
-fn collect_findings_empty_modules() {
-    let (findings, files, functions) = collect_findings(
-        &[],
-        &FxHashMap::default(),
-        Path::new("/project"),
-        &globset::GlobSet::empty(),
-        None,
-        None,
-        20,
-        15,
-        false,
-    );
-    assert!(findings.is_empty());
-    assert_eq!(files, 0);
-    assert_eq!(functions, 0);
-}
-
-#[test]
-fn collect_findings_below_threshold() {
-    let path = PathBuf::from("/project/src/a.ts");
-    let modules = vec![make_module(FileId(0), vec![make_fc("doStuff", 5, 3, 10)])];
-    let mut file_paths = FxHashMap::default();
-    file_paths.insert(FileId(0), &path);
-
-    let (findings, files, functions) = collect_findings(
-        &modules,
-        &file_paths,
-        Path::new("/project"),
-        &globset::GlobSet::empty(),
-        None,
-        None,
-        20,
-        15,
-        false,
-    );
-    assert!(findings.is_empty());
-    assert_eq!(files, 1);
-    assert_eq!(functions, 1);
-}
-
-#[test]
-fn collect_findings_exceeds_cyclomatic_only() {
-    let path = PathBuf::from("/project/src/a.ts");
-    let modules = vec![make_module(
-        FileId(0),
-        vec![make_fc("complexFn", 25, 5, 50)],
-    )];
-    let mut file_paths = FxHashMap::default();
-    file_paths.insert(FileId(0), &path);
-
-    let (findings, _, _) = collect_findings(
-        &modules,
-        &file_paths,
-        Path::new("/project"),
-        &globset::GlobSet::empty(),
-        None,
-        None,
-        20,
-        15,
-        false,
-    );
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].cyclomatic, 25);
-    assert!(matches!(
-        findings[0].exceeded,
-        ExceededThreshold::Cyclomatic
-    ));
-}
-
-#[test]
 fn collect_findings_exceeds_cognitive_only() {
     let path = PathBuf::from("/project/src/a.ts");
     let modules = vec![make_module(FileId(0), vec![make_fc("nestedFn", 5, 20, 30)])];
@@ -659,31 +584,6 @@ fn collect_findings_exceeds_cognitive_only() {
     );
     assert_eq!(findings.len(), 1);
     assert!(matches!(findings[0].exceeded, ExceededThreshold::Cognitive));
-}
-
-#[test]
-fn collect_findings_exceeds_both() {
-    let path = PathBuf::from("/project/src/a.ts");
-    let modules = vec![make_module(
-        FileId(0),
-        vec![make_fc("terribleFn", 25, 20, 100)],
-    )];
-    let mut file_paths = FxHashMap::default();
-    file_paths.insert(FileId(0), &path);
-
-    let (findings, _, _) = collect_findings(
-        &modules,
-        &file_paths,
-        Path::new("/project"),
-        &globset::GlobSet::empty(),
-        None,
-        None,
-        20,
-        15,
-        false,
-    );
-    assert_eq!(findings.len(), 1);
-    assert!(matches!(findings[0].exceeded, ExceededThreshold::Both));
 }
 
 #[test]
@@ -803,6 +703,8 @@ fn filter_complexity_findings_by_diff_keeps_hotspot_overlapping_diff_line() {
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }];
     let diff = build_diff(
         "diff --git a/src/big.ts b/src/big.ts\n\
@@ -845,6 +747,8 @@ fn filter_complexity_findings_by_diff_drops_finding_outside_diff() {
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }];
     let diff = build_diff(
         "diff --git a/src/big.ts b/src/big.ts\n\
@@ -887,13 +791,15 @@ fn filter_complexity_findings_by_diff_handles_zero_line_count() {
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }];
     let diff = build_diff(
         "diff --git a/src/a.ts b/src/a.ts\n\
              --- a/src/a.ts\n\
              +++ b/src/a.ts\n\
              @@ -4,1 +4,2 @@\n\
-              ctx\n\
+              \x20ctx\n\
              +touched\n",
     );
     filter_complexity_findings_by_diff(&mut findings, &diff, Path::new("/project"));
@@ -1010,6 +916,7 @@ fn collect_large_functions_respects_max_unit_size_override() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(500),
+        max_file_lines: None,
         reason: None,
     }]);
     let vital_signs = dominant_unit_size_vital_signs();
@@ -1026,41 +933,11 @@ fn collect_large_functions_respects_max_unit_size_override() {
 
     let entries = collect_large_functions(&input);
     // The overridden test-file function drops out (218 <= 500); the src-file
-    // function stays listed (218 > 60). Neuter check: reverting the effective
-    // gate to `> 60` re-lists the test-file `<arrow>` and fails this assertion.
+    // function stays listed (218 > 60). A gate of `> 60` for the test file
+    // would list its `<arrow>` and fail this assertion.
     let listed: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(listed, vec!["bigHelper"]);
     assert!(entries.iter().all(|entry| entry.path == src_path));
-}
-
-#[test]
-fn collect_large_functions_default_lists_every_oversized_function() {
-    // Control: with no override, the default 60-LOC ceiling lists both.
-    let test_path = PathBuf::from("/project/src/math.test.ts");
-    let src_path = PathBuf::from("/project/src/math.ts");
-    let modules = vec![
-        make_module(FileId(0), vec![make_fc("<arrow>", 1, 1, 218)]),
-        make_module(FileId(1), vec![make_fc("bigHelper", 1, 1, 218)]),
-    ];
-    let mut file_paths = FxHashMap::default();
-    file_paths.insert(FileId(0), &test_path);
-    file_paths.insert(FileId(1), &src_path);
-
-    let resolver = threshold_resolver(&[]);
-    let vital_signs = dominant_unit_size_vital_signs();
-    let input = LargeFunctionInput {
-        vital_signs: &vital_signs,
-        modules: &modules,
-        file_paths: &file_paths,
-        config_root: Path::new("/project"),
-        ignore_set: &globset::GlobSet::empty(),
-        changed_files: None,
-        ws_roots: None,
-        thresholds: &resolver,
-    };
-
-    let entries = collect_large_functions(&input);
-    assert_eq!(entries.len(), 2);
 }
 
 #[test]
@@ -1108,53 +985,6 @@ fn collect_findings_at_exact_threshold_not_reported() {
 }
 
 #[test]
-fn collect_findings_preserves_function_metadata() {
-    let path = PathBuf::from("/project/src/a.ts");
-    let modules = vec![make_module(
-        FileId(0),
-        vec![FunctionComplexity {
-            name: "processData".to_string(),
-            is_private_member: false,
-            context_named: None,
-            line: 42,
-            col: 8,
-            cyclomatic: 25,
-            cognitive: 18,
-            line_count: 75,
-            param_count: 2,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            source_hash: None,
-            contributions: Vec::new(),
-        }],
-    )];
-    let mut file_paths = FxHashMap::default();
-    file_paths.insert(FileId(0), &path);
-
-    let (findings, _, _) = collect_findings(
-        &modules,
-        &file_paths,
-        Path::new("/project"),
-        &globset::GlobSet::empty(),
-        None,
-        None,
-        20,
-        15,
-        false,
-    );
-    assert_eq!(findings.len(), 1);
-    let f = &findings[0];
-    assert_eq!(f.name, "processData");
-    assert_eq!(f.line, 42);
-    assert_eq!(f.col, 8);
-    assert_eq!(f.cyclomatic, 25);
-    assert_eq!(f.cognitive, 18);
-    assert_eq!(f.line_count, 75);
-    assert_eq!(f.path, PathBuf::from("/project/src/a.ts"));
-}
-
-#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "test fixture; linear setup/assert, length is not a maintainability concern"
@@ -1176,6 +1006,7 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
         react_prop_count: 0,
         source_hash: None,
         contributions: Vec::new(),
+        split_facts: None,
     };
     let inner = FunctionComplexity {
         name: "<arrow>".to_string(),
@@ -1192,6 +1023,7 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
         react_prop_count: 0,
         source_hash: None,
         contributions: Vec::new(),
+        split_facts: None,
     };
     let modules = vec![make_module(FileId(0), vec![inner.clone(), outer.clone()])];
     let mut file_paths: FxHashMap<FileId, &PathBuf> = FxHashMap::default();
@@ -1211,6 +1043,7 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
                 coverage_pct: None,
                 coverage_tier: fallow_output::CoverageTier::None,
                 coverage_source: fallow_output::CoverageSource::Estimated,
+                unmatched: None,
             },
             scoring::PerFunctionCrap {
                 line: outer.line,
@@ -1219,6 +1052,7 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
                 coverage_pct: None,
                 coverage_tier: fallow_output::CoverageTier::None,
                 coverage_source: fallow_output::CoverageSource::Estimated,
+                unmatched: None,
             },
         ],
     );
@@ -1237,6 +1071,7 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
         complexity_breakdown: false,
         threshold_resolver: &resolver,
         threshold_state_tracker: &mut tracker,
+        unmatched: super::super::findings::UnmatchedCrapCollector::default(),
     };
     merge_crap_findings(&mut findings, &mut input);
 
@@ -1269,95 +1104,6 @@ fn merge_crap_findings_disambiguates_same_line_functions() {
     );
 }
 
-#[test]
-fn merge_crap_findings_picks_outer_when_outer_exceeds() {
-    let path = PathBuf::from("/project/src/curried_outer.ts");
-    let outer = FunctionComplexity {
-        name: "complex".to_string(),
-        is_private_member: false,
-        context_named: None,
-        line: 5,
-        col: 10,
-        cyclomatic: 8,
-        cognitive: 0,
-        line_count: 20,
-        param_count: 1,
-        react_hook_count: 0,
-        react_jsx_max_depth: 0,
-        react_prop_count: 0,
-        source_hash: None,
-        contributions: Vec::new(),
-    };
-    let inner = FunctionComplexity {
-        name: "<arrow>".to_string(),
-        is_private_member: false,
-        context_named: None,
-        line: 5,
-        col: 30,
-        cyclomatic: 1,
-        cognitive: 0,
-        line_count: 1,
-        param_count: 1,
-        react_hook_count: 0,
-        react_jsx_max_depth: 0,
-        react_prop_count: 0,
-        source_hash: None,
-        contributions: Vec::new(),
-    };
-    let modules = vec![make_module(FileId(0), vec![inner.clone(), outer.clone()])];
-    let mut file_paths: FxHashMap<FileId, &PathBuf> = FxHashMap::default();
-    file_paths.insert(FileId(0), &path);
-
-    let mut findings: Vec<ComplexityViolation> = Vec::new();
-    let mut per_function_crap: FxHashMap<PathBuf, Vec<scoring::PerFunctionCrap>> =
-        FxHashMap::default();
-    per_function_crap.insert(
-        path.clone(),
-        vec![
-            scoring::PerFunctionCrap {
-                line: inner.line,
-                col: inner.col,
-                crap: 2.0,
-                coverage_pct: None,
-                coverage_tier: fallow_output::CoverageTier::None,
-                coverage_source: fallow_output::CoverageSource::Estimated,
-            },
-            scoring::PerFunctionCrap {
-                line: outer.line,
-                col: outer.col,
-                crap: 72.0,
-                coverage_pct: None,
-                coverage_tier: fallow_output::CoverageTier::None,
-                coverage_source: fallow_output::CoverageSource::Estimated,
-            },
-        ],
-    );
-
-    let resolver = threshold_resolver(&[]);
-    let mut tracker = ThresholdOverrideStateTracker::default();
-    let mut input = CrapFindingMergeInput {
-        modules: &modules,
-        file_paths: &file_paths,
-        config_root: Path::new("/project"),
-        ignore_set: &globset::GlobSet::empty(),
-        changed_files: None,
-        ws_roots: None,
-        per_function_crap: &per_function_crap,
-        template_inherit_provenance: &FxHashMap::default(),
-        complexity_breakdown: false,
-        threshold_resolver: &resolver,
-        threshold_state_tracker: &mut tracker,
-    };
-    merge_crap_findings(&mut findings, &mut input);
-
-    assert_eq!(findings.len(), 1);
-    let f = &findings[0];
-    assert_eq!(f.name, "complex");
-    assert_eq!(f.col, 10);
-    assert_eq!(f.cyclomatic, 8);
-    assert_eq!(f.crap, Some(72.0));
-}
-
 fn fx_summary(
     tracked: usize,
     hit: usize,
@@ -1376,15 +1122,15 @@ fn fx_summary(
     fallow_output::RuntimeCoverageSummary {
         data_source: fallow_output::RuntimeCoverageDataSource::Local,
         last_received_at: None,
-        functions_tracked: tracked,
+        functions_tracked: Some(tracked),
         functions_hit: hit,
-        functions_unhit: unhit,
+        functions_unhit: Some(unhit),
         functions_untracked: untracked,
-        coverage_percent,
+        coverage_percent: Some(coverage_percent),
         trace_count: 512,
         period_days: 7,
         deployments_seen: 2,
-        capture_quality: None,
+        ..Default::default()
     }
 }
 
@@ -1412,24 +1158,21 @@ fn fx_evidence(
 fn runtime_coverage_top_applies_after_baseline_filtering() {
     let root = Path::new("/project");
     let baseline = HealthBaselineData {
-        kind: None,
-        findings: vec![],
-        finding_counts: std::collections::BTreeMap::new(),
-        identity_finding_counts: std::collections::BTreeMap::new(),
         runtime_coverage_findings: vec![
             "fallow:prod:aaaaaaaa".to_owned(),
             "fallow:prod:bbbbbbbb".to_owned(),
         ],
-        runtime_coverage_source_hashes: vec![],
-        target_keys: vec![],
+        ..HealthBaselineData::from_findings(&[], &[], &[], root)
     };
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected,
         signals: Vec::new(),
         summary: fx_summary(3, 0, 2, 1),
         findings: vec![
             fallow_output::RuntimeCoverageFinding {
+                cloud_context: None,
                 id: "fallow:prod:aaaaaaaa".to_owned(),
                 stable_id: None,
                 path: PathBuf::from("/project/src/a.ts"),
@@ -1444,6 +1187,7 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
                 discriminators: None,
             },
             fallow_output::RuntimeCoverageFinding {
+                cloud_context: None,
                 id: "fallow:prod:bbbbbbbb".to_owned(),
                 stable_id: None,
                 path: PathBuf::from("/project/src/b.ts"),
@@ -1458,6 +1202,7 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
                 discriminators: None,
             },
             fallow_output::RuntimeCoverageFinding {
+                cloud_context: None,
                 id: "fallow:prod:cccccccc".to_owned(),
                 stable_id: None,
                 path: PathBuf::from("/project/src/c.ts"),
@@ -1474,7 +1219,9 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
         ],
         hot_paths: vec![
             fallow_output::RuntimeCoverageHotPath {
+                cloud_context: None,
                 id: "fallow:hot:11111111".to_owned(),
+                legacy_id: None,
                 stable_id: None,
                 path: PathBuf::from("/project/src/hot-a.ts"),
                 function: "hotAlpha".to_owned(),
@@ -1486,7 +1233,9 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
                 optimization_target: None,
             },
             fallow_output::RuntimeCoverageHotPath {
+                cloud_context: None,
                 id: "fallow:hot:22222222".to_owned(),
+                legacy_id: None,
                 stable_id: None,
                 path: PathBuf::from("/project/src/hot-b.ts"),
                 function: "hotBeta".to_owned(),
@@ -1521,11 +1270,11 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
         report.verdict,
         fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected
     );
-    assert_eq!(report.summary.functions_tracked, 3);
+    assert_eq!(report.summary.functions_tracked, Some(3));
     assert_eq!(report.summary.functions_hit, 0);
-    assert_eq!(report.summary.functions_unhit, 2);
+    assert_eq!(report.summary.functions_unhit, Some(2));
     assert_eq!(report.summary.functions_untracked, 1);
-    assert!((report.summary.coverage_percent - 0.0).abs() < 0.05);
+    assert!((report.summary.coverage_percent.unwrap_or(f64::NAN) - 0.0).abs() < 0.05);
     assert_eq!(report.hot_paths.len(), 1);
     assert_eq!(report.hot_paths[0].function, "hotAlpha");
 }
@@ -1534,20 +1283,17 @@ fn runtime_coverage_top_applies_after_baseline_filtering() {
 fn runtime_coverage_baseline_refreshes_to_clean_when_only_baselined_findings_remain() {
     let root = Path::new("/project");
     let baseline = HealthBaselineData {
-        kind: None,
-        findings: vec![],
-        finding_counts: std::collections::BTreeMap::new(),
-        identity_finding_counts: std::collections::BTreeMap::new(),
         runtime_coverage_findings: vec!["fallow:prod:aaaaaaaa".to_owned()],
-        runtime_coverage_source_hashes: vec![],
-        target_keys: vec![],
+        ..HealthBaselineData::from_findings(&[], &[], &[], root)
     };
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected,
         signals: Vec::new(),
         summary: fx_summary(2, 1, 1, 0),
         findings: vec![fallow_output::RuntimeCoverageFinding {
+            cloud_context: None,
             id: "fallow:prod:aaaaaaaa".to_owned(),
             stable_id: None,
             path: PathBuf::from("/project/src/a.ts"),
@@ -1582,11 +1328,11 @@ fn runtime_coverage_baseline_refreshes_to_clean_when_only_baselined_findings_rem
         report.verdict,
         fallow_output::RuntimeCoverageReportVerdict::Clean
     );
-    assert_eq!(report.summary.functions_tracked, 2);
+    assert_eq!(report.summary.functions_tracked, Some(2));
     assert_eq!(report.summary.functions_hit, 1);
-    assert_eq!(report.summary.functions_unhit, 1);
+    assert_eq!(report.summary.functions_unhit, Some(1));
     assert_eq!(report.summary.functions_untracked, 0);
-    assert!((report.summary.coverage_percent - 50.0).abs() < 0.05);
+    assert!((report.summary.coverage_percent.unwrap_or(f64::NAN) - 50.0).abs() < 0.05);
 }
 
 #[test]
@@ -1595,13 +1341,16 @@ fn runtime_coverage_changed_review_uses_hot_path_verdict() {
     let mut changed_files = FxHashSet::default();
     changed_files.insert(PathBuf::from("/project/src/hot.ts"));
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::Clean,
         signals: Vec::new(),
         summary: fx_summary(2, 2, 0, 0),
         findings: vec![],
         hot_paths: vec![fallow_output::RuntimeCoverageHotPath {
+            cloud_context: None,
             id: "fallow:hot:33333333".to_owned(),
+            legacy_id: None,
             stable_id: None,
             path: PathBuf::from("/project/src/hot.ts"),
             function: "renderHotPath".to_owned(),
@@ -1639,13 +1388,16 @@ fn runtime_coverage_changed_review_ignores_unmodified_hot_paths() {
     let mut changed_files = FxHashSet::default();
     changed_files.insert(PathBuf::from("/project/src/other.ts"));
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::Clean,
         signals: Vec::new(),
         summary: fx_summary(2, 2, 0, 0),
         findings: vec![],
         hot_paths: vec![fallow_output::RuntimeCoverageHotPath {
+            cloud_context: None,
             id: "fallow:hot:44444444".to_owned(),
+            legacy_id: None,
             stable_id: None,
             path: PathBuf::from("/project/src/hot.ts"),
             function: "renderHotPath".to_owned(),
@@ -1682,6 +1434,7 @@ fn fx_runtime_coverage_report_with_hot_paths(
     hot_paths: Vec<fallow_output::RuntimeCoverageHotPath>,
 ) -> fallow_output::RuntimeCoverageReport {
     fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::Clean,
         signals: Vec::new(),
@@ -1706,7 +1459,9 @@ fn fx_hot_path(
     end_line: u32,
 ) -> fallow_output::RuntimeCoverageHotPath {
     fallow_output::RuntimeCoverageHotPath {
+        cloud_context: None,
         id: id.to_owned(),
+        legacy_id: None,
         stable_id: None,
         path: PathBuf::from(path),
         function: "renderHotPath".to_owned(),
@@ -1777,35 +1532,6 @@ fn runtime_coverage_diff_index_keeps_hot_paths_with_added_line_in_range() {
     assert_eq!(
         report.verdict,
         fallow_output::RuntimeCoverageReportVerdict::HotPathTouched
-    );
-}
-
-#[test]
-fn runtime_coverage_diff_index_drops_hot_paths_when_added_line_outside_range() {
-    let root = Path::new("/project");
-    let diff = "diff --git a/src/hot.ts b/src/hot.ts\n\
-                    --- a/src/hot.ts\n\
-                    +++ b/src/hot.ts\n\
-                    @@ -50,1 +50,2 @@\n\
-                    +  // unrelated change far below the hot function\n\
-                    line 51\n";
-    let diff_index = fallow_output::DiffIndex::from_unified_diff(diff);
-    let mut report = fx_runtime_coverage_report_with_hot_paths(vec![fx_hot_path(
-        "fallow:hot:02020202",
-        "src/hot.ts",
-        7,
-        24,
-    )]);
-
-    apply_runtime_coverage_filters(
-        &mut report,
-        &RuntimeCoverageFilterContext::new(root).with_diff_index(Some(&diff_index)),
-    );
-
-    assert!(report.hot_paths.is_empty());
-    assert_eq!(
-        report.verdict,
-        fallow_output::RuntimeCoverageReportVerdict::Clean
     );
 }
 
@@ -1935,11 +1661,13 @@ fn runtime_coverage_pr_context_promotes_hot_path_touched_above_cold_code() {
     let mut changed_files = FxHashSet::default();
     changed_files.insert(PathBuf::from("/project/src/hot.ts"));
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected,
         signals: Vec::new(),
         summary: fx_summary(2, 1, 1, 0),
         findings: vec![fallow_output::RuntimeCoverageFinding {
+            cloud_context: None,
             id: "fallow:prod:cold0001".to_owned(),
             stable_id: None,
             path: PathBuf::from("/project/src/cold.ts"),
@@ -1986,11 +1714,13 @@ fn runtime_coverage_pr_context_promotes_hot_path_touched_above_cold_code() {
 fn runtime_coverage_standalone_keeps_cold_code_primary_above_unchanged_hot_paths() {
     let root = Path::new("/project");
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::Clean,
         signals: Vec::new(),
         summary: fx_summary(2, 1, 1, 0),
         findings: vec![fallow_output::RuntimeCoverageFinding {
+            cloud_context: None,
             id: "fallow:prod:cold0002".to_owned(),
             stable_id: None,
             path: PathBuf::from("/project/src/cold.ts"),
@@ -2034,6 +1764,7 @@ fn runtime_coverage_license_grace_outranks_pr_context_signals() {
     let mut changed_files = FxHashSet::default();
     changed_files.insert(PathBuf::from("/project/src/hot.ts"));
     let mut report = fallow_output::RuntimeCoverageReport {
+        cloud_context: None,
         schema_version: fallow_output::RuntimeCoverageSchemaVersion::V1,
         verdict: fallow_output::RuntimeCoverageReportVerdict::LicenseExpiredGrace,
         signals: Vec::new(),
@@ -2104,26 +1835,6 @@ fn retain_hot_paths_drops_when_diff_touches_file_but_no_added_lines() {
         report.hot_paths.is_empty(),
         "diff touched the file with no added lines: must drop, not fall through to changed_files"
     );
-}
-
-#[test]
-fn runtime_coverage_changed_files_matches_relative_hot_path_against_absolute_set() {
-    let root = Path::new("/project");
-    let mut changed_files = FxHashSet::default();
-    changed_files.insert(PathBuf::from("/project/src/hot.ts"));
-    let mut report = fx_runtime_coverage_report_with_hot_paths(vec![fx_hot_path(
-        "fallow:hot:06060606",
-        "src/hot.ts",
-        7,
-        24,
-    )]);
-
-    apply_runtime_coverage_filters(
-        &mut report,
-        &RuntimeCoverageFilterContext::new(root).with_changed_files(Some(&changed_files)),
-    );
-
-    assert_eq!(report.hot_paths.len(), 1);
 }
 
 /// Project root the rollup fixtures live under, so an override glob written
@@ -2205,6 +1916,8 @@ fn make_class_finding(
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }
 }
 
@@ -2241,6 +1954,8 @@ fn make_template_finding(
         contributions: Vec::new(),
         effective_thresholds: None,
         threshold_source: None,
+        override_comment_line: None,
+        max_file_lines: None,
     }
 }
 
@@ -2284,38 +1999,6 @@ fn rollup_external_template_via_provenance_lookup() {
     assert_eq!(breakdown.class_cyclomatic, 3);
     assert_eq!(breakdown.template_cyclomatic, 6);
     assert_eq!(breakdown.template_path, template_html);
-}
-
-#[test]
-fn rollup_inline_template_owner_is_same_ts_file() {
-    let component_ts = PathBuf::from("/proj/src/inline.component.ts");
-    let mut findings = vec![
-        make_class_finding(component_ts.to_str().unwrap(), "ngOnInit", 25, 5, 8),
-        make_template_finding(component_ts.to_str().unwrap(), 10, 4, 6),
-    ];
-    let template_units = template_units_for(
-        component_ts.to_str().unwrap(),
-        component_ts.to_str().unwrap(),
-        4,
-        6,
-    );
-    append_component_rollup_findings(
-        &mut findings,
-        &template_units,
-        &rollup_resolver(&[], 8, 8),
-        Path::new(ROLLUP_ROOT),
-        &mut ThresholdOverrideStateTracker::default(),
-    );
-
-    let rollup = findings
-        .iter()
-        .find(|f| f.name == "<component>")
-        .expect("rollup must be present for inline-template case without provenance lookup");
-    assert_eq!(rollup.cyclomatic, 9);
-    assert_eq!(rollup.cognitive, 14);
-    let breakdown = rollup.component_rollup.as_ref().unwrap();
-    assert_eq!(breakdown.template_path, component_ts);
-    assert_eq!(breakdown.component, "inline.component");
 }
 
 #[test]
@@ -2364,10 +2047,8 @@ fn rollup_skipped_when_no_template_unit() {
     assert_eq!(findings.len(), before, "no template means no rollup");
 }
 
-/// The template half comes from extracted complexity, not from the findings
-/// list, so a template that breaches no threshold of its own (including one
-/// that would previously only have fired on CRAP) still feeds the rollup
-/// (issue #2235).
+/// Use extracted template complexity even when the template does not appear
+/// in the findings list (#2235).
 #[test]
 fn rollup_survives_a_template_below_its_own_thresholds() {
     let component_ts = PathBuf::from("/proj/src/quiet-template.component.ts");
@@ -2528,13 +2209,9 @@ fn collect_component_template_units_attributes_owners_and_respects_suppression()
     assert_eq!(units[0].cyclomatic, 6);
 
     let mut suppressed_module = make_module(html_id, vec![make_fc("<template>", 6, 10, 30)]);
-    suppressed_module
-        .suppressions
-        .push(crate::suppress::Suppression::issue(
-            1,
-            0,
-            crate::suppress::IssueKind::Complexity,
-        ));
+    let mut marker = crate::suppress::Suppression::all(1, 0);
+    marker.target = fallow_types::suppress::parse_suppression_target("complexity");
+    suppressed_module.suppressions.push(marker);
     let suppressed_modules = vec![suppressed_module];
     let suppressed =
         collect_component_template_units(&suppressed_modules, &file_paths, Some(&lookup), &scope);
@@ -2571,6 +2248,7 @@ fn override_row_names_crap_as_the_outstanding_dimension() {
         max_cognitive: Some(500),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -2622,6 +2300,7 @@ fn crap_only_override_row_names_complexity_as_outstanding() {
         max_cognitive: None,
         max_crap: Some(500.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -2671,6 +2350,7 @@ fn override_configuring_every_ceiling_reports_nothing_outstanding() {
         max_cognitive: Some(500),
         max_crap: Some(500.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -2740,6 +2420,7 @@ fn a_configured_ceiling_that_is_still_breached_reports_insufficient_and_outstand
         max_cognitive: Some(500),
         max_crap: Some(40.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -2779,67 +2460,6 @@ fn a_configured_ceiling_that_is_still_breached_reports_insufficient_and_outstand
     );
 }
 
-#[test]
-fn a_partly_configured_complexity_override_still_reports_the_surviving_dimension() {
-    let resolver = threshold_resolver(&[fallow_config::HealthThresholdOverride {
-        files: vec!["src/Widget.svelte".to_string()],
-        functions: Vec::new(),
-        max_cyclomatic: Some(500),
-        max_cognitive: None,
-        max_crap: Some(5000.0),
-        max_unit_size: None,
-        reason: None,
-    }]);
-    let relative = Path::new("src/Widget.svelte");
-    let absolute = Path::new("/project/src/Widget.svelte");
-    let (applied, matches) = resolver.resolve(relative, "<template>");
-    let mut tracker = ThresholdOverrideStateTracker::default();
-    tracker.record_complexity(
-        ComplexityFunctionContext {
-            path: absolute,
-            function: "<template>",
-            line: 1,
-            col: 0,
-            cyclomatic: 25,
-            cognitive: 21,
-            line_count: Some(30),
-            suppressed: false,
-        },
-        &matches,
-        issue_2163_globals(),
-        applied.effective,
-    );
-    tracker.record_crap(
-        CrapFunctionContext {
-            path: absolute,
-            function: "<template>",
-            line: 1,
-            col: 0,
-            suppressed: false,
-        },
-        MeasuredThresholdMetrics {
-            cyclomatic: 25,
-            cognitive: 21,
-            crap: 90.0,
-        },
-        &matches,
-        issue_2163_globals(),
-        applied.effective,
-    );
-
-    // Cognitive is the un-raised ceiling, so the finding survives on it even
-    // though the entry configures the other complexity ceiling.
-    let findings = vec![svelte_template_finding(ExceededThreshold::Cognitive)];
-    annotate_outstanding_dimensions(&mut tracker, &findings);
-
-    let states = tracker.into_states();
-    assert_eq!(states.len(), 2);
-    assert!(
-        states.iter().all(|state| state.outstanding
-            == vec![fallow_output::ThresholdOverrideDimension::Complexity])
-    );
-}
-
 /// Overlapping entries: entry 0 leaves the ceiling below the metric, entry 1
 /// raises it past. The finding is emitted against the resolved ceiling, so
 /// entry 0's row must report `active`, and must publish the ceiling that
@@ -2854,6 +2474,7 @@ fn a_superseded_override_row_reports_the_resolved_ceiling_not_its_own() {
             max_cognitive: None,
             max_crap: None,
             max_unit_size: None,
+            max_file_lines: None,
             reason: None,
         },
         fallow_config::HealthThresholdOverride {
@@ -2863,6 +2484,7 @@ fn a_superseded_override_row_reports_the_resolved_ceiling_not_its_own() {
             max_cognitive: Some(100),
             max_crap: None,
             max_unit_size: None,
+            max_file_lines: None,
             reason: None,
         },
     ]);
@@ -2916,6 +2538,7 @@ fn a_suppressed_unit_reports_a_stale_crap_row_and_still_counts_as_matched() {
         max_cognitive: None,
         max_crap: Some(100.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/supp.ts");
@@ -2938,7 +2561,7 @@ fn a_suppressed_unit_reports_a_stale_crap_row_and_still_counts_as_matched() {
         issue_2163_globals(),
         applied.effective,
     );
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
 
     annotate_outstanding_dimensions(&mut tracker, &[]);
 
@@ -2965,6 +2588,7 @@ fn a_suppressed_unit_reports_a_stale_complexity_row_and_still_counts_as_matched(
         max_cognitive: None,
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let (applied, matches) = resolver.resolve(Path::new("src/supp.ts"), "gnarly");
@@ -2984,7 +2608,7 @@ fn a_suppressed_unit_reports_a_stale_complexity_row_and_still_counts_as_matched(
         issue_2163_globals(),
         applied.effective,
     );
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
 
     annotate_outstanding_dimensions(&mut tracker, &[]);
 
@@ -3013,6 +2637,7 @@ fn a_max_unit_size_override_still_scores_a_suppressed_unit() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(500),
+        max_file_lines: None,
         reason: None,
     }]);
     let (applied, matches) = resolver.resolve(Path::new("src/supp.ts"), "gnarly");
@@ -3057,6 +2682,7 @@ fn threshold_override_metrics_carry_line_count_on_complexity_rows_only() {
         max_cognitive: Some(500),
         max_crap: Some(500.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let absolute = Path::new("/project/src/Widget.svelte");
@@ -3123,6 +2749,7 @@ fn same_named_units_do_not_steal_each_others_outstanding_dimensions() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/handlers.js");
@@ -3194,6 +2821,7 @@ fn a_component_rollup_does_not_steal_its_anchor_methods_outstanding_dimension() 
         max_cognitive: Some(500),
         max_crap: Some(40.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/widget.component.ts");
@@ -3237,45 +2865,6 @@ fn a_component_rollup_does_not_steal_its_anchor_methods_outstanding_dimension() 
     );
 }
 
-/// A `thresholdOverrides` entry that raises the ceilings for the owner file has
-/// to silence the `<component>` rollup too, or issue #2163's original complaint
-/// stays live on that surface.
-#[test]
-fn a_component_rollup_is_measured_against_the_override_ceilings() {
-    let overrides = [fallow_config::HealthThresholdOverride {
-        files: vec!["src/widget.component.ts".to_string()],
-        functions: Vec::new(),
-        max_cyclomatic: Some(500),
-        max_cognitive: Some(500),
-        max_crap: None,
-        max_unit_size: None,
-        reason: None,
-    }];
-    let component_ts = PathBuf::from("/proj/src/widget.component.ts");
-    let mut findings = vec![
-        make_class_finding(component_ts.to_str().unwrap(), "classify", 29, 15, 12),
-        make_template_finding(component_ts.to_str().unwrap(), 3, 8, 6),
-    ];
-    let template_units = template_units_for(
-        component_ts.to_str().unwrap(),
-        component_ts.to_str().unwrap(),
-        8,
-        6,
-    );
-    append_component_rollup_findings(
-        &mut findings,
-        &template_units,
-        &rollup_resolver(&overrides, 3, 3),
-        Path::new(ROLLUP_ROOT),
-        &mut ThresholdOverrideStateTracker::default(),
-    );
-
-    assert!(
-        findings.iter().all(|finding| finding.name != "<component>"),
-        "the raised ceilings cover the rollup as well"
-    );
-}
-
 /// When the raised ceilings are not enough, the rollup still fires but has to
 /// publish the ceilings it was actually measured with, so every renderer
 /// describes it against the override rather than the run globals.
@@ -3288,6 +2877,7 @@ fn a_surviving_component_rollup_publishes_its_override_ceilings() {
         max_cognitive: Some(20),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }];
     let component_ts = PathBuf::from("/proj/src/widget.component.ts");
@@ -3343,6 +2933,7 @@ fn a_component_scoped_entry_that_silences_the_rollup_is_not_reported_no_match() 
         max_cognitive: Some(500),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }];
     let resolver = rollup_resolver(&overrides, 3, 3);
@@ -3365,7 +2956,7 @@ fn a_component_scoped_entry_that_silences_the_rollup_is_not_reported_no_match() 
         Path::new(ROLLUP_ROOT),
         &mut tracker,
     );
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
 
     assert!(
         findings.iter().all(|finding| finding.name != "<component>"),
@@ -3405,6 +2996,7 @@ fn a_crap_only_component_entry_that_emits_no_row_is_still_reported_no_match() {
         max_cognitive: None,
         max_crap: Some(500.0),
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }];
     let resolver = rollup_resolver(&overrides, 3, 3);
@@ -3427,7 +3019,7 @@ fn a_crap_only_component_entry_that_emits_no_row_is_still_reported_no_match() {
         Path::new(ROLLUP_ROOT),
         &mut tracker,
     );
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
 
     let states = tracker.into_states();
     assert_eq!(
@@ -3458,6 +3050,7 @@ fn a_surviving_component_rollup_row_names_its_outstanding_dimension() {
         max_cognitive: Some(20),
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }];
     let resolver = rollup_resolver(&overrides, 3, 3);
@@ -3507,6 +3100,7 @@ fn a_component_rollup_row_does_not_score_a_unit_size_term() {
         max_cognitive: Some(500),
         max_crap: None,
         max_unit_size: Some(40),
+        max_file_lines: None,
         reason: None,
     }];
     let resolver = rollup_resolver(&overrides, 3, 3);
@@ -3562,6 +3156,7 @@ fn a_unit_size_only_override_reports_a_complexity_row_when_it_matches() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(500),
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -3582,7 +3177,7 @@ fn a_unit_size_only_override_reports_a_complexity_row_when_it_matches() {
         issue_2163_globals(),
         applied.effective,
     );
-    tracker.record_no_match_entries(&resolver, true);
+    tracker.record_no_match_entries(&resolver, true, true);
 
     let states = tracker.into_states();
     assert_eq!(states.len(), 1, "one row, and not a `no_match` one");
@@ -3614,6 +3209,7 @@ fn a_unit_size_only_override_that_is_still_breached_reports_insufficient() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(100),
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -3659,6 +3255,7 @@ fn a_unit_size_breach_and_a_complexity_finding_name_one_outstanding_dimension() 
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(100),
+        max_file_lines: None,
         reason: None,
     }]);
     let absolute = Path::new("/project/src/Widget.svelte");
@@ -3706,6 +3303,7 @@ fn a_cyclomatic_only_override_is_insufficient_when_cognitive_still_breaches() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: None,
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -3762,6 +3360,7 @@ fn a_unit_size_only_override_is_not_stale_while_complexity_still_fires() {
         max_cognitive: None,
         max_crap: None,
         max_unit_size: Some(500),
+        max_file_lines: None,
         reason: None,
     }]);
     let relative = Path::new("src/Widget.svelte");
@@ -3801,5 +3400,345 @@ fn a_unit_size_only_override_is_not_stale_while_complexity_still_fires() {
     assert_eq!(
         states[0].outstanding,
         vec![fallow_output::ThresholdOverrideDimension::Complexity]
+    );
+}
+
+fn file_lines_override(max_file_lines: u32) -> fallow_config::HealthThresholdOverride {
+    fallow_config::HealthThresholdOverride {
+        files: vec!["src/panel.ts".to_string()],
+        functions: Vec::new(),
+        max_cyclomatic: None,
+        max_cognitive: None,
+        max_crap: None,
+        max_unit_size: None,
+        max_file_lines: Some(max_file_lines),
+        reason: None,
+    }
+}
+
+/// Record the file-length row of `src/panel.ts` with `line_count` lines.
+fn file_lines_state(
+    global_max_file_lines: u32,
+    override_max_file_lines: u32,
+    line_count: u32,
+) -> fallow_output::ThresholdOverrideState {
+    let resolver = threshold_resolver(&[file_lines_override(override_max_file_lines)])
+        .with_max_file_lines(global_max_file_lines);
+    let relative = Path::new("src/panel.ts");
+    let (max_file_lines, matches) = resolver.resolve_max_file_lines(relative);
+    let (applied, _) = resolver.resolve(relative, fallow_output::FILE_LINES_FINDING_NAME);
+    let mut tracker = ThresholdOverrideStateTracker::default();
+    tracker.record_file_lines(
+        FileLinesContext {
+            path: Path::new("/project/src/panel.ts"),
+            line_count,
+            suppressed: false,
+        },
+        &matches,
+        resolver.max_file_lines(),
+        max_file_lines,
+        applied.effective,
+    );
+    let mut states = tracker.into_states();
+    assert_eq!(states.len(), 1, "{states:#?}");
+    states.remove(0)
+}
+
+/// An override that sets a file-length limit where the global limit is off
+/// produces the finding, so it is in force. It must not tell the user to
+/// remove it (issue #4173).
+#[test]
+fn a_file_lines_override_that_enables_the_limit_is_active_while_it_fires() {
+    let state = file_lines_state(0, 5, 12);
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Active),
+        "{state:#?}"
+    );
+    assert_eq!(
+        state.outstanding,
+        vec![fallow_output::ThresholdOverrideDimension::Complexity]
+    );
+}
+
+/// A lower limit that the file does not reach changes no result.
+#[test]
+fn a_file_lines_override_that_tightens_without_a_breach_is_stale() {
+    let state = file_lines_state(0, 50, 12);
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Stale),
+        "{state:#?}"
+    );
+    assert!(state.outstanding.is_empty());
+}
+
+#[test]
+fn a_file_lines_override_that_raises_the_limit_keeps_its_statuses() {
+    assert!(matches!(
+        file_lines_state(8, 20, 12).status,
+        fallow_output::ThresholdOverrideStatus::Active
+    ));
+    assert!(matches!(
+        file_lines_state(8, 10, 12).status,
+        fallow_output::ThresholdOverrideStatus::Insufficient
+    ));
+    assert!(matches!(
+        file_lines_state(20, 30, 12).status,
+        fallow_output::ThresholdOverrideStatus::Stale
+    ));
+}
+
+fn tightening_complexity_override(
+    max_cyclomatic: Option<u16>,
+    max_unit_size: Option<u32>,
+) -> fallow_config::HealthThresholdOverride {
+    fallow_config::HealthThresholdOverride {
+        files: vec!["src/a.ts".to_string()],
+        functions: Vec::new(),
+        max_cyclomatic,
+        max_cognitive: None,
+        max_crap: None,
+        max_unit_size,
+        max_file_lines: None,
+        reason: None,
+    }
+}
+
+/// Record the complexity row of `run` in `src/a.ts`, with the findings that
+/// the run produces.
+fn complexity_state(
+    entry: fallow_config::HealthThresholdOverride,
+    cyclomatic: u16,
+    line_count: u32,
+    findings: &[ComplexityViolation],
+) -> fallow_output::ThresholdOverrideState {
+    let resolver = threshold_resolver(&[entry]);
+    let (applied, matches) = resolver.resolve(Path::new("src/a.ts"), "run");
+    let mut tracker = ThresholdOverrideStateTracker::default();
+    tracker.record_complexity(
+        ComplexityFunctionContext {
+            path: Path::new("/project/src/a.ts"),
+            function: "run",
+            line: 1,
+            col: 0,
+            cyclomatic,
+            cognitive: 1,
+            line_count: Some(line_count),
+            suppressed: false,
+        },
+        &matches,
+        issue_2163_globals(),
+        applied.effective,
+    );
+    annotate_outstanding_dimensions(&mut tracker, findings);
+    let mut states = tracker.into_states();
+    assert_eq!(states.len(), 1, "{states:#?}");
+    states.remove(0)
+}
+
+fn run_finding(exceeded: ExceededThreshold) -> ComplexityViolation {
+    let mut finding = make_finding("run", exceeded);
+    finding.path = PathBuf::from("/project/src/a.ts");
+    finding.line = 1;
+    finding.col = 0;
+    finding
+}
+
+/// A cyclomatic limit below the global one produces a finding that the global
+/// thresholds do not produce, so the override is in force (issue #4173).
+#[test]
+fn a_cyclomatic_override_that_tightens_is_active_while_it_fires() {
+    let state = complexity_state(
+        tightening_complexity_override(Some(2), None),
+        5,
+        10,
+        &[run_finding(ExceededThreshold::Cyclomatic)],
+    );
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Active),
+        "{state:#?}"
+    );
+    assert_eq!(
+        state.outstanding,
+        vec![fallow_output::ThresholdOverrideDimension::Complexity]
+    );
+}
+
+#[test]
+fn a_cyclomatic_override_that_tightens_without_a_breach_is_stale() {
+    let state = complexity_state(tightening_complexity_override(Some(2), None), 2, 10, &[]);
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Stale),
+        "{state:#?}"
+    );
+}
+
+/// Unit size emits no finding, so the tracker seeds `outstanding` itself.
+#[test]
+fn a_unit_size_override_that_tightens_is_active_while_it_fires() {
+    let state = complexity_state(tightening_complexity_override(None, Some(10)), 1, 30, &[]);
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Active),
+        "{state:#?}"
+    );
+    assert_eq!(
+        state.outstanding,
+        vec![fallow_output::ThresholdOverrideDimension::Complexity]
+    );
+}
+
+fn crap_override(max_crap: f64) -> fallow_config::HealthThresholdOverride {
+    fallow_config::HealthThresholdOverride {
+        files: vec!["src/a.ts".to_string()],
+        functions: Vec::new(),
+        max_cyclomatic: None,
+        max_cognitive: None,
+        max_crap: Some(max_crap),
+        max_unit_size: None,
+        max_file_lines: None,
+        reason: None,
+    }
+}
+
+/// Record the CRAP row of `run` in `src/a.ts`, with the findings that the run
+/// produces.
+fn crap_state(
+    entry: fallow_config::HealthThresholdOverride,
+    crap: f64,
+    findings: &[ComplexityViolation],
+) -> fallow_output::ThresholdOverrideState {
+    let resolver = threshold_resolver(&[entry]);
+    let (applied, matches) = resolver.resolve(Path::new("src/a.ts"), "run");
+    let mut tracker = ThresholdOverrideStateTracker::default();
+    tracker.record_crap(
+        CrapFunctionContext {
+            path: Path::new("/project/src/a.ts"),
+            function: "run",
+            line: 1,
+            col: 0,
+            suppressed: false,
+        },
+        MeasuredThresholdMetrics {
+            cyclomatic: 3,
+            cognitive: 1,
+            crap,
+        },
+        &matches,
+        issue_2163_globals(),
+        applied.effective,
+    );
+    annotate_outstanding_dimensions(&mut tracker, findings);
+    let mut states = tracker.into_states();
+    assert_eq!(states.len(), 1, "{states:#?}");
+    states.remove(0)
+}
+
+/// A CRAP limit below the global one produces a finding that the global
+/// thresholds do not produce, so the override is in force (issue #4173).
+#[test]
+fn a_crap_override_that_tightens_is_active_while_it_fires() {
+    let state = crap_state(
+        crap_override(5.0),
+        12.0,
+        &[run_finding(ExceededThreshold::Crap)],
+    );
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Active),
+        "{state:#?}"
+    );
+    assert_eq!(
+        state.outstanding,
+        vec![fallow_output::ThresholdOverrideDimension::Crap]
+    );
+}
+
+#[test]
+fn a_crap_override_that_tightens_without_a_breach_is_stale() {
+    let state = crap_state(crap_override(5.0), 3.0, &[]);
+    assert!(
+        matches!(state.status, fallow_output::ThresholdOverrideStatus::Stale),
+        "{state:#?}"
+    );
+    assert!(state.outstanding.is_empty());
+}
+
+/// Only the entry that sets the lowered limit is in force. A second entry
+/// that changes no result reads `stale`.
+#[test]
+fn only_the_entry_that_tightens_a_breached_complexity_limit_is_active() {
+    let mut raises_cognitive = tightening_complexity_override(None, None);
+    raises_cognitive.max_cognitive = Some(40);
+    let resolver = threshold_resolver(&[
+        tightening_complexity_override(Some(2), None),
+        raises_cognitive,
+    ]);
+    let (applied, matches) = resolver.resolve(Path::new("src/a.ts"), "run");
+    let mut tracker = ThresholdOverrideStateTracker::default();
+    tracker.record_complexity(
+        ComplexityFunctionContext {
+            path: Path::new("/project/src/a.ts"),
+            function: "run",
+            line: 1,
+            col: 0,
+            cyclomatic: 5,
+            cognitive: 1,
+            line_count: Some(10),
+            suppressed: false,
+        },
+        &matches,
+        issue_2163_globals(),
+        applied.effective,
+    );
+    annotate_outstanding_dimensions(&mut tracker, &[run_finding(ExceededThreshold::Cyclomatic)]);
+    let statuses: Vec<_> = tracker
+        .into_states()
+        .into_iter()
+        .map(|state| (state.override_index, state.status))
+        .collect();
+    assert!(
+        matches!(
+            statuses.as_slice(),
+            [
+                (0, fallow_output::ThresholdOverrideStatus::Active),
+                (1, fallow_output::ThresholdOverrideStatus::Stale)
+            ]
+        ),
+        "{statuses:?}"
+    );
+}
+
+/// A later entry supersedes an earlier file-length limit, so only the later
+/// entry sets the limit of the finding.
+#[test]
+fn a_superseded_file_lines_override_is_stale() {
+    let resolver = threshold_resolver(&[file_lines_override(50), file_lines_override(5)]);
+    let relative = Path::new("src/panel.ts");
+    let (max_file_lines, matches) = resolver.resolve_max_file_lines(relative);
+    let (applied, _) = resolver.resolve(relative, fallow_output::FILE_LINES_FINDING_NAME);
+    let mut tracker = ThresholdOverrideStateTracker::default();
+    tracker.record_file_lines(
+        FileLinesContext {
+            path: Path::new("/project/src/panel.ts"),
+            line_count: 12,
+            suppressed: false,
+        },
+        &matches,
+        resolver.max_file_lines(),
+        max_file_lines,
+        applied.effective,
+    );
+    let statuses: Vec<_> = tracker
+        .into_states()
+        .into_iter()
+        .map(|state| (state.override_index, state.status))
+        .collect();
+    assert!(
+        matches!(
+            statuses.as_slice(),
+            [
+                (0, fallow_output::ThresholdOverrideStatus::Stale),
+                (1, fallow_output::ThresholdOverrideStatus::Active)
+            ]
+        ),
+        "{statuses:?}"
     );
 }

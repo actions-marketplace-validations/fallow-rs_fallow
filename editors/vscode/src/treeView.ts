@@ -4,23 +4,23 @@ import * as path from "node:path";
 // VS Code injects this module into the extension host at runtime.
 // fallow-ignore-next-line unlisted-dependency
 import * as vscode from "vscode";
-import { countDiagnosticErrorIssues } from "./analysis-utils.js";
+import { countDiagnosticErrorFindings, countEnforcedFindings } from "./analysis-utils.js";
 import { middleElidePath, sortCloneGroupsBySize } from "./treeView-utils.js";
 import { resolveWorkspaceFilePath } from "./workspaceRoot.js";
 import { openFileCommand } from "./openFileCommand.js";
 import type {
   CloneGroupFinding,
   FallowCheckResult,
-  FallowDupesResult,
-  IssueCategory,
+  FallowDuplicationResult,
+  FindingCategory,
 } from "./types.js";
-import { ISSUE_CATEGORY_LABELS } from "./types.js";
+import { FINDING_CATEGORY_LABELS } from "./types.js";
 
 /** Shown on a package cycle whose package group has more cycles than the CLI lists. */
 const PACKAGE_GROUP_TRUNCATED_NOTE = "this package group has more cycles than listed";
 
-/** Icons per issue category. */
-const CATEGORY_ICONS: Record<IssueCategory, string> = {
+/** Icons per finding category. */
+const CATEGORY_ICONS: Record<FindingCategory, string> = {
   "unused-files": "file-code",
   "unused-exports": "symbol-method",
   "unused-types": "symbol-interface",
@@ -30,11 +30,22 @@ const CATEGORY_ICONS: Record<IssueCategory, string> = {
   "unused-optional-dependencies": "package",
   "unused-enum-members": "symbol-enum-member",
   "unused-class-members": "symbol-field",
+  "unused-namespace-member": "symbol-namespace",
+  "unused-protected-class-member": "symbol-field",
+  "namespace-escape": "symbol-namespace",
+  "test-only-export": "beaker",
+  "test-only-file": "beaker",
+  "unconsumed-workspace-export": "package",
+  "unused-package-import": "package",
+  "missing-package-target": "error",
+  "low-signal-test": "beaker",
+  "missing-unique-constraint": "database",
   "unused-store-member": "symbol-field",
   "unused-server-action": "symbol-method",
   "unused-load-data-keys": "symbol-property",
   "unused-component-prop": "symbol-property",
   "absent-component-prop": "symbol-property",
+  "constant-parameter": "symbol-parameter",
   "unused-component-emit": "symbol-event",
   "unused-component-input": "symbol-property",
   "unused-component-output": "symbol-event",
@@ -44,6 +55,7 @@ const CATEGORY_ICONS: Record<IssueCategory, string> = {
   "unproduced-catch-tag": "debug-disconnect",
   "unrendered-component": "symbol-misc",
   "unprovided-inject": "plug",
+  "write-outside-transaction": "database",
   "invalid-client-export": "error",
   "mixed-client-server-barrel": "files",
   "misplaced-directive": "warning",
@@ -51,7 +63,9 @@ const CATEGORY_ICONS: Record<IssueCategory, string> = {
   "dynamic-segment-name-conflict": "git-merge",
   "unresolved-imports": "error",
   "unlisted-dependencies": "package",
+  "unlisted-binaries": "terminal",
   "duplicate-exports": "files",
+  "duplicate-export-aliases": "references",
   "type-only-dependencies": "symbol-interface",
   "test-only-dependencies": "beaker",
   "dev-dependencies-in-production": "package",
@@ -59,6 +73,8 @@ const CATEGORY_ICONS: Record<IssueCategory, string> = {
   "re-export-cycles": "sync-ignored",
   "package-cycles": "sync",
   "boundary-violation": "symbol-namespace",
+  "boundary-coverage": "symbol-namespace",
+  "boundary-call-violation": "symbol-namespace",
   "policy-violations": "symbol-namespace",
   "stale-suppressions": "trash",
   "unused-catalog-entries": "package",
@@ -71,8 +87,8 @@ const CATEGORY_ICONS: Record<IssueCategory, string> = {
   "duplicate-prop-shape": "symbol-structure",
 };
 
-/** Icons for individual issue items. Only these categories use a different icon. */
-const ISSUE_ICONS: Record<IssueCategory, string> = {
+/** Icons for individual finding items. Only these categories use a different icon. */
+const FINDING_ICONS: Record<FindingCategory, string> = {
   ...CATEGORY_ICONS,
   "unused-files": "file",
   "duplicate-exports": "copy",
@@ -85,38 +101,64 @@ const staleSuppressionLabel = (
   if (origin.type === "jsdoc_tag") {
     return `@expected-unused ${origin.export_name}`;
   }
-  if (origin.issue_kind) {
-    return origin.is_file_level ? `file ${origin.issue_kind}` : origin.issue_kind;
+  if (origin.finding_kind) {
+    if (origin.is_range) {
+      return `range ${origin.finding_kind}`;
+    }
+    return origin.is_file_level ? `file ${origin.finding_kind}` : origin.finding_kind;
+  }
+  if (origin.is_range) {
+    return "range suppression";
   }
   return origin.is_file_level ? "file suppression" : "line suppression";
 };
 
-type DeadCodeItem = CategoryItem | IssueItem | CycleItem;
+type DeadCodeItem = CategoryItem | FindingItem | CycleItem;
 
 class CategoryItem extends vscode.TreeItem {
-  readonly issues: ReadonlyArray<IssueItem | CycleItem>;
+  readonly items: ReadonlyArray<FindingItem | CycleItem>;
 
+  /**
+   * `findings` is the count of the label. It is less than the row count when
+   * one finding has a row for each site. `counted` is the
+   * part of `findings` that the total counts: a component health finding
+   * counts only at `error` severity. The counted parts of the labels sum to
+   * the count of the "found N findings" notification and the status bar, and
+   * the row says when the total leaves findings out.
+   */
   constructor(
-    readonly category: IssueCategory,
-    issues: ReadonlyArray<IssueItem | CycleItem>,
+    readonly category: FindingCategory,
+    items: ReadonlyArray<FindingItem | CycleItem>,
+    findings: number = items.length,
+    counted: number = findings,
   ) {
     super(
-      `${ISSUE_CATEGORY_LABELS[category]} (${issues.length})`,
+      `${FINDING_CATEGORY_LABELS[category]} (${findings})`,
       vscode.TreeItemCollapsibleState.Collapsed,
     );
-    this.issues = issues;
+    // A stable id keeps the expansion state when a refresh changes the count in the label.
+    this.id = `category:${category}`;
+    this.items = items;
     this.contextValue = "category";
     this.iconPath = new vscode.ThemeIcon(CATEGORY_ICONS[category] ?? "warning");
+    if (counted === 0) {
+      this.description = "advisory";
+      this.tooltip = "Advisory findings. The finding total does not count them.";
+    } else if (counted < findings) {
+      this.description = `${counted} counted`;
+      this.tooltip =
+        "The finding total counts only the findings at error severity. The others are advisory.";
+    }
   }
 }
 
-class IssueItem extends vscode.TreeItem {
+class FindingItem extends vscode.TreeItem {
   constructor(
     label: string,
     readonly filePath: string,
     readonly line: number,
     readonly col: number,
-    category: IssueCategory,
+    category: FindingCategory,
   ) {
     super(label, vscode.TreeItemCollapsibleState.None);
 
@@ -124,11 +166,11 @@ class IssueItem extends vscode.TreeItem {
 
     this.description = `${middleElidePath(relative)}:${line}`;
     this.tooltip = `${label}\n${absolute}:${line}:${col}`;
-    this.contextValue = "issue";
+    this.contextValue = "finding";
 
     this.command = openFileCommand(absolute, line, col);
 
-    this.iconPath = new vscode.ThemeIcon(ISSUE_ICONS[category] ?? "warning");
+    this.iconPath = new vscode.ThemeIcon(FINDING_ICONS[category] ?? "warning");
   }
 }
 
@@ -139,21 +181,21 @@ class IssueItem extends vscode.TreeItem {
  * entry file.
  */
 class CycleItem extends vscode.TreeItem {
-  readonly fileItems: ReadonlyArray<IssueItem>;
+  readonly fileItems: ReadonlyArray<FindingItem>;
 
-  constructor(label: string, files: ReadonlyArray<string>, category: IssueCategory) {
+  constructor(label: string, files: ReadonlyArray<string>, category: FindingCategory) {
     super(
       label,
       files.length > 0
         ? vscode.TreeItemCollapsibleState.Collapsed
         : vscode.TreeItemCollapsibleState.None,
     );
-    this.fileItems = files.map((f) => new IssueItem(path.basename(f), f, 1, 0, category));
+    this.fileItems = files.map((f) => new FindingItem(path.basename(f), f, 1, 0, category));
     const { relative } = resolveWorkspaceFilePath(files[0] ?? "");
     this.description = relative ? middleElidePath(relative) : undefined;
     this.tooltip = files.map((f) => resolveWorkspaceFilePath(f).absolute).join("\n");
     this.contextValue = "cycle";
-    this.iconPath = new vscode.ThemeIcon(ISSUE_ICONS[category] ?? "warning");
+    this.iconPath = new vscode.ThemeIcon(FINDING_ICONS[category] ?? "warning");
   }
 }
 
@@ -184,7 +226,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       this.view.badge = undefined;
       return;
     }
-    const count = countDiagnosticErrorIssues(this.result);
+    const count = countDiagnosticErrorFindings(this.result);
 
     this.view.badge =
       count > 0 ? { value: count, tooltip: `${count} error${count === 1 ? "" : "s"}` } : undefined;
@@ -196,7 +238,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
 
   getChildren(element?: DeadCodeItem): DeadCodeItem[] {
     if (element instanceof CategoryItem) {
-      return [...element.issues];
+      return [...element.items];
     }
 
     if (element instanceof CycleItem) {
@@ -210,32 +252,34 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
     const categories: DeadCodeItem[] = [];
 
     const addCategory = (
-      category: IssueCategory,
-      items: ReadonlyArray<IssueItem | CycleItem>,
+      category: FindingCategory,
+      items: ReadonlyArray<FindingItem | CycleItem>,
+      findings?: number,
+      counted?: number,
     ): void => {
       if (items.length > 0) {
-        categories.push(new CategoryItem(category, items));
+        categories.push(new CategoryItem(category, items, findings, counted));
       }
     };
 
     addCategory(
       "unused-files",
       this.result.unused_files.map(
-        (f) => new IssueItem(path.basename(f.path), f.path, 1, 0, "unused-files"),
+        (f) => new FindingItem(path.basename(f.path), f.path, 1, 0, "unused-files"),
       ),
     );
 
     addCategory(
       "unused-exports",
       this.result.unused_exports.map(
-        (e) => new IssueItem(e.export_name, e.path, e.line, e.col, "unused-exports"),
+        (e) => new FindingItem(e.export_name, e.path, e.line, e.col, "unused-exports"),
       ),
     );
 
     addCategory(
       "unused-types",
       this.result.unused_types.map(
-        (e) => new IssueItem(e.export_name, e.path, e.line, e.col, "unused-types"),
+        (e) => new FindingItem(e.export_name, e.path, e.line, e.col, "unused-types"),
       ),
     );
 
@@ -243,7 +287,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       "private-type-leaks",
       (this.result.private_type_leaks ?? []).map(
         (l) =>
-          new IssueItem(
+          new FindingItem(
             `${l.export_name} -> ${l.type_name}`,
             l.path,
             l.line,
@@ -256,14 +300,14 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
     addCategory(
       "unused-dependencies",
       this.result.unused_dependencies.map(
-        (d) => new IssueItem(d.package_name, d.path, d.line, 0, "unused-dependencies"),
+        (d) => new FindingItem(d.package_name, d.path, d.line, 0, "unused-dependencies"),
       ),
     );
 
     addCategory(
       "unused-dev-dependencies",
       this.result.unused_dev_dependencies.map(
-        (d) => new IssueItem(d.package_name, d.path, d.line, 0, "unused-dev-dependencies"),
+        (d) => new FindingItem(d.package_name, d.path, d.line, 0, "unused-dev-dependencies"),
       ),
     );
 
@@ -271,7 +315,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "unused-optional-dependencies",
         this.result.unused_optional_dependencies.map(
-          (d) => new IssueItem(d.package_name, d.path, d.line, 0, "unused-optional-dependencies"),
+          (d) => new FindingItem(d.package_name, d.path, d.line, 0, "unused-optional-dependencies"),
         ),
       );
     }
@@ -280,7 +324,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       "unused-enum-members",
       this.result.unused_enum_members.map(
         (m) =>
-          new IssueItem(
+          new FindingItem(
             `${m.parent_name}.${m.member_name}`,
             m.path,
             m.line,
@@ -294,7 +338,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       "unused-class-members",
       this.result.unused_class_members.map(
         (m) =>
-          new IssueItem(
+          new FindingItem(
             `${m.parent_name}.${m.member_name}`,
             m.path,
             m.line,
@@ -309,7 +353,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-store-member",
         this.result.unused_store_members.map(
           (m) =>
-            new IssueItem(
+            new FindingItem(
               `${m.parent_name}.${m.member_name}`,
               m.path,
               m.line,
@@ -319,12 +363,141 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         ),
       );
     }
+    if (this.result.unused_namespace_members) {
+      addCategory(
+        "unused-namespace-member",
+        this.result.unused_namespace_members.map(
+          (m) =>
+            new FindingItem(
+              `${m.parent_name}.${m.member_name}`,
+              m.path,
+              m.line,
+              m.col,
+              "unused-namespace-member",
+            ),
+        ),
+      );
+    }
+    if (this.result.unused_protected_class_members) {
+      addCategory(
+        "unused-protected-class-member",
+        this.result.unused_protected_class_members.map(
+          (m) =>
+            new FindingItem(
+              `${m.parent_name}.${m.member_name}`,
+              m.path,
+              m.line,
+              m.col,
+              "unused-protected-class-member",
+            ),
+        ),
+      );
+    }
+    if (this.result.namespace_escapes) {
+      addCategory(
+        "namespace-escape",
+        this.result.namespace_escapes.map(
+          (e) => new FindingItem(e.local_name, e.path, e.line, e.col, "namespace-escape"),
+        ),
+      );
+    }
+    if (this.result.test_only_exports) {
+      addCategory(
+        "test-only-export",
+        this.result.test_only_exports.map(
+          (e) => new FindingItem(e.export_name, e.path, e.line, e.col, "test-only-export"),
+        ),
+      );
+    }
+    if (this.result.test_only_files) {
+      addCategory(
+        "test-only-file",
+        this.result.test_only_files.map(
+          (f) => new FindingItem(f.path, f.path, 1, 0, "test-only-file"),
+        ),
+      );
+    }
+    if (this.result.unconsumed_workspace_exports) {
+      addCategory(
+        "unconsumed-workspace-export",
+        this.result.unconsumed_workspace_exports.map(
+          (e) =>
+            new FindingItem(
+              `${e.package_name} ${e.subpath}`,
+              e.path,
+              e.line,
+              0,
+              "unconsumed-workspace-export",
+            ),
+        ),
+      );
+    }
+    if (this.result.unused_package_imports) {
+      addCategory(
+        "unused-package-import",
+        this.result.unused_package_imports.map(
+          (u) =>
+            new FindingItem(
+              `${u.package_name} ${u.specifier}`,
+              u.path,
+              u.line,
+              0,
+              "unused-package-import",
+            ),
+        ),
+      );
+    }
+    if (this.result.missing_package_targets) {
+      addCategory(
+        "missing-package-target",
+        this.result.missing_package_targets.map(
+          (m) =>
+            new FindingItem(
+              `${m.package_name} ${m.field}[${m.specifier}] -> ${m.target}`,
+              m.path,
+              m.line,
+              0,
+              "missing-package-target",
+            ),
+        ),
+      );
+    }
+    if (this.result.low_signal_tests) {
+      addCategory(
+        "low-signal-test",
+        this.result.low_signal_tests.map(
+          (t) =>
+            new FindingItem(
+              `${t.category}: ${t.evidence}`,
+              t.path,
+              t.line,
+              t.col,
+              "low-signal-test",
+            ),
+        ),
+      );
+    }
+    if (this.result.missing_unique_constraints) {
+      addCategory(
+        "missing-unique-constraint",
+        this.result.missing_unique_constraints.map(
+          (c) =>
+            new FindingItem(
+              `${c.model}(${c.fields.join(", ")})`,
+              c.path,
+              c.line,
+              c.col,
+              "missing-unique-constraint",
+            ),
+        ),
+      );
+    }
 
     if (this.result.unused_server_actions) {
       addCategory(
         "unused-server-action",
         this.result.unused_server_actions.map(
-          (a) => new IssueItem(a.action_name, a.path, a.line, a.col, "unused-server-action"),
+          (a) => new FindingItem(a.action_name, a.path, a.line, a.col, "unused-server-action"),
         ),
       );
     }
@@ -333,7 +506,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "unused-load-data-keys",
         this.result.unused_load_data_keys.map(
-          (k) => new IssueItem(k.key_name, k.path, k.line, k.col, "unused-load-data-keys"),
+          (k) => new FindingItem(k.key_name, k.path, k.line, k.col, "unused-load-data-keys"),
         ),
       );
     }
@@ -343,7 +516,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-component-prop",
         this.result.unused_component_props.map(
           (p) =>
-            new IssueItem(
+            new FindingItem(
               `${p.component_name}.${p.prop_name}`,
               p.path,
               p.line,
@@ -359,7 +532,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "absent-component-prop",
         this.result.absent_component_props.map(
           (p) =>
-            new IssueItem(
+            new FindingItem(
               `${p.component_name}.${p.prop_name} (review)`,
               p.path,
               p.line,
@@ -370,12 +543,28 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       );
     }
 
+    if (this.result.constant_parameters) {
+      addCategory(
+        "constant-parameter",
+        this.result.constant_parameters.map(
+          (p) =>
+            new FindingItem(
+              `${p.function_name}(${p.parameter_name}) (review)`,
+              p.path,
+              p.line,
+              p.col,
+              "constant-parameter",
+            ),
+        ),
+      );
+    }
+
     if (this.result.unused_component_emits) {
       addCategory(
         "unused-component-emit",
         this.result.unused_component_emits.map(
           (e) =>
-            new IssueItem(
+            new FindingItem(
               `${e.component_name}.${e.emit_name}`,
               e.path,
               e.line,
@@ -391,7 +580,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-component-input",
         this.result.unused_component_inputs.map(
           (i) =>
-            new IssueItem(
+            new FindingItem(
               `${i.component_name}.${i.input_name}`,
               i.path,
               i.line,
@@ -407,7 +596,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-component-output",
         this.result.unused_component_outputs.map(
           (o) =>
-            new IssueItem(
+            new FindingItem(
               `${o.component_name}.${o.output_name}`,
               o.path,
               o.line,
@@ -423,7 +612,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-svelte-event",
         this.result.unused_svelte_events.map(
           (e) =>
-            new IssueItem(
+            new FindingItem(
               `${e.component_name}.${e.event_name}`,
               e.path,
               e.line,
@@ -439,7 +628,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-effect-layer",
         this.result.unused_effect_layers.map(
           (layer) =>
-            new IssueItem(layer.name, layer.path, layer.line, layer.col, "unused-effect-layer"),
+            new FindingItem(layer.name, layer.path, layer.line, layer.col, "unused-effect-layer"),
         ),
       );
     }
@@ -449,7 +638,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-tagged-error",
         this.result.unused_tagged_errors.map(
           (error) =>
-            new IssueItem(error.name, error.path, error.line, error.col, "unused-tagged-error"),
+            new FindingItem(error.name, error.path, error.line, error.col, "unused-tagged-error"),
         ),
       );
     }
@@ -459,7 +648,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unproduced-catch-tag",
         this.result.unproduced_catch_tags.map(
           (catchTag) =>
-            new IssueItem(
+            new FindingItem(
               catchTag.tag,
               catchTag.path,
               catchTag.line,
@@ -474,7 +663,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "unrendered-component",
         this.result.unrendered_components.map(
-          (c) => new IssueItem(c.component_name, c.path, c.line, c.col, "unrendered-component"),
+          (c) => new FindingItem(c.component_name, c.path, c.line, c.col, "unrendered-component"),
         ),
       );
     }
@@ -483,7 +672,16 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "unprovided-inject",
         this.result.unprovided_injects.map(
-          (i) => new IssueItem(i.key_name, i.path, i.line, i.col, "unprovided-inject"),
+          (i) => new FindingItem(i.key_name, i.path, i.line, i.col, "unprovided-inject"),
+        ),
+      );
+    }
+
+    if (this.result.writes_outside_transaction) {
+      addCategory(
+        "write-outside-transaction",
+        this.result.writes_outside_transaction.map(
+          (w) => new FindingItem(w.callee, w.path, w.line, w.col, "write-outside-transaction"),
         ),
       );
     }
@@ -492,7 +690,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "invalid-client-export",
         this.result.invalid_client_exports.map(
-          (e) => new IssueItem(e.export_name, e.path, e.line, e.col, "invalid-client-export"),
+          (e) => new FindingItem(e.export_name, e.path, e.line, e.col, "invalid-client-export"),
         ),
       );
     }
@@ -502,7 +700,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "mixed-client-server-barrel",
         this.result.mixed_client_server_barrels.map(
           (b) =>
-            new IssueItem(
+            new FindingItem(
               `${b.client_origin} + ${b.server_origin}`,
               b.path,
               b.line,
@@ -517,7 +715,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "misplaced-directive",
         this.result.misplaced_directives.map(
-          (d) => new IssueItem(d.directive, d.path, d.line, d.col, "misplaced-directive"),
+          (d) => new FindingItem(d.directive, d.path, d.line, d.col, "misplaced-directive"),
         ),
       );
     }
@@ -526,7 +724,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "route-collision",
         this.result.route_collisions.map(
-          (r) => new IssueItem(r.url, r.path, r.line, r.col, "route-collision"),
+          (r) => new FindingItem(r.url, r.path, r.line, r.col, "route-collision"),
         ),
       );
     }
@@ -536,7 +734,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "dynamic-segment-name-conflict",
         this.result.dynamic_segment_name_conflicts.map(
           (c) =>
-            new IssueItem(
+            new FindingItem(
               `${c.position} (${c.conflicting_segments.join(" vs ")})`,
               c.path,
               c.line,
@@ -550,7 +748,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
     addCategory(
       "unresolved-imports",
       this.result.unresolved_imports.map(
-        (i) => new IssueItem(i.specifier, i.path, i.line, i.col, "unresolved-imports"),
+        (i) => new FindingItem(i.specifier, i.path, i.line, i.col, "unresolved-imports"),
       ),
     );
 
@@ -559,25 +757,60 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       this.result.unlisted_dependencies.flatMap((d) =>
         d.imported_from.map(
           (site) =>
-            new IssueItem(d.package_name, site.path, site.line, site.col, "unlisted-dependencies"),
+            new FindingItem(
+              d.package_name,
+              site.path,
+              site.line,
+              site.col,
+              "unlisted-dependencies",
+            ),
         ),
       ),
+      this.result.unlisted_dependencies.length,
+    );
+
+    addCategory(
+      "unlisted-binaries",
+      (this.result.unlisted_binaries ?? []).flatMap((b) =>
+        b.used_in.map(
+          (site) =>
+            new FindingItem(b.binary_name, site.path, site.line, site.col, "unlisted-binaries"),
+        ),
+      ),
+      this.result.unlisted_binaries?.length,
     );
 
     addCategory(
       "duplicate-exports",
       this.result.duplicate_exports.flatMap((d) =>
         d.locations.map(
-          (loc) => new IssueItem(d.export_name, loc.path, loc.line, loc.col, "duplicate-exports"),
+          (loc) => new FindingItem(d.export_name, loc.path, loc.line, loc.col, "duplicate-exports"),
         ),
       ),
+      this.result.duplicate_exports.length,
     );
+
+    if (this.result.duplicate_export_aliases) {
+      addCategory(
+        "duplicate-export-aliases",
+        this.result.duplicate_export_aliases.map(
+          (alias) =>
+            new FindingItem(
+              `${alias.local_name} as ${alias.export_names.join(", ")}`,
+              alias.path,
+              alias.line,
+              alias.col,
+              "duplicate-export-aliases",
+            ),
+        ),
+      );
+    }
 
     if (this.result.type_only_dependencies) {
       addCategory(
         "type-only-dependencies",
         this.result.type_only_dependencies.map(
-          (d) => new IssueItem(d.package_name, d.path, d.line, 0, "type-only-dependencies"),
+          (d) => new FindingItem(d.package_name, d.path, d.line, 0, "type-only-dependencies"),
         ),
       );
     }
@@ -586,7 +819,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "test-only-dependencies",
         this.result.test_only_dependencies.map(
-          (d) => new IssueItem(d.package_name, d.path, d.line, 0, "test-only-dependencies"),
+          (d) => new FindingItem(d.package_name, d.path, d.line, 0, "test-only-dependencies"),
         ),
       );
     }
@@ -595,7 +828,8 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       addCategory(
         "dev-dependencies-in-production",
         this.result.dev_dependencies_in_production.map(
-          (d) => new IssueItem(d.package_name, d.path, d.line, 0, "dev-dependencies-in-production"),
+          (d) =>
+            new FindingItem(d.package_name, d.path, d.line, 0, "dev-dependencies-in-production"),
         ),
       );
     }
@@ -638,35 +872,46 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
       );
     }
 
-    const boundaryItems = [
-      ...(this.result.boundary_violations?.map(
+    addCategory(
+      "boundary-violation",
+      (this.result.boundary_violations ?? []).map(
         (v) =>
-          new IssueItem(
+          new FindingItem(
             `${v.from_zone} -> ${v.to_zone}`,
             v.from_path,
             v.line,
             v.col,
             "boundary-violation",
           ),
-      ) ?? []),
-      ...(this.result.boundary_coverage_violations?.map(
+      ),
+    );
+    addCategory(
+      "boundary-coverage",
+      (this.result.boundary_coverage_violations ?? []).map(
         (v) =>
-          new IssueItem("Unmatched boundary zone", v.path, v.line, v.col, "boundary-violation"),
-      ) ?? []),
-      ...(this.result.boundary_call_violations?.map(
-        (v) => new IssueItem(`${v.zone}: ${v.callee}`, v.path, v.line, v.col, "boundary-violation"),
-      ) ?? []),
-    ];
-    if (boundaryItems.length > 0) {
-      addCategory("boundary-violation", boundaryItems);
-    }
+          new FindingItem("Unmatched boundary zone", v.path, v.line, v.col, "boundary-coverage"),
+      ),
+    );
+    addCategory(
+      "boundary-call-violation",
+      (this.result.boundary_call_violations ?? []).map(
+        (v) =>
+          new FindingItem(
+            `${v.zone}: ${v.callee}`,
+            v.path,
+            v.line,
+            v.col,
+            "boundary-call-violation",
+          ),
+      ),
+    );
 
     if (this.result.policy_violations) {
       addCategory(
         "policy-violations",
         this.result.policy_violations.map(
           (v) =>
-            new IssueItem(`${v.pack}/${v.rule_id}`, v.path, v.line, v.col, "policy-violations"),
+            new FindingItem(`${v.pack}/${v.rule_id}`, v.path, v.line, v.col, "policy-violations"),
         ),
       );
     }
@@ -676,7 +921,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "stale-suppressions",
         this.result.stale_suppressions.map(
           (s) =>
-            new IssueItem(
+            new FindingItem(
               staleSuppressionLabel(s.origin),
               s.path,
               s.line,
@@ -692,7 +937,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-catalog-entries",
         this.result.unused_catalog_entries.map(
           (entry) =>
-            new IssueItem(
+            new FindingItem(
               entry.catalog_name === "default"
                 ? entry.entry_name
                 : `${entry.entry_name} (${entry.catalog_name})`,
@@ -710,7 +955,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "empty-catalog-groups",
         this.result.empty_catalog_groups.map(
           (group) =>
-            new IssueItem(group.catalog_name, group.path, group.line, 0, "empty-catalog-groups"),
+            new FindingItem(group.catalog_name, group.path, group.line, 0, "empty-catalog-groups"),
         ),
       );
     }
@@ -720,7 +965,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unresolved-catalog-references",
         this.result.unresolved_catalog_references.map(
           (finding) =>
-            new IssueItem(
+            new FindingItem(
               finding.catalog_name === "default"
                 ? finding.entry_name
                 : `${finding.entry_name} (${finding.catalog_name})`,
@@ -738,7 +983,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "unused-dependency-overrides",
         this.result.unused_dependency_overrides.map(
           (finding) =>
-            new IssueItem(
+            new FindingItem(
               `${finding.raw_key} (${finding.source})`,
               finding.path,
               finding.line,
@@ -754,7 +999,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "misconfigured-dependency-overrides",
         this.result.misconfigured_dependency_overrides.map(
           (finding) =>
-            new IssueItem(
+            new FindingItem(
               `${finding.raw_key} (${finding.source})`,
               finding.path,
               finding.line,
@@ -776,7 +1021,12 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
    * wrapper, or the component with the shared prop shape.
    */
   private addComponentHealthCategories(
-    addCategory: (category: IssueCategory, items: ReadonlyArray<IssueItem>) => void,
+    addCategory: (
+      category: FindingCategory,
+      items: ReadonlyArray<FindingItem>,
+      findings?: number,
+      counted?: number,
+    ) => void,
   ): void {
     if (!this.result) {
       return;
@@ -791,9 +1041,17 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
           }
           const trail = chain.hops.map((hop) => hop.component).join(" -> ");
           return [
-            new IssueItem(`${chain.prop}: ${trail}`, source.file, source.line, 0, "prop-drilling"),
+            new FindingItem(
+              `${chain.prop}: ${trail}`,
+              source.file,
+              source.line,
+              0,
+              "prop-drilling",
+            ),
           ];
         }),
+        this.result.prop_drilling_chains.length,
+        countEnforcedFindings(this.result, "prop_drilling_chains"),
       );
     }
     if (this.result.thin_wrappers) {
@@ -801,7 +1059,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "thin-wrapper",
         this.result.thin_wrappers.map(
           (wrapper) =>
-            new IssueItem(
+            new FindingItem(
               `${wrapper.component} -> ${wrapper.child_component}`,
               wrapper.file,
               wrapper.line,
@@ -809,6 +1067,8 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
               "thin-wrapper",
             ),
         ),
+        this.result.thin_wrappers.length,
+        countEnforcedFindings(this.result, "thin_wrappers"),
       );
     }
     if (this.result.duplicate_prop_shapes) {
@@ -816,7 +1076,7 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
         "duplicate-prop-shape",
         this.result.duplicate_prop_shapes.map(
           (shape) =>
-            new IssueItem(
+            new FindingItem(
               `${shape.component} {${shape.shape.join(", ")}}`,
               shape.file,
               shape.line,
@@ -824,6 +1084,8 @@ export class DeadCodeTreeProvider implements vscode.TreeDataProvider<DeadCodeIte
               "duplicate-prop-shape",
             ),
         ),
+        this.result.duplicate_prop_shapes.length,
+        countEnforcedFindings(this.result, "duplicate_prop_shapes"),
       );
     }
   }
@@ -880,15 +1142,15 @@ class CloneInstanceItem extends vscode.TreeItem {
   }
 }
 
-export class DuplicatesTreeProvider implements vscode.TreeDataProvider<DuplicateItem> {
-  private result: FallowDupesResult | null = null;
+export class DuplicationTreeProvider implements vscode.TreeDataProvider<DuplicateItem> {
+  private result: FallowDuplicationResult | null = null;
 
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<
     DuplicateItem | undefined | null | void
   >();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
-  update(result: FallowDupesResult | null): void {
+  update(result: FallowDuplicationResult | null): void {
     this.result = result;
     this._onDidChangeTreeData.fire();
   }

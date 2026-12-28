@@ -24,7 +24,7 @@ use super::types::ResolveResult;
 
 /// A Vitest mock operation retaining enough resolution state for the global
 /// cross-tsconfig bare-specifier upgrade and canonical final-state selection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ResolvedVitestMockOperation {
     /// File that declared this operation.
     pub(super) source_file: FileId,
@@ -185,22 +185,16 @@ mod tests {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         }
     }
 
     /// Build a `ResolvedImport` with the given specifier and target.
     fn make_import(source: &str, target: ResolveResult) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: source.to_string(),
-                imported_name: ImportedName::Default,
-                local_name: "x".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: Span::new(0, 0),
-                source_span: Span::new(0, 0),
-            },
+            info: ImportInfo::new(source.to_string(), ImportedName::Default, "x".to_string())
+                .with_spans(Span::new(0, 0), Span::new(0, 0), oxc_span::Span::default()),
             target,
         }
     }
@@ -216,6 +210,8 @@ mod tests {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: fallow_types::extract::VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target,
         }

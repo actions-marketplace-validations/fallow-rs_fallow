@@ -4,35 +4,42 @@ Thanks for contributing to fallow. This guide covers setup, development, and pul
 
 ## Getting started
 
-Repository tooling requires Node.js 22.12.0 or later. Published Node packages
+Repository tooling requires Node.js 22.13.0 or later, because pnpm 11 needs it. Published Node packages
 require Node.js 22 or later.
 
 ```bash
 git clone https://github.com/fallow-rs/fallow.git
 cd fallow
-mise install                           # Optional: install pinned tools, including hk
-hk install --mise                      # Enable hooks (without mise: hk install)
-npm install                            # Install repo tooling such as commitlint
-pnpm --dir editors/vscode install      # Tooling that verify:fast needs
-cargo build --workspace
-npm run verify:fast                   # Canonical local feedback loop
+mise install         # Optional: pinned Node.js, pnpm, hk, pkl and cargo tools
+pnpm bootstrap       # Install the git hooks and all dependencies
+pnpm verify:fast     # Canonical local feedback loop
 ```
 
-[hk](https://hk.jdx.dev) runs the git hooks. `hk.pkl` defines them. With
-[mise](https://mise.jdx.dev) installed, `mise install` gets the pinned versions
-of hk, pkl, Node.js and the cargo tools that the hooks call (`typos`,
-`cargo-shear` and others). Without mise, install `hk` and `pkl` at the versions
-in `mise.toml`. See
+[mise](https://mise.jdx.dev) is optional. `mise install` gets the versions in
+`mise.toml`: Node.js, pnpm, [hk](https://hk.jdx.dev), pkl and the cargo tools
+that the hooks call (`typos`, `cargo-fallow` and others). Without mise, install
+pnpm, hk and pkl at the versions in `mise.toml`. Rustup installs Rust from
+`rust-toolchain.toml`, so `mise.toml` does not pin Rust. See
 [quality gates](docs/development/quality-gates.md#pinned-tools-with-mise-optional).
-The hooks skip a check with a hint when its tool is missing.
 
-`hk install --mise` starts the hooks through `mise x`, so they find hk and the
-pinned tools also when your shell does not activate mise. To skip the hooks
+`pnpm bootstrap` runs `scripts/bootstrap.mjs`. You can run it again at any
+time. It does these steps:
+
+1. It checks for Node.js 22.13.0 or later, pnpm and hk. For each missing tool,
+   it prints one install hint and stops.
+2. It removes `core.hooksPath` from the repository config when its value is
+   `.githooks`, the hooks folder of old clones. It keeps any other value, and
+   any value from your global config, and prints a warning. With git 2.54 or
+   later, git then runs the hooks in that folder in addition to the hk hooks.
+   With older git, the hk hooks do not run while the setting exists.
+3. It installs the hooks that `hk.pkl` defines. With mise on `PATH`, it runs
+   `hk install --mise`, so the hooks find the pinned tools also when your
+   shell does not activate mise. Without mise, it runs `hk install`.
+4. It runs `pnpm install --frozen-lockfile` at the root and in
+   `editors/vscode`.
+
+The hooks skip a check with a hint when its tool is missing. To skip the hooks
 for one command, use `HK=0 git commit` or `HK=0 git push`.
-
-If you set `core.hooksPath` to `.githooks` in an earlier clone, remove it
-before `hk install`: `git config --unset core.hooksPath`. While it is set, git
-runs the old folder and hk does not take over.
 
 On Windows, enable symlink checkout support before cloning. If you already
 cloned the repo, enable it and check out the repo again:
@@ -63,8 +70,7 @@ npm run verify:full                   # Fast checks plus script/npm/Rust tests, 
 cargo test -p fallow-core             # Focused single-crate test run
 ```
 
-Run `npm install` at the repository root and `pnpm install` under
-`editors/vscode` before either verification command. Full verification also
+Run `pnpm bootstrap` before either verification command. Full verification also
 requires `npm ci` under `crates/napi` and a local platform compiler. It is the
 most comprehensive local gate and is recommended before pushing substantial
 changes.
@@ -75,25 +81,19 @@ release and publish jobs, and network or real-project smoke tests remain
 CI-only. Run `npm run verify:full -- --help` to review the exact local scope and
 exclusions.
 
-### Workspace visibility audit
+### Rust structure checks
 
-[Hawk](https://github.com/astral-sh/hawk) audits Rust workspace visibility and
-dead public declarations across crate boundaries. The scheduled workflow uses
-Hawk 0.1.9 with Rust 1.97.1 and keeps the workspace `fallow-api` facade, its
-re-exported contract crates, and the cross-repo `fallow-license` surface out of
-scope.
-
-Install the matching Hawk release, then run:
+[cargo-fallow](https://github.com/fallow-rs/cargo-fallow) checks the Rust
+workspace: unused dependencies and files, visibility, crate boundaries,
+complexity and duplication. The required `Rust Structure` CI job and the
+pre-push hook run it. Install the version in `mise.toml`, then run:
 
 ```bash
-./scripts/check-hawk.sh dead-public  # Report dead public declarations
-./scripts/check-hawk.sh all          # Include visibility reduction suggestions
+cargo fallow check --baseline cargo-fallow-baseline.json --fail-on-issues
+cargo fallow fix --dry-run   # Show the safe edits
 ```
 
-Hawk is experimental, so its findings are review input rather than an automatic
-fix list. Before deleting a declaration or narrowing its visibility, confirm it
-is unused by every relevant feature profile and release target. The scheduled
-workflow stores its complete output as an artifact for review.
+See [Rust structure](docs/development/quality-gates.md#rust-structure).
 
 ### Fuzzing
 
@@ -139,10 +139,10 @@ cargo +nightly fuzz run -O -a fuzz_extract /tmp/fuzz-extract fuzz/corpus/fuzz_ex
 
 ```bash
 cargo run --bin fallow -- dead-code       # Unused code analysis
-cargo run --bin fallow -- dupes           # Duplication detection
+cargo run --bin fallow -- duplication           # Duplication detection
 cargo run --bin fallow -- health          # Complexity metrics
 cargo run --bin fallow -- fix --dry-run   # Auto-fix preview
-cargo run --bin fallow -- list --plugins  # Show detected plugins
+cargo run --bin fallow -- project info --plugins  # Show detected plugins
 ```
 
 ### Benchmarks
@@ -150,7 +150,7 @@ cargo run --bin fallow -- list --plugins  # Show detected plugins
 ```bash
 cargo bench --bench analysis                                    # Criterion benchmarks
 cd benchmarks && npm run generate && npm run bench              # Dead code, end to end
-cd benchmarks && npm run generate:dupes && npm run bench:dupes  # Duplication, end to end
+cd benchmarks && npm run generate:duplication && npm run bench:duplication  # Duplication, end to end
 cd benchmarks && npm run generate:circular && npm run bench:circular  # Circular dependencies, end to end
 ```
 
@@ -163,20 +163,28 @@ The workspace follows the ownership boundaries in
 | --- | --- |
 | `crates/types/` | Shared typed contracts, issue metadata, suppressions, and envelope data. |
 | `crates/config/` | Configuration loading, typed configuration, presets, and workspace discovery. |
+| `crates/io/` | File guards, audit snapshot paths, and atomic writes. |
 | `crates/process/` | Shared child-process lifecycle and cross-platform process-tree termination. |
+| `crates/code-mode/` | Opt-in worker host for evaluating JavaScript and TypeScript code configs. |
 | `crates/extract/` | Parser-facing facts for JavaScript, TypeScript, framework files, MDX, and CSS. |
 | `crates/graph/` | Module graph construction, import resolution, dependency traversal, cycles, and impact facts. |
 | `crates/security/` | Shared security matcher catalogue and candidate helpers. |
-| `crates/core/` | Internal detector backend used by `fallow-engine` for private detector phases. Product adapters use the workspace facade instead. |
+| `crates/core/` | Internal detector backend used by `fallow-engine` for private detector phases. |
 | `crates/mutation/` | Mutant site discovery and mutation-switching instrumentation used by the mutation engine. |
+| `crates/mutation-runner/` | Mutation test scheduling, the result cache, the JavaScript companion and the `fallow-mutation` Wire v1 extension. |
 | `crates/engine/` | Analysis sessions, discovery, parsing, graph construction, and typed analysis orchestration. |
+| `crates/report-protocol/` | Language-neutral report contract: the error envelope, gate outcomes, and exit codes. |
 | `crates/output/` | Shared output contracts, action builders, summaries, SARIF builders, and reusable formatter pieces. |
-| `crates/api/` | Workspace Rust facade and programmatic workflow adapters. Its crate API is not an external semver contract. |
+| `crates/type-aware/` | TypeScript companion client and optional mutation test integration. |
+| `crates/similar/` | Similar-code companion client and protocol. |
+| `crates/viz/` | HTML, DOT and Mermaid renderer, browser assets and the Wire v1 extension. |
+| `crates/connect/` | Network commands, cloud clients, telemetry delivery, and the signed interactive extension. |
+| `crates/coverage-runner/` | Runtime coverage, sidecar verification, and cloud inspection. |
 | `crates/cli/` | CLI protocol adapter, command dispatch, terminal interaction, and protocol-specific serialization. |
 | `crates/lsp/` | LSP adapter for diagnostics, code actions, hover, and code lens. |
 | `crates/mcp/` | MCP adapter exposing fallow as typed tools for AI agents. |
 | `crates/multicall/` | Unpublished binary crate bundling the CLI, LSP, and MCP servers into the single `fallow` binary shipped by the npm platform packages. |
-| `crates/napi/` | NAPI adapter and Node.js bindings over the workspace Rust facade. |
+| `crates/napi/` | NAPI adapter and Node.js bindings for programmatic runs. |
 | `crates/license/` | Offline signed-license verification used by licensed CLI capabilities. |
 | `crates/v8-coverage/` | V8 coverage parsing and source-offset mapping. |
 | `crates/benchmarks/` | CodSpeed and Criterion benchmark suites for the Rust workspace. |
@@ -185,13 +193,14 @@ The workspace follows the ownership boundaries in
 | `editors/nvim/` | Neovim integration documentation. |
 | `npm/fallow/` | npm wrapper, launchers, generated types, and bundled agent skill. |
 | `npm/<platform>/` | Platform-specific native binary packages consumed by the npm wrapper. |
+| `packaging/crates-io/fallow/` | Thin binary crate `fallow` outside the workspace, so that `cargo install fallow` installs the command of `fallow-cli`. The release publishes it after `fallow-cli` with the same version. |
 
 Dependency direction is deliberate. Foundation and analysis crates do not
 depend on protocol adapters. `fallow-core` remains an internal detector backend
-behind `fallow-engine`; `fallow-output` shapes reusable contracts without
-starting analysis; `fallow-api` provides the workspace Rust facade. The CLI,
-LSP, MCP, and NAPI adapters translate their protocol options and call
-`fallow-api` or `fallow-engine` rather than calling `fallow-core` directly.
+behind `fallow-engine`. The CLI, LSP, MCP, and Node.js adapters call
+`fallow_engine::programmatic` for typed analysis. Each adapter
+imports shared types and formatters from the crate that owns them.
+`fallow-output` builds reports and cannot start analysis.
 
 ## Adding a framework plugin
 
@@ -286,7 +295,7 @@ The schema covers two layers, with different ownership rules:
 
 ### Layer 1: types derived from Rust
 
-Rust-owned schema types live across `crates/types/src/` (analysis and base payloads), `crates/output/src/` (health, action, utility, and envelope wire shapes), `crates/api/src/` (programmatic and attribution wrappers), and `crates/config/src/` (configuration inputs). The types, output, and API crates gate their `JsonSchema` derives behind a `schema` feature; config derives `JsonSchema` unconditionally because it also owns the configuration schema. The authoritative output-contract inventory is `derived_definition_names()` plus the corresponding registrations and imports in `crates/cli/src/bin/schema_emit.rs`.
+The `schema` feature enables schema generation in the types, output, report protocol, config and engine crates. The engine checks that the output schema covers its clone metadata. The authoritative output-contract inventory is `derived_definition_names()` plus the corresponding registrations and imports in `crates/cli/src/bin/schema_emit.rs`.
 
 The CLI's `schema-emit` feature enables the feature-gated derives through `fallow-cli/schema` and includes config's always-available schema types, so a single `cargo run -p fallow-cli --features schema-emit --bin fallow-schema-emit` covers the whole tree.
 
@@ -312,7 +321,7 @@ The following metadata and registration rules apply to `docs/output-schema.json`
 - **Definition exceptions**: `HAND_MAINTAINED_ALLOW_LIST` inside `drift_tests` in `crates/cli/src/bin/schema_emit.rs` is empty. `CloneFamilyAction`, `CloneGroupAction`, and `CoverageAnalyzeOutput` are derived from Rust. The strict drift gate rejects any committed definition that is absent from the derived schema.
 - **Root registration**: `HAND_MAINTAINED_ROOT_ENVELOPES` contains `ErrorOutput`, the derived JSON failure document. It has no `kind` discriminator and uses `error: true` instead. The `hand_maintained_root_envelopes_appear_in_root_one_of` drift test checks that it remains in the root `oneOf`.
 
-The `committed_property_refs_match_derived_property_refs` drift test catches `$ref`-value drift between derived and committed property shapes (e.g. if a future change repoints `CombinedOutput.dupes` away from `DuplicationReport`); this is a check, not a hand-maintained section.
+The `committed_property_refs_match_derived_property_refs` drift test catches `$ref`-value drift between derived and committed property shapes (e.g. if a future change repoints `CombinedOutput.duplication` away from `DuplicationReport`); this is a check, not a hand-maintained section.
 
 The document-root `oneOf` is generated by `rewrite_document_root_one_of` in `crates/cli/src/bin/schema_emit.rs`. Its object-analysis branch is the typed `FallowOutput` enum in `crates/output/src/root_envelopes.rs`. Hand edits to the root `oneOf` are overwritten on regeneration. The root union is `[FallowOutput, CodeClimateOutput, ...HAND_MAINTAINED_ROOT_ENVELOPES]`. `CodeClimateOutput` uses `#[serde(transparent)]` to serialize as a bare JSON array, as required by Code Climate and GitLab Code Quality. It stays outside `FallowOutput`, whose `#[serde(tag = "kind")]` variants serialize as objects.
 
@@ -340,7 +349,7 @@ npm run generate:contracts:check
 - **Commit linting**: `npm run commitlint -- --last --verbose` uses the same rule set as CI
 - **Signed commits**: `git commit -S` (or `git commit -S -s` to add the sign-off too)
 - **Sign-off**: `git commit -s` (see [Developer Certificate of Origin](#developer-certificate-of-origin))
-- Pre-commit hooks run `cargo fmt` and `cargo clippy` automatically
+- The pre-commit hook checks the format of the staged Rust files, and the pre-push hook runs `cargo fmt` and `cargo clippy`
 
 ## Developer Certificate of Origin
 
@@ -367,7 +376,7 @@ git rebase --signoff origin/main
 git push --force-with-lease
 ```
 
-The `Commit messages` check fails a pull request that has a commit without a sign-off. Pull requests from bots are exempt. After `hk install`, the `commit-msg` hook runs the same check on each commit, so a missing sign-off stops the commit before the push.
+The `Commit messages` check fails a pull request that has a commit without a sign-off. Pull requests from bots are exempt. After `pnpm bootstrap`, the `commit-msg` hook runs the same check on each commit, so a missing sign-off stops the commit before the push.
 
 ## Code style
 
@@ -382,19 +391,41 @@ The `Commit messages` check fails a pull request that has a commit without a sig
 1. Fork the repository
 2. Create a feature branch from `main`
 3. Make your changes with conventional commit messages
-4. Every feature or fix must add or update automated tests. Ensure `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+4. Prove every feature or fix with a reproduction or test that fails without the change. Commit a new permanent test only when it clears the keep bar in [`docs/development/quality-gates.md`](docs/development/quality-gates.md#test-evidence), and record the proof in the pull request test plan. For a false positive, a false negative or another wrong result, show that a real project has it: link the report, or name the public project and the command. A fixture alone is not enough (see [reach evidence](docs/development/quality-gates.md#reach-evidence-for-a-wrong-result)). For a new command, flag, config key, environment variable, rule or MCP tool, name the user need, and say why a better default or an existing option does not meet it (see [demand evidence](docs/development/quality-gates.md#demand-evidence-for-a-new-surface)). Ensure `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
 5. For a user-visible change, add a changelog fragment: a new file in
    [`changelog.d/`](changelog.d/README.md). Do not edit `CHANGELOG.md`. The
    release collects the fragments into it.
 6. Open a pull request against `main`
 
-When the description leaves work for later ("Not in this change", "a separate change", "out of scope"), link an issue that describes each deferred task. For an intentional non-goal, write "No follow-up planned." instead. CI verifies that references to this repository identify existing issues; pull request references do not qualify. CI accepts a reference to another repository on its syntax. Reviewers check that each linked issue covers the deferred work.
+Sort each item that the change leaves open into one of two groups:
+
+- **Needed work:** a defect that the change finds or leaves, or a part of the task that is not done. Fix small items in the pull request; for larger items, open an issue and link it in the pull request description.
+- **Known limits:** intended behavior, or a limit that only a change of the design can remove. Put it under a "Known limits" heading. It needs no issue.
+
+Drop speculative improvement ideas and minor nits with no known need. Do not open an issue or add a follow-up section for them.
+
+Reviewers check that each linked issue covers the deferred work, and that no needed work is under "Known limits".
+
+## Contributions made with coding agents
+
+You can use any tool to write a change, including a coding agent. Reviewers judge the change, not the tool. You do not have to say which tool you used.
+
+These rules apply to every pull request:
+
+- You know what the change does and why. You know its impact on users and on other parts of fallow, and the trade-offs that you made. You can explain them in review without the tool. You do not have to know each line.
+- You are responsible for the change. Your `Signed-off-by` line is your own statement under the [DCO](#developer-certificate-of-origin). Add it only when you can stand behind the change.
+- Run the checks in [Submitting changes](#submitting-changes) yourself. Write in the pull request what you did not verify, for example a platform that you did not test.
+- Keep the description short. Remove generated filler before you post it.
+
+A maintainer can close a pull request when the author cannot explain it. A maintainer can also finish a useful pull request in its branch and merge it.
+
+Findings that an agent helped to write are welcome. Read the issue before you post it, and keep the exact command and output. When an agent used fallow and misread the output, the flags or the docs, tell us in the issue form. These reports show where the CLI, JSON or MCP contract is unclear. Maintainers mark them with the `type:agent-ux` label.
 
 ## Reporting issues
 
 - **Bug reports**: [Open an issue](https://github.com/fallow-rs/fallow/issues/new?template=bug_report.yml) with reproduction steps
 - **Feature requests**: [Open an issue](https://github.com/fallow-rs/fallow/issues/new?template=feature_request.yml) describing the problem and proposed solution
-- **False positives**: Include the fallow output and a minimal reproduction
+- **False positives**: Include the fallow output, a minimal reproduction, and the project that showed the problem
 
 ## Documentation
 

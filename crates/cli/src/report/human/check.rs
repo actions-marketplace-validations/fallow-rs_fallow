@@ -1,21 +1,29 @@
+use super::HumanFlags;
+#[path = "check_component_health.rs"]
+mod component_health;
+#[path = "check_summary_footer.rs"]
+mod summary_footer;
+
+use component_health::push_react_component_health_sections;
+use summary_footer::build_summary_footer;
+
 use crate::report::sink::outln;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_config::{RulesConfig, Severity};
 use fallow_engine::test_paths::is_test_path;
 use fallow_types::output_dead_code::*;
 use fallow_types::results::{
-    AnalysisResults, DuplicateExport, TestOnlyDependency, TypeOnlyDependency, UnusedDependency,
-    UnusedExport, UnusedMember,
+    AnalysisResults, DuplicateExport, UnusedDependency, UnusedExport, UnusedMember,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     GroupedByFileInput, MAX_FLAT_ITEMS, build_grouped_by_file, build_section_header, format_path,
     print_explain_tip_if_tty, push_section_footer_rollup, push_section_footer_with_count,
-    push_section_footer_with_fixability,
+    push_section_footer_with_fixability, report_line, section_finding_kind, section_header_title,
 };
 use crate::report::ArchitectureLayout;
 use crate::report::grouping::OwnershipResolver;
@@ -24,6 +32,31 @@ use crate::report::{
     Level, elide_common_prefix, format_display_path, plural, relative_path, severity_to_level,
     split_dir_filename,
 };
+
+#[path = "check_final_status.rs"]
+mod final_status;
+use final_status::emit_grouped_final_status;
+#[path = "check_members.rs"]
+mod members;
+#[path = "check_named_pkg_dep.rs"]
+mod named_pkg_dep;
+use members::build_unused_member_sections;
+
+#[path = "check_config_quality.rs"]
+mod config_quality;
+use config_quality::emit_config_quality_signal;
+
+#[path = "check_caller_review.rs"]
+mod caller_review;
+#[path = "check_dependency_override_sections.rs"]
+mod dependency_override_sections;
+#[path = "check_framework_key_sections.rs"]
+mod framework_key_sections;
+use dependency_override_sections::{
+    UnusedDependencyOverridesInput, push_misconfigured_dependency_overrides_section,
+    push_unused_dependency_overrides_section,
+};
+use framework_key_sections::push_framework_key_sections;
 
 /// Minimum number of duplicate-export findings before the human section is
 /// allowed to surface the namespace-barrel orientation hint. Below this floor
@@ -106,11 +139,11 @@ const SCOPING_HINT_THRESHOLD: usize = 500;
 
 /// Build a truncation message, adding scoping suggestions for very high counts.
 ///
-/// The `total_issues` parameter is the total across ALL categories (not just this section).
-/// The scoping hint fires when either the per-section overflow OR the total issue count
-/// exceeds the threshold, so medium-sized projects with dispersed issues still see the hint.
-fn truncation_hint(remaining: usize, total_issues: usize) -> String {
-    if remaining > SCOPING_HINT_THRESHOLD || total_issues > SCOPING_HINT_THRESHOLD {
+/// The `total_findings` parameter is the total across ALL categories (not just this section).
+/// The scoping hint fires when either the per-section overflow OR the total finding count
+/// exceeds the threshold, so medium-sized projects with dispersed findings still see the hint.
+fn truncation_hint(remaining: usize, total_findings: usize) -> String {
+    if remaining.max(total_findings) > SCOPING_HINT_THRESHOLD {
         format!("... and {remaining} more; try --workspace <name> or --changed-since main to scope")
     } else {
         format!("... and {remaining} more (--format json for full list)")
@@ -163,13 +196,8 @@ pub(in crate::report) struct PrintHumanInput<'a> {
     pub root: &'a Path,
     pub rules: &'a RulesConfig,
     pub elapsed: Duration,
-    pub quiet: bool,
+    pub(in crate::report) flags: HumanFlags,
     pub top: Option<usize>,
-    pub show_explain_tip: bool,
-    pub explain: bool,
-    /// Whether a gate of this run fails it. Picks the mark of the final
-    /// status line.
-    pub run_fails: bool,
     /// Files an armed `parse-error` gate failed on; see [`clean_status_line`].
     pub failed_parse_files: usize,
     /// Where the architecture findings render.
@@ -179,12 +207,12 @@ pub(in crate::report) struct PrintHumanInput<'a> {
 /// The final status line of a run with no finding.
 ///
 /// When an armed `parse-error` gate failed, the run exits 1, so the line says
-/// that instead of "No issues found". The gate lines that follow name the
+/// that instead of "No findings found". The gate lines that follow name the
 /// files.
 fn clean_status_line(elapsed: Duration, failed_parse_files: usize) -> String {
     let seconds = elapsed.as_secs_f64();
     if failed_parse_files == 0 {
-        return format!("\u{2713} No issues found ({seconds:.2}s)")
+        return format!("\u{2713} No findings found ({seconds:.2}s)")
             .green()
             .bold()
             .to_string();
@@ -195,7 +223,7 @@ fn clean_status_line(elapsed: Duration, failed_parse_files: usize) -> String {
         "files did"
     };
     format!(
-        "\u{2717} 0 issues, parse-error gate failed: {failed_parse_files} {noun} not parse ({seconds:.2}s)"
+        "\u{2717} 0 findings, parse-error gate failed: {failed_parse_files} {noun} not parse ({seconds:.2}s)"
     )
     .red()
     .bold()
@@ -203,69 +231,31 @@ fn clean_status_line(elapsed: Duration, failed_parse_files: usize) -> String {
 }
 
 pub(in crate::report) fn print_human(input: &PrintHumanInput<'_>) {
-    if !input.quiet {
-        eprintln!();
+    if !input.flags.contains(HumanFlags::QUIET) {
+        errln!();
         emit_config_quality_signal(input.results, input.root);
     }
 
-    let total = input.results.total_issues();
-    print_explain_tip_if_tty(input.show_explain_tip && total > 0, input.quiet);
+    let total = input.results.total_findings();
+    print_explain_tip_if_tty(
+        input.flags.contains(HumanFlags::SHOW_EXPLAIN_TIP) && total > 0,
+        input.flags.contains(HumanFlags::QUIET),
+    );
 
     let lines = build_layout_lines(&LayoutLinesInput {
         results: input.results,
         root: input.root,
         rules: input.rules,
         top: input.top,
-        explain: input.explain,
+        explain: input.flags.contains(HumanFlags::EXPLAIN),
         layout: input.architecture_layout,
     });
     for line in lines {
-        outln!("{line}");
+        outln!("{}", report_line(&line));
     }
 
-    if !input.quiet {
+    if !input.flags.contains(HumanFlags::QUIET) {
         print_human_footer(input, total);
-    }
-}
-
-fn print_human_footer(input: &PrintHumanInput<'_>, total: usize) {
-    if total == 0 {
-        eprintln!(
-            "{}",
-            clean_status_line(input.elapsed, input.failed_parse_files)
-        );
-        return;
-    }
-
-    let unused_file_set: FxHashSet<&std::path::Path> = input
-        .results
-        .unused_files
-        .iter()
-        .map(|f| f.file.path.as_path())
-        .collect();
-    let suppressed_exports = input
-        .results
-        .unused_exports
-        .iter()
-        .filter(|e| unused_file_set.contains(e.export.path.as_path()))
-        .count();
-    let suppressed_types = input
-        .results
-        .unused_types
-        .iter()
-        .filter(|e| unused_file_set.contains(e.export.path.as_path()))
-        .count();
-    let summary = build_summary_footer(input.results, suppressed_exports, suppressed_types);
-    eprintln!(
-        "{}",
-        super::findings_status_line(
-            &format!("{summary} ({:.2}s)", input.elapsed.as_secs_f64()),
-            input.run_fails,
-        )
-    );
-    print_suppression_footer(input.results);
-    if let Some(line) = cascade_footer(input.results) {
-        eprintln!("  {}", line.dimmed());
     }
 }
 
@@ -288,27 +278,55 @@ fn cascade_footer(results: &AnalysisResults) -> Option<String> {
 }
 
 fn print_suppression_footer(results: &AnalysisResults) {
-    if results.suppression_count == 0 && results.stale_suppressions.is_empty() {
-        return;
+    if let Some(line) = suppression_footer(results) {
+        errln!("  {}", line.dimmed());
     }
-    let total = results.total_issues();
-    let stale = results.stale_suppressions.len();
-    eprintln!(
-        "  {}",
-        format!(
-            "{total} issue{} \u{00b7} {} suppressed \u{00b7} {stale} stale suppression{}",
-            plural(total),
-            results.suppression_count,
-            plural(stale)
-        )
-        .dimmed()
-    );
+}
+
+/// The footer line for the suppression counts, or `None` when the run has no
+/// suppression.
+///
+/// An empty stale list does not mean "none found": a rule set to `off` or an
+/// rule filter also empties it. So the line names a stale count only
+/// when the count is above zero.
+fn suppression_footer(results: &AnalysisResults) -> Option<String> {
+    let stale = results
+        .stale_suppressions
+        .iter()
+        .filter(|s| !s.missing_reason)
+        .count();
+    if results.suppression_count == 0 && stale == 0 {
+        return None;
+    }
+    let total = results.total_findings();
+    let stale_part = if stale > 0 {
+        format!(" \u{00b7} {stale} stale suppression{}", plural(stale))
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{total} finding{} \u{00b7} {} suppressed{stale_part}",
+        plural(total),
+        results.suppression_count,
+    ))
 }
 
 /// Build human-readable output lines for analysis results.
 ///
 /// Each section (unused files, exports, etc.) produces a header line followed by
 /// detail lines. Empty sections are omitted entirely.
+#[path = "check_human_footer.rs"]
+mod check_human_footer;
+use check_human_footer::print_human_footer;
+
+#[path = "check_boundary.rs"]
+mod boundary_render;
+use boundary_render::build_boundary_violations_section;
+
+#[path = "check_suppressions.rs"]
+mod check_suppressions;
+use check_suppressions::build_suppression_sections;
+
 #[cfg(test)]
 fn build_human_lines(
     results: &AnalysisResults,
@@ -386,13 +404,13 @@ fn build_architecture_lines(
     rules: &RulesConfig,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if !crate::report::has_architecture_findings(results) {
+    if crate::report::architecture_finding_count(results) == 0 {
         return lines;
     }
     push_category_header(&mut lines, "Architecture");
-    let total_issues = results.total_issues();
-    push_architecture_sections(&mut lines, results, root, rules, total_issues);
-    build_policy_violations_section(&mut lines, &results.policy_violations, root, total_issues);
+    let total_findings = results.total_findings();
+    push_architecture_sections(&mut lines, results, root, rules, total_findings);
+    build_policy_violations_section(&mut lines, &results.policy_violations, root, total_findings);
     lines
 }
 
@@ -407,7 +425,7 @@ fn build_dead_code_lines(
 ) -> Vec<String> {
     let max_items = top.unwrap_or(MAX_FLAT_ITEMS);
     let max_grouped_files = top.unwrap_or(MAX_GROUPED_FILES);
-    let total_issues = results.total_issues();
+    let total_findings = results.total_findings();
     let mut lines = Vec::new();
 
     build_unused_code_section(&mut UnusedCodeSectionInput {
@@ -417,7 +435,7 @@ fn build_dead_code_lines(
         rules,
         max_items,
         max_grouped_files,
-        total_issues,
+        total_findings,
     });
     build_dependencies_section(&mut DependencySectionInput {
         lines: &mut lines,
@@ -426,13 +444,13 @@ fn build_dead_code_lines(
         rules,
         max_items,
         max_grouped_files,
-        total_issues,
+        total_findings,
     });
     let sections = SectionInput {
         results,
         root,
         rules,
-        total_issues,
+        total_findings,
         include_architecture,
     };
     build_structure_section(&mut lines, &sections);
@@ -442,7 +460,7 @@ fn build_dead_code_lines(
         results,
         root,
         rules,
-        total_issues,
+        total_findings,
         max_grouped_files,
     );
     lines
@@ -453,7 +471,7 @@ struct SectionInput<'a> {
     results: &'a AnalysisResults,
     root: &'a Path,
     rules: &'a RulesConfig,
-    total_issues: usize,
+    total_findings: usize,
     /// Render the architecture findings inside these categories.
     include_architecture: bool,
 }
@@ -473,18 +491,12 @@ fn inject_explain_blocks(lines: Vec<String>) -> Vec<String> {
     out
 }
 
-fn check_explain_for_header(line: &str) -> Option<&'static crate::explain::RuleDef> {
+pub(super) fn check_explain_for_header(line: &str) -> Option<&'static crate::explain::RuleDef> {
+    if let Some(rule) = section_header_title(line).and_then(section_finding_kind) {
+        return crate::explain::rule_by_token(rule.descriptor().code);
+    }
+    // These sections have no entry in `section_finding_kind`.
     let mappings = [
-        ("Unused files", "fallow/unused-file"),
-        ("Unused exports", "fallow/unused-export"),
-        ("Unused type exports", "fallow/unused-type"),
-        ("Private type leaks", "fallow/private-type-leak"),
-        (
-            "Deprecated exports in use",
-            "fallow/deprecated-export-in-use",
-        ),
-        ("Unused dependencies", "fallow/unused-dependency"),
-        ("Unused devDependencies", "fallow/unused-dev-dependency"),
         (
             "Unused optionalDependencies",
             "fallow/unused-optional-dependency",
@@ -498,39 +510,15 @@ fn check_explain_for_header(line: &str) -> Option<&'static crate::explain::RuleD
             "Dev dependencies used in production",
             "fallow/dev-dependency-in-production",
         ),
-        ("Unused enum members", "fallow/unused-enum-member"),
-        ("Unused class members", "fallow/unused-class-member"),
-        ("Unused store members", "fallow/unused-store-member"),
-        ("Unresolved imports", "fallow/unresolved-import"),
-        ("Unlisted dependencies", "fallow/unlisted-dependency"),
-        ("Duplicate exports", "fallow/duplicate-export"),
-        ("Circular dependencies", "fallow/circular-dependency"),
+        ("Unlisted binaries", "fallow/unlisted-binary"),
         ("Re-Export Cycles", "fallow/re-export-cycle"),
-        ("Package cycles", "fallow/package-cycle"),
-        ("Boundary violations", "fallow/boundary-violation"),
+        ("Policy violations", "fallow/policy-violation"),
         ("Stale suppressions", "fallow/stale-suppression"),
-        ("Unused catalog entries", "fallow/unused-catalog-entry"),
+        (
+            "Missing suppression reasons",
+            "fallow/missing-suppression-reason",
+        ),
         ("Empty catalog groups", "fallow/empty-catalog-group"),
-        (
-            "Unresolved catalog references",
-            "fallow/unresolved-catalog-reference",
-        ),
-        (
-            "Unused dependency overrides",
-            "fallow/unused-dependency-override",
-        ),
-        (
-            "Misconfigured dependency overrides",
-            "fallow/misconfigured-dependency-override",
-        ),
-        ("Invalid client exports", "fallow/invalid-client-export"),
-        (
-            "Mixed client/server barrels",
-            "fallow/mixed-client-server-barrel",
-        ),
-        ("Unprovided injects", "fallow/unprovided-inject"),
-        ("Unrendered components", "fallow/unrendered-component"),
-        ("Misplaced directives", "fallow/misplaced-directive"),
     ];
     let (_, rule_id) = mappings
         .iter()
@@ -552,35 +540,12 @@ fn push_category_header(lines: &mut Vec<String>, label: &str) {
     lines.push(String::new());
 }
 
-/// Insert "(N more in files already reported as unused)" note before the
-/// trailing blank line of a section (so any test/src split annotation stays
-/// last). No-op when `suppressed` is zero.
-fn push_suppressed_count_note(lines: &mut Vec<String>, suppressed: usize) {
-    if suppressed == 0 {
-        return;
-    }
-    let pos = if lines.last().is_some_and(String::is_empty) {
-        lines.len() - 1
-    } else {
-        lines.len()
-    };
-    lines.insert(
-        pos,
-        format!(
-            "  {}",
-            format!("({suppressed} more in files already reported as unused)").dimmed()
-        ),
-    );
-}
-
 /// The compact dimmed parenthetical a finding line carries when a degraded
 /// parse could have distorted its verdict, matching how `(re-export)` and the
 /// other per-finding annotations render. Empty when there is no caveat, so a
 /// project that parses cleanly renders byte-identically.
 fn dimmed_caveat_suffix(caveats: &[ReachabilityCaveat]) -> String {
-    caveat_suffix(caveats)
-        .map(|suffix| suffix.dimmed().to_string())
-        .unwrap_or_default()
+    caveat_suffix(caveats).map_or_default(|suffix| suffix.dimmed().to_string())
 }
 
 fn format_unused_export(e: &UnusedExport, caveats: &[ReachabilityCaveat]) -> String {
@@ -677,8 +642,8 @@ const DECLARED_AND_IMPORTED_IN: &str = "declared and imported in ";
 enum WorkspaceClause {
     /// The workspaces import the package, but the declaring manifest does not.
     ImportedIn,
-    /// The workspaces declare the package and import it, so the root
-    /// declaration of the finding stays unused.
+    /// The workspaces declare the package and import it. These imports do
+    /// not count for the root declaration of the finding.
     DeclaredAndImportedIn,
 }
 
@@ -829,9 +794,13 @@ fn dep_label(
         }
         None => String::new(),
     };
+    // A list narrower than `MIN_WORKSPACE_LIST_WIDTH` still renders when it
+    // fits in full, because it then needs no elision and no `+N more`.
+    let full_list_width = workspaces.iter().map(|w| w.chars().count()).sum::<usize>()
+        + ", ".len() * workspaces.len().saturating_sub(1);
     let Some(list_budget) = budget
         .checked_sub(head.chars().count() + clause_width)
-        .filter(|width| *width >= MIN_WORKSPACE_LIST_WIDTH)
+        .filter(|width| *width >= MIN_WORKSPACE_LIST_WIDTH.min(full_list_width))
     else {
         // The root manifest names nothing without its clause.
         return (!head.is_empty() && head != ROOT_MANIFEST).then_some(head);
@@ -897,115 +866,13 @@ trait NamedPkgDep {
     }
 }
 
-impl NamedPkgDep for UnusedDependency {
-    fn pkg_name(&self) -> &str {
-        &self.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.path
-    }
-    fn workspace_context(&self) -> (WorkspaceClause, &[PathBuf]) {
-        unused_dependency_context(self)
-    }
-}
-
-impl NamedPkgDep for TypeOnlyDependency {
-    fn pkg_name(&self) -> &str {
-        &self.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl NamedPkgDep for TestOnlyDependency {
-    fn pkg_name(&self) -> &str {
-        &self.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl NamedPkgDep for UnusedDependencyFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-    fn workspace_context(&self) -> (WorkspaceClause, &[PathBuf]) {
-        unused_dependency_context(&self.dep)
-    }
-    fn caveats(&self) -> &[ReachabilityCaveat] {
-        &self.reachability_caveats
-    }
-}
-
-impl NamedPkgDep for UnusedDevDependencyFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-    fn workspace_context(&self) -> (WorkspaceClause, &[PathBuf]) {
-        unused_dependency_context(&self.dep)
-    }
-    fn caveats(&self) -> &[ReachabilityCaveat] {
-        &self.reachability_caveats
-    }
-}
-
-impl NamedPkgDep for UnusedOptionalDependencyFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-    fn workspace_context(&self) -> (WorkspaceClause, &[PathBuf]) {
-        unused_dependency_context(&self.dep)
-    }
-    fn caveats(&self) -> &[ReachabilityCaveat] {
-        &self.reachability_caveats
-    }
-}
-
-impl NamedPkgDep for TypeOnlyDependencyFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-}
-
-impl NamedPkgDep for TestOnlyDependencyFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-}
-
-impl NamedPkgDep for DevDependencyInProductionFinding {
-    fn pkg_name(&self) -> &str {
-        &self.dep.package_name
-    }
-    fn pkg_path(&self) -> &Path {
-        &self.dep.path
-    }
-}
-
 struct HumanPkgDepSectionInput<'a, T> {
     lines: &'a mut Vec<String>,
     items: &'a [T],
     title: &'static str,
     severity: Severity,
     max_items: usize,
-    total_issues: usize,
+    total_findings: usize,
     root: &'a Path,
 }
 
@@ -1017,7 +884,7 @@ fn push_human_pkg_dep_section<T: NamedPkgDep>(input: &mut HumanPkgDepSectionInpu
             title: input.title,
             level: severity_to_level(input.severity),
             max: input.max_items,
-            total_issues: input.total_issues,
+            total_findings: input.total_findings,
         },
         |dep| {
             let caveat_width = caveat_suffix(dep.caveats()).map_or(0, |text| text.chars().count());
@@ -1043,53 +910,25 @@ struct UnusedCodeSectionInput<'a> {
     rules: &'a RulesConfig,
     max_items: usize,
     max_grouped_files: usize,
-    total_issues: usize,
+    total_findings: usize,
 }
 
+/// The "Unused Code" category. The rule pass of the engine already hides the
+/// export and member findings of unused files unless `showCascade` is set,
+/// so this section lists every finding that the results hold.
 fn build_unused_code_section(input: &mut UnusedCodeSectionInput<'_>) {
-    let unused_file_set: FxHashSet<&Path> = input
-        .results
-        .unused_files
-        .iter()
-        .map(|f| f.file.path.as_path())
-        .collect();
-    let filtered_exports: Vec<UnusedExportFinding> = input
-        .results
-        .unused_exports
-        .iter()
-        .filter(|e| !unused_file_set.contains(e.export.path.as_path()))
-        .cloned()
-        .collect();
-    let filtered_types: Vec<UnusedTypeFinding> = input
-        .results
-        .unused_types
-        .iter()
-        .filter(|e| !unused_file_set.contains(e.export.path.as_path()))
-        .cloned()
-        .collect();
-    let suppressed_exports = input.results.unused_exports.len() - filtered_exports.len();
-    let suppressed_types = input.results.unused_types.len() - filtered_types.len();
-
     let has_unused_code = !input.results.unused_files.is_empty()
-        || !filtered_exports.is_empty()
-        || !filtered_types.is_empty()
+        || !input.results.unused_exports.is_empty()
+        || !input.results.unused_types.is_empty()
         || !input.results.private_type_leaks.is_empty()
-        || !input.results.unused_enum_members.is_empty()
-        || !input.results.unused_class_members.is_empty()
-        || !input.results.unused_store_members.is_empty();
+        || members::has_unused_member_or_test_findings(input.results);
     if !has_unused_code {
         return;
     }
     push_category_header(input.lines, "Unused Code");
 
     push_unused_files_section(input);
-    push_unused_export_sections(
-        input,
-        &filtered_exports,
-        &filtered_types,
-        suppressed_exports,
-        suppressed_types,
-    );
+    push_unused_export_sections(input);
 
     build_unused_member_sections(
         input.lines,
@@ -1108,7 +947,7 @@ fn push_unused_files_section(input: &mut UnusedCodeSectionInput<'_>) {
             &input.results.unused_files,
             input.root,
             input.rules,
-            input.total_issues,
+            input.total_findings,
         );
     } else {
         build_human_section_ex(
@@ -1118,7 +957,7 @@ fn push_unused_files_section(input: &mut UnusedCodeSectionInput<'_>) {
                 title: "Unused files",
                 level: severity_to_level(input.rules.unused_files),
                 max: input.max_items,
-                total_issues: input.total_issues,
+                total_findings: input.total_findings,
             },
             |file| {
                 let path_str = format_display_path(&file.file.path, input.root);
@@ -1136,21 +975,17 @@ fn push_unused_files_section(input: &mut UnusedCodeSectionInput<'_>) {
 }
 
 /// Renders the unused-export, unused-type, and private-type-leak grouped sections.
-fn push_unused_export_sections(
-    input: &mut UnusedCodeSectionInput<'_>,
-    filtered_exports: &[UnusedExportFinding],
-    filtered_types: &[UnusedTypeFinding],
-    suppressed_exports: usize,
-    suppressed_types: usize,
-) {
-    let has_fixable_export = filtered_exports
+fn push_unused_export_sections(input: &mut UnusedCodeSectionInput<'_>) {
+    let exports = &input.results.unused_exports;
+    let types = &input.results.unused_types;
+    let has_fixable_export = exports
         .iter()
         .flat_map(|finding| &finding.actions)
-        .any(fallow_types::output::IssueAction::is_auto_fixable);
+        .any(fallow_types::output::FindingAction::is_auto_fixable);
     build_human_grouped_section_with_fixability(
         GroupedSectionInput {
             lines: input.lines,
-            items: filtered_exports,
+            items: exports,
             title: "Unused exports",
             level: severity_to_level(input.rules.unused_exports),
             root: input.root,
@@ -1162,19 +997,16 @@ fn push_unused_export_sections(
         },
         has_fixable_export,
     );
-    push_suppressed_count_note(input.lines, suppressed_exports);
-    insert_test_src_split(input.lines, filtered_exports, input.root, |e| {
-        &e.export.path
-    });
+    config_quality::export_config_hints::finish_section(input.lines, exports, input.root);
 
-    let has_fixable_type = filtered_types
+    let has_fixable_type = types
         .iter()
         .flat_map(|finding| &finding.actions)
-        .any(fallow_types::output::IssueAction::is_auto_fixable);
+        .any(fallow_types::output::FindingAction::is_auto_fixable);
     build_human_grouped_section_with_fixability(
         GroupedSectionInput {
             lines: input.lines,
-            items: filtered_types,
+            items: types,
             title: "Unused type exports",
             level: severity_to_level(input.rules.unused_types),
             root: input.root,
@@ -1186,7 +1018,6 @@ fn push_unused_export_sections(
         },
         has_fixable_type,
     );
-    push_suppressed_count_note(input.lines, suppressed_types);
 
     build_human_grouped_section(GroupedSectionInput {
         lines: input.lines,
@@ -1200,69 +1031,6 @@ fn push_unused_export_sections(
     });
 }
 
-fn build_unused_member_sections(
-    lines: &mut Vec<String>,
-    results: &AnalysisResults,
-    root: &Path,
-    rules: &RulesConfig,
-    max_grouped_files: usize,
-) {
-    let has_fixable_enum_member = results
-        .unused_enum_members
-        .iter()
-        .flat_map(|finding| &finding.actions)
-        .any(fallow_types::output::IssueAction::is_auto_fixable);
-    build_human_grouped_section_with_fixability(
-        GroupedSectionInput {
-            lines,
-            items: &results.unused_enum_members,
-            title: "Unused enum members",
-            level: severity_to_level(rules.unused_enum_members),
-            root,
-            max_files: max_grouped_files,
-            get_path: |m| m.member.path.as_path(),
-            format_detail: &|m: &UnusedEnumMemberFinding| {
-                format_unused_member(&m.member, &m.reachability_caveats)
-            },
-        },
-        has_fixable_enum_member,
-    );
-
-    let has_fixable_class_member = results
-        .unused_class_members
-        .iter()
-        .flat_map(|finding| &finding.actions)
-        .any(fallow_types::output::IssueAction::is_auto_fixable);
-    build_human_grouped_section_with_fixability(
-        GroupedSectionInput {
-            lines,
-            items: &results.unused_class_members,
-            title: "Unused class members",
-            level: severity_to_level(rules.unused_class_members),
-            root,
-            max_files: max_grouped_files,
-            get_path: |m| m.member.path.as_path(),
-            format_detail: &|m: &UnusedClassMemberFinding| {
-                format_unused_member(&m.member, &m.reachability_caveats)
-            },
-        },
-        has_fixable_class_member,
-    );
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_store_members,
-        title: "Unused store members",
-        level: severity_to_level(rules.unused_store_members),
-        root,
-        max_files: max_grouped_files,
-        get_path: |m| m.member.path.as_path(),
-        format_detail: &|m: &UnusedStoreMemberFinding| {
-            format_unused_member(&m.member, &m.reachability_caveats)
-        },
-    });
-}
-
 struct DependencySectionInput<'a> {
     lines: &'a mut Vec<String>,
     results: &'a AnalysisResults,
@@ -1270,7 +1038,7 @@ struct DependencySectionInput<'a> {
     rules: &'a RulesConfig,
     max_items: usize,
     max_grouped_files: usize,
-    total_issues: usize,
+    total_findings: usize,
 }
 
 fn build_dependencies_section(input: &mut DependencySectionInput<'_>) {
@@ -1285,7 +1053,7 @@ fn build_dependencies_section(input: &mut DependencySectionInput<'_>) {
         input.root,
         input.rules,
         input.max_items,
-        input.total_issues,
+        input.total_findings,
     );
     push_import_dependency_sections(ImportDependencySectionInput {
         lines: input.lines,
@@ -1294,7 +1062,7 @@ fn build_dependencies_section(input: &mut DependencySectionInput<'_>) {
         rules: input.rules,
         max_items: input.max_items,
         max_grouped_files: input.max_grouped_files,
-        total_issues: input.total_issues,
+        total_findings: input.total_findings,
     });
     push_catalog_dependency_sections(
         input.lines,
@@ -1302,7 +1070,7 @@ fn build_dependencies_section(input: &mut DependencySectionInput<'_>) {
         input.root,
         input.rules,
         input.max_items,
-        input.total_issues,
+        input.total_findings,
     );
     push_dependency_override_sections(
         input.lines,
@@ -1310,7 +1078,7 @@ fn build_dependencies_section(input: &mut DependencySectionInput<'_>) {
         input.root,
         input.rules,
         input.max_items,
-        input.total_issues,
+        input.total_findings,
     );
 }
 
@@ -1320,6 +1088,7 @@ fn has_dependency_findings(results: &AnalysisResults) -> bool {
         || !results.unused_optional_dependencies.is_empty()
         || !results.unresolved_imports.is_empty()
         || !results.unlisted_dependencies.is_empty()
+        || !results.unlisted_binaries.is_empty()
         || !results.type_only_dependencies.is_empty()
         || !results.test_only_dependencies.is_empty()
         || !results.dev_dependencies_in_production.is_empty()
@@ -1336,7 +1105,7 @@ fn push_package_dependency_sections(
     root: &Path,
     rules: &RulesConfig,
     max_items: usize,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
         lines,
@@ -1344,7 +1113,7 @@ fn push_package_dependency_sections(
         title: "Unused dependencies",
         severity: rules.unused_dependencies,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
@@ -1353,7 +1122,7 @@ fn push_package_dependency_sections(
         title: "Unused devDependencies",
         severity: rules.unused_dev_dependencies,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
@@ -1362,7 +1131,7 @@ fn push_package_dependency_sections(
         title: "Unused optionalDependencies",
         severity: rules.unused_optional_dependencies,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
 }
@@ -1374,7 +1143,7 @@ struct ImportDependencySectionInput<'a> {
     rules: &'a RulesConfig,
     max_items: usize,
     max_grouped_files: usize,
-    total_issues: usize,
+    total_findings: usize,
 }
 
 fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
@@ -1385,7 +1154,7 @@ fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
         rules,
         max_items,
         max_grouped_files,
-        total_issues,
+        total_findings,
     } = input;
 
     build_human_grouped_section(GroupedSectionInput {
@@ -1411,9 +1180,20 @@ fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
             title: "Unlisted dependencies",
             level: severity_to_level(rules.unlisted_dependencies),
             max: max_items,
-            total_issues,
+            total_findings,
         },
         |dep| vec![format!("  {}", dep.dep.package_name.bold())],
+    );
+    build_human_section_ex(
+        HumanSectionInput {
+            lines,
+            items: &results.unlisted_binaries,
+            title: "Unlisted binaries",
+            level: severity_to_level(rules.unlisted_binaries),
+            max: max_items,
+            total_findings,
+        },
+        |binary| unlisted_binary_lines(binary, root),
     );
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
         lines,
@@ -1421,7 +1201,7 @@ fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
         title: "Type-only dependencies (consider moving to devDependencies)",
         severity: rules.type_only_dependencies,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
@@ -1430,7 +1210,7 @@ fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
         title: "Test-only production dependencies (consider moving to devDependencies)",
         severity: rules.test_only_dependencies,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
     push_human_pkg_dep_section(&mut HumanPkgDepSectionInput {
@@ -1439,9 +1219,45 @@ fn push_import_dependency_sections(input: ImportDependencySectionInput<'_>) {
         title: "Dev dependencies used in production (consider moving to dependencies)",
         severity: rules.dev_dependencies_in_production,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
+}
+
+/// Shown use sites per unlisted binary before the rest collapse into a count.
+const UNLISTED_BINARY_SITES_SHOWN: usize = 3;
+
+fn unlisted_binary_lines(
+    finding: &fallow_types::output_dead_code::UnlistedBinaryFinding,
+    root: &Path,
+) -> Vec<String> {
+    let mut lines = vec![format!("  {}", finding.binary.binary_name.bold())];
+    for site in finding
+        .binary
+        .used_in
+        .iter()
+        .take(UNLISTED_BINARY_SITES_SHOWN)
+    {
+        let location = format!("{}:{}", format_display_path(&site.path, root), site.line);
+        let line = match &site.script_name {
+            Some(script) => format!(
+                "    {} {}",
+                location.dimmed(),
+                format!("(script {script})").dimmed()
+            ),
+            None => format!("    {}", location.dimmed()),
+        };
+        lines.push(line);
+    }
+    let hidden = finding
+        .binary
+        .used_in
+        .len()
+        .saturating_sub(UNLISTED_BINARY_SITES_SHOWN);
+    if hidden > 0 {
+        lines.push(format!("    {}", format!("... and {hidden} more").dimmed()));
+    }
+    lines
 }
 
 fn push_catalog_dependency_sections(
@@ -1450,13 +1266,13 @@ fn push_catalog_dependency_sections(
     root: &Path,
     rules: &RulesConfig,
     max_items: usize,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     let mut ctx = CatalogSectionContext {
         lines,
         root,
         max_items,
-        total_issues,
+        total_findings,
     };
     push_unused_catalog_entries_section(
         &mut ctx,
@@ -1479,7 +1295,7 @@ struct CatalogSectionContext<'a> {
     lines: &'a mut Vec<String>,
     root: &'a Path,
     max_items: usize,
-    total_issues: usize,
+    total_findings: usize,
 }
 
 fn push_dependency_override_sections(
@@ -1488,14 +1304,14 @@ fn push_dependency_override_sections(
     root: &Path,
     rules: &RulesConfig,
     max_items: usize,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     push_unused_dependency_overrides_section(UnusedDependencyOverridesInput {
         lines,
         findings: &results.unused_dependency_overrides,
         severity: rules.unused_dependency_overrides,
         max_items,
-        total_issues,
+        total_findings,
         root,
     });
     push_misconfigured_dependency_overrides_section(
@@ -1503,7 +1319,7 @@ fn push_dependency_override_sections(
         &results.misconfigured_dependency_overrides,
         rules.misconfigured_dependency_overrides,
         max_items,
-        total_issues,
+        total_findings,
         root,
     );
 }
@@ -1527,7 +1343,7 @@ fn push_unused_catalog_entries_section(
             title: "Unused catalog entries",
             level,
             max: ctx.max_items,
-            total_issues: ctx.total_issues,
+            total_findings: ctx.total_findings,
         },
         |entry| {
             let entry = &entry.entry;
@@ -1575,7 +1391,7 @@ fn push_empty_catalog_groups_section(
             title: "Empty catalog groups",
             level,
             max: ctx.max_items,
-            total_issues: ctx.total_issues,
+            total_findings: ctx.total_findings,
         },
         |group| {
             let group = &group.group;
@@ -1616,7 +1432,7 @@ fn push_unresolved_catalog_references_section(
             title: "Unresolved catalog references",
             level,
             max: ctx.max_items,
-            total_issues: ctx.total_issues,
+            total_findings: ctx.total_findings,
         },
         |finding| format_unresolved_catalog_reference(finding, ctx.root),
     );
@@ -1672,112 +1488,12 @@ fn format_unresolved_catalog_reference(
     out
 }
 
-/// Render unused dependency overrides as a two-tier block: a headline row
-/// shows `raw_key  source  path:line`, then an indented detail row shows the
-/// forced version, target package, and optional CVE hint that the
-/// conservative-static algorithm flags.
-struct UnusedDependencyOverridesInput<'a, 'b> {
-    lines: &'a mut Vec<String>,
-    findings: &'b [fallow_types::output_dead_code::UnusedDependencyOverrideFinding],
-    severity: fallow_config::Severity,
-    max_items: usize,
-    total_issues: usize,
-    root: &'b Path,
-}
-
-fn push_unused_dependency_overrides_section(input: UnusedDependencyOverridesInput<'_, '_>) {
-    let lines = input.lines;
-    if input.findings.is_empty() {
-        return;
-    }
-    let level = severity_to_level(input.severity);
-    build_human_section_ex(
-        HumanSectionInput {
-            lines,
-            items: input.findings,
-            title: "Unused dependency overrides",
-            level,
-            max: input.max_items,
-            total_issues: input.total_issues,
-        },
-        |finding| {
-            let finding = &finding.entry;
-            let path_display = input.root.join(&finding.path);
-            let row = format!(
-                "  {key}  {source}  {loc}",
-                key = finding.raw_key.bold(),
-                source = finding.source.as_label().dimmed(),
-                loc = format!(
-                    "{}:{}",
-                    format_display_path(&path_display, input.root),
-                    finding.line
-                )
-                .dimmed(),
-            );
-            let mut out = vec![row];
-            let detail = format!(
-                "forces {} to {}",
-                finding.target_package, finding.version_range
-            );
-            out.push(format!("    {}", detail.dimmed()));
-            if let Some(hint) = &finding.hint {
-                out.push(format!("    {}", hint.as_str().dimmed()));
-            }
-            out
-        },
-    );
-}
-
-/// Render misconfigured dependency overrides as a two-tier block: a
-/// headline row shows `raw_key  source  path:line`, then an indented detail
-/// row shows the parsed reason. Package managers reject or ignore these shapes, so the
-/// rule defaults to error.
-fn push_misconfigured_dependency_overrides_section(
-    lines: &mut Vec<String>,
-    findings: &[fallow_types::output_dead_code::MisconfiguredDependencyOverrideFinding],
-    severity: fallow_config::Severity,
-    max_items: usize,
-    total_issues: usize,
-    root: &Path,
-) {
-    if findings.is_empty() {
-        return;
-    }
-    let level = severity_to_level(severity);
-    build_human_section_ex(
-        HumanSectionInput {
-            lines,
-            items: findings,
-            title: "Misconfigured dependency overrides",
-            level,
-            max: max_items,
-            total_issues,
-        },
-        |finding| {
-            let finding = &finding.entry;
-            let path_display = root.join(&finding.path);
-            let row = format!(
-                "  {key}  {source}  {loc}",
-                key = finding.raw_key.bold(),
-                source = finding.source.as_label().dimmed(),
-                loc = format!(
-                    "{}:{}",
-                    format_display_path(&path_display, root),
-                    finding.line
-                )
-                .dimmed(),
-            );
-            vec![row, format!("    {}", finding.reason.describe().dimmed())]
-        },
-    );
-}
-
 fn build_structure_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
     let SectionInput {
         results,
         root,
         rules,
-        total_issues,
+        total_findings,
         include_architecture,
     } = *input;
     let has_architecture = include_architecture
@@ -1787,7 +1503,10 @@ fn build_structure_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
             || !results.boundary_violations.is_empty()
             || !results.boundary_coverage_violations.is_empty()
             || !results.boundary_call_violations.is_empty());
-    if results.duplicate_exports.is_empty() && !has_architecture {
+    if results.duplicate_exports.is_empty()
+        && results.duplicate_export_aliases.is_empty()
+        && !has_architecture
+    {
         return;
     }
     push_category_header(lines, "Structure");
@@ -1797,10 +1516,22 @@ fn build_structure_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
         &results.duplicate_exports,
         severity_to_level(rules.duplicate_exports),
         root,
-        total_issues,
+        total_findings,
     );
+    build_human_grouped_section(GroupedSectionInput {
+        lines,
+        items: &results.duplicate_export_aliases,
+        title: "Duplicate export aliases",
+        level: severity_to_level(rules.duplicate_export_aliases),
+        root,
+        max_files: MAX_FLAT_ITEMS,
+        get_path: |e: &fallow_types::output_dead_code::DuplicateExportAliasFinding| {
+            e.alias.path.as_path()
+        },
+        format_detail: &format_duplicate_export_alias,
+    });
     if include_architecture {
-        push_architecture_sections(lines, results, root, rules, total_issues);
+        push_architecture_sections(lines, results, root, rules, total_findings);
     }
 }
 
@@ -1811,100 +1542,50 @@ fn push_architecture_sections(
     results: &AnalysisResults,
     root: &Path,
     rules: &RulesConfig,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     build_circular_deps_section(
         lines,
         &results.circular_dependencies,
         severity_to_level(rules.circular_dependencies),
         root,
-        total_issues,
+        total_findings,
     );
     build_re_export_cycles_section(
         lines,
         &results.re_export_cycles,
         severity_to_level(rules.re_export_cycle),
         root,
-        total_issues,
+        total_findings,
     );
     build_package_cycles_section(
         lines,
         &results.package_cycles,
         severity_to_level(rules.package_cycle),
         root,
-        total_issues,
+        total_findings,
     );
     build_boundary_violations_section(
         lines,
         &results.boundary_violations,
         severity_to_level(rules.boundary_violation),
         root,
-        total_issues,
+        total_findings,
     );
     build_boundary_coverage_violations_section(
         lines,
         &results.boundary_coverage_violations,
-        severity_to_level(rules.boundary_violation),
+        severity_to_level(rules.boundary_coverage),
         root,
-        total_issues,
+        total_findings,
     );
     build_boundary_call_violations_section(
         lines,
         &results.boundary_call_violations,
-        severity_to_level(rules.boundary_violation),
+        severity_to_level(rules.boundary_call_violation),
         root,
-        total_issues,
+        total_findings,
     );
-}
-
-/// Render the three opt-in React/Preact component-health grouped sections
-/// (prop-drilling, thin-wrapper, duplicate-prop-shape). Each defaults to `off`,
-/// so an empty collection renders nothing. Extracted from `build_policy_section`
-/// to keep that function under the unit-size ceiling.
-fn push_react_component_health_sections(
-    lines: &mut Vec<String>,
-    results: &AnalysisResults,
-    root: &Path,
-    rules: &RulesConfig,
-) {
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.prop_drilling_chains,
-        title: "Prop drilling",
-        level: if results.enforced_prop_drilling_count() > 0 {
-            crate::report::Level::Error
-        } else {
-            crate::report::Level::Warn
-        },
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: prop_drilling_anchor,
-        format_detail: &format_prop_drilling_chain,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.thin_wrappers,
-        title: "Thin wrappers",
-        level: severity_to_level(rules.thin_wrapper),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |w: &fallow_types::output_dead_code::ThinWrapperFinding| w.wrapper.file.as_path(),
-        format_detail: &format_thin_wrapper,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.duplicate_prop_shapes,
-        title: "Duplicate prop shapes",
-        level: severity_to_level(rules.duplicate_prop_shape),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |d: &fallow_types::output_dead_code::DuplicatePropShapeFinding| {
-            d.shape.file.as_path()
-        },
-        format_detail: &format_duplicate_prop_shape,
-    });
 }
 
 /// Build the Policy category (rule-pack findings). Separate from Structure
@@ -1914,7 +1595,7 @@ fn build_policy_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
         results,
         root,
         rules,
-        total_issues,
+        total_findings,
         include_architecture,
     } = *input;
     if (!include_architecture || results.policy_violations.is_empty())
@@ -1925,6 +1606,7 @@ fn build_policy_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
         && results.unrendered_components.is_empty()
         && results.unused_component_props.is_empty()
         && results.absent_component_props.is_empty()
+        && results.constant_parameters.is_empty()
         && results.unused_component_emits.is_empty()
         && results.unused_component_inputs.is_empty()
         && results.unused_component_outputs.is_empty()
@@ -1944,7 +1626,7 @@ fn build_policy_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
     }
     push_category_header(lines, "Policy");
     if include_architecture {
-        build_policy_violations_section(lines, &results.policy_violations, root, total_issues);
+        build_policy_violations_section(lines, &results.policy_violations, root, total_findings);
     }
     build_framework_policy_section(lines, results, root, rules);
     build_component_policy_section(lines, results, root, rules);
@@ -2062,45 +1744,7 @@ fn push_component_io_sections(
     root: &Path,
     rules: &RulesConfig,
 ) {
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.absent_component_props,
-        title: "Absent optional component props",
-        level: if results
-            .absent_component_props
-            .iter()
-            .any(|finding| finding.effective_severity == Some(EffectiveSeverity::Error))
-        {
-            crate::report::Level::Error
-        } else {
-            crate::report::Level::Warn
-        },
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |finding: &AbsentComponentPropFinding| finding.prop.path.as_path(),
-        format_detail: &|finding: &AbsentComponentPropFinding| {
-            let prop = &finding.prop;
-            let callers = prop
-                .inspected_call_sites
-                .iter()
-                .map(|site| format!("{}:{}", format_display_path(&site.path, root), site.line))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                ":{} {}.{} (default: {})\n    {}\n    Inspected callers: {}",
-                prop.line,
-                prop.component_name,
-                prop.prop_name,
-                if prop.has_default {
-                    "present"
-                } else {
-                    "absent"
-                },
-                prop.explanation,
-                callers
-            )
-        },
-    });
+    caller_review::push_caller_review_sections(lines, results, root);
     build_human_grouped_section(GroupedSectionInput {
         lines,
         items: &results.unused_component_props,
@@ -2114,7 +1758,7 @@ fn push_component_io_sections(
         format_detail: &format_unused_component_prop,
     });
 
-    push_react_component_health_sections(lines, results, root, rules);
+    push_react_component_health_sections(lines, results, root);
 
     build_human_grouped_section(GroupedSectionInput {
         lines,
@@ -2153,93 +1797,6 @@ fn push_component_io_sections(
             o.output.path.as_path()
         },
         format_detail: &format_unused_component_output,
-    });
-}
-
-/// Render the framework-key policy sections (Svelte events, server actions,
-/// load data keys).
-fn push_framework_key_sections(
-    lines: &mut Vec<String>,
-    results: &AnalysisResults,
-    root: &Path,
-    rules: &RulesConfig,
-) {
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_svelte_events,
-        title: "Unused Svelte events",
-        level: severity_to_level(rules.unused_svelte_events),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |e: &fallow_types::output_dead_code::UnusedSvelteEventFinding| {
-            e.event.path.as_path()
-        },
-        format_detail: &format_unused_svelte_event,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_effect_layers,
-        title: "Unused Effect layers",
-        level: severity_to_level(rules.unused_effect_layers),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |e: &fallow_types::output_dead_code::UnusedEffectLayerFinding| {
-            e.layer.path.as_path()
-        },
-        format_detail: &format_unused_effect_layer,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_tagged_errors,
-        title: "Unused tagged errors",
-        level: severity_to_level(rules.unused_tagged_errors),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |e: &fallow_types::output_dead_code::UnusedTaggedErrorFinding| {
-            e.error.path.as_path()
-        },
-        format_detail: &format_unused_tagged_error,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unproduced_catch_tags,
-        title: "Unproduced catch tags",
-        level: severity_to_level(rules.unproduced_catch_tags),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |e: &fallow_types::output_dead_code::UnproducedCatchTagFinding| {
-            e.catch_tag.path.as_path()
-        },
-        format_detail: &format_unproduced_catch_tag,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_server_actions,
-        title: "Unused server actions",
-        level: severity_to_level(rules.unused_server_actions),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |a: &fallow_types::output_dead_code::UnusedServerActionFinding| {
-            a.action.path.as_path()
-        },
-        format_detail: &format_unused_server_action,
-    });
-
-    build_human_grouped_section(GroupedSectionInput {
-        lines,
-        items: &results.unused_load_data_keys,
-        title: "Unused load data keys",
-        level: severity_to_level(rules.unused_load_data_keys),
-        root,
-        max_files: MAX_FLAT_ITEMS,
-        get_path: |k: &fallow_types::output_dead_code::UnusedLoadDataKeyFinding| {
-            k.key.path.as_path()
-        },
-        format_detail: &format_unused_load_data_key,
     });
 }
 
@@ -2488,6 +2045,19 @@ fn format_unused_effect_layer(
     )
 }
 
+fn format_duplicate_export_alias(
+    entry: &fallow_types::output_dead_code::DuplicateExportAliasFinding,
+) -> String {
+    let alias = &entry.alias;
+    format!(
+        "{} {} {} {}",
+        format!(":{}", alias.line).dimmed(),
+        alias.local_name.bold(),
+        "is exported as".dimmed(),
+        alias.export_names.join(", "),
+    )
+}
+
 fn format_unused_tagged_error(
     entry: &fallow_types::output_dead_code::UnusedTaggedErrorFinding,
 ) -> String {
@@ -2545,8 +2115,8 @@ fn format_unused_load_data_key(
         "{} {} {}",
         format!(":{}", k.line).dimmed(),
         k.key_name.bold(),
-        "is returned from load() but no consumer reads it (sibling +page.svelte data.<key> or \
-         project-wide page.data.<key>)"
+        "is returned from a route load() or loader but no consumer reads it (no data.<key>, \
+         page.data.<key> or useLoaderData() read)"
             .dimmed(),
     )
 }
@@ -2583,60 +2153,16 @@ fn format_dynamic_segment_name_conflict(
     )
 }
 
-/// Build the rule-pack policy-violation section. The header level reflects
-/// the EFFECTIVE per-finding severities (error when any finding is error),
-/// because rule-level `severity` overrides the `policy-violation` master.
-fn build_policy_violations_section(
-    lines: &mut Vec<String>,
-    items: &[fallow_types::output_dead_code::PolicyViolationFinding],
-    root: &Path,
-    total_issues: usize,
-) {
-    if items.is_empty() {
-        return;
-    }
-    let level = policy_violations_level(items);
-    let title = "Policy violations";
-    lines.push(build_section_header(title, items.len(), level));
-
-    let shown = items.len().min(MAX_FLAT_ITEMS);
-    for entry in &items[..shown] {
-        let v = &entry.violation;
-        let path = format_display_path(&v.path, root);
-        let detail = match &v.message {
-            Some(message) => format!("banned by `{}/{}`: {message}", v.pack, v.rule_id),
-            None => format!("banned by `{}/{}`", v.pack, v.rule_id),
-        };
-        lines.push(format!(
-            "  {}:{} {} {}",
-            path,
-            v.line,
-            v.matched,
-            detail.dimmed(),
-        ));
-    }
-    if items.len() > MAX_FLAT_ITEMS {
-        let remaining = items.len() - MAX_FLAT_ITEMS;
-        lines.push(format!(
-            "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
-        ));
-    }
-    lines.push(format!(
-        "  {}",
-        "suppress: // fallow-ignore-next-line policy-violation:<pack>/<rule-id> (or policy-violation for every rule-pack rule)"
-            .dimmed()
-    ));
-    push_section_footer_with_count(lines, title, items.len());
-    lines.push(String::new());
-}
+#[path = "check_policy.rs"]
+mod check_policy;
+use check_policy::build_policy_violations_section;
 
 fn build_maintenance_section(
     lines: &mut Vec<String>,
     results: &AnalysisResults,
     root: &Path,
     rules: &RulesConfig,
-    total_issues: usize,
+    total_findings: usize,
     max_grouped_files: usize,
 ) {
     if results.stale_suppressions.is_empty() && results.deprecated_exports_in_use.is_empty() {
@@ -2654,12 +2180,12 @@ fn build_maintenance_section(
         get_path: |e| e.export.path.as_path(),
         format_detail: &format_deprecated_export_in_use,
     });
-    build_stale_suppressions_section(
+    build_suppression_sections(
         lines,
         &results.stale_suppressions,
-        severity_to_level(rules.stale_suppressions),
+        rules,
         root,
-        total_issues,
+        total_findings,
     );
 }
 
@@ -2672,7 +2198,7 @@ fn build_dir_rollup_section(
     unused_files: &[fallow_types::output_dead_code::UnusedFileFinding],
     root: &Path,
     rules: &RulesConfig,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if unused_files.is_empty() {
         return;
@@ -2692,7 +2218,7 @@ fn build_dir_rollup_section(
     let display_entries =
         unused_file_display_entries(unused_files, root, &dir_counts, dominant.as_deref());
 
-    render_dir_rollup_entries(lines, &display_entries, total_issues);
+    render_dir_rollup_entries(lines, &display_entries, total_findings);
     push_rollup_caveat_note(lines, unused_files);
     push_section_footer_rollup(lines, title, unused_files.len());
     lines.push(String::new());
@@ -2806,7 +2332,7 @@ fn unused_file_display_entries(
 fn render_dir_rollup_entries(
     lines: &mut Vec<String>,
     display_entries: &[(String, usize, bool)],
-    total_issues: usize,
+    total_findings: usize,
 ) {
     let shown = display_entries.len().min(MAX_FLAT_ITEMS);
     for (dir, count, is_dir) in &display_entries[..shown] {
@@ -2819,7 +2345,7 @@ fn render_dir_rollup_entries(
     }
     if display_entries.len() > MAX_FLAT_ITEMS {
         let remaining = display_entries.len() - MAX_FLAT_ITEMS;
-        let hint = if remaining > SCOPING_HINT_THRESHOLD || total_issues > SCOPING_HINT_THRESHOLD {
+        let hint = if remaining.max(total_findings) > SCOPING_HINT_THRESHOLD {
             format!(
                 "... and {remaining} more director{}, try --workspace <name> or --changed-since main to scope",
                 if remaining == 1 { "y" } else { "ies" }
@@ -2844,7 +2370,7 @@ struct HumanSectionInput<'a, T> {
     title: &'a str,
     level: Level,
     max: usize,
-    total_issues: usize,
+    total_findings: usize,
 }
 
 fn build_human_section_ex<T>(
@@ -2857,7 +2383,7 @@ fn build_human_section_ex<T>(
         title,
         level,
         max,
-        total_issues,
+        total_findings,
     } = section;
     if items.is_empty() {
         return;
@@ -2873,7 +2399,7 @@ fn build_human_section_ex<T>(
         let remaining = items.len() - max;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
     }
     push_section_footer_with_count(lines, title, items.len());
@@ -2962,7 +2488,7 @@ fn build_duplicate_exports_section(
     items: &[fallow_types::output_dead_code::DuplicateExportFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -2982,7 +2508,7 @@ fn build_duplicate_exports_section(
         let remaining = pair_groups.len() - MAX_FLAT_ITEMS;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
     }
     if should_show_namespace_barrel_hint(items) {
@@ -3074,7 +2600,7 @@ fn build_circular_deps_section(
     items: &[fallow_types::output_dead_code::CircularDependencyFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -3099,7 +2625,7 @@ fn build_circular_deps_section(
             .sum();
         lines.push(format!(
             "  {}",
-            truncation_hint(hidden, total_issues).dimmed()
+            truncation_hint(hidden, total_findings).dimmed()
         ));
         lines.push(String::new());
     }
@@ -3122,8 +2648,7 @@ fn circular_dependency_hub_groups<'a>(
         let hub = cycle
             .files
             .first()
-            .map(|path| format_display_path(path, root))
-            .unwrap_or_default();
+            .map_or_default(|path| format_display_path(path, root));
         if let Some(&idx) = hub_map.get(&hub) {
             hub_groups[idx].1.push(cycle);
         } else {
@@ -3202,7 +2727,7 @@ fn build_re_export_cycles_section(
     items: &[fallow_types::output_dead_code::ReExportCycleFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -3216,8 +2741,7 @@ fn build_re_export_cycles_section(
         let first_path = cycle
             .files
             .first()
-            .map(|p| format_display_path(p, root))
-            .unwrap_or_default();
+            .map_or_default(|p| format_display_path(p, root));
         lines.push(format!("  {}", format_path(&first_path)));
         let header_line = match cycle.kind {
             fallow_types::results::ReExportCycleKind::SelfLoop => "Self-loop (1 file):".to_string(),
@@ -3245,7 +2769,7 @@ fn build_re_export_cycles_section(
         let remaining = items.len() - MAX_FLAT_ITEMS;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
         lines.push(String::new());
     }
@@ -3262,7 +2786,7 @@ fn build_package_cycles_section(
     items: &[fallow_types::output_dead_code::PackageCycleFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -3310,54 +2834,7 @@ fn build_package_cycles_section(
         let remaining = items.len() - MAX_FLAT_ITEMS;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
-        ));
-    }
-    push_section_footer_with_count(lines, title, items.len());
-    lines.push(String::new());
-}
-
-/// Build boundary violations section grouped by importing file.
-fn build_boundary_violations_section(
-    lines: &mut Vec<String>,
-    items: &[fallow_types::output_dead_code::BoundaryViolationFinding],
-    level: Level,
-    root: &Path,
-    total_issues: usize,
-) {
-    if items.is_empty() {
-        return;
-    }
-    let title = "Boundary violations";
-    lines.push(build_section_header(title, items.len(), level));
-
-    let shown = items.len().min(MAX_FLAT_ITEMS);
-    for entry in &items[..shown] {
-        let v = &entry.violation;
-        let from = format_display_path(&v.from_path, root);
-        let to = format_display_path(&v.to_path, root);
-        let via = v.via_path.as_ref().map_or_else(String::new, |via| {
-            format!(
-                " {}",
-                format!("via {}", format_display_path(via, root)).dimmed()
-            )
-        });
-        lines.push(format!(
-            "  {}:{} {} {} {} {}{}",
-            from,
-            v.line,
-            "\u{2192}".dimmed(),
-            to,
-            format!("({}", v.from_zone).dimmed(),
-            format!("\u{2192} {})", v.to_zone).dimmed(),
-            via,
-        ));
-    }
-    if items.len() > MAX_FLAT_ITEMS {
-        let remaining = items.len() - MAX_FLAT_ITEMS;
-        lines.push(format!(
-            "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
     }
     push_section_footer_with_count(lines, title, items.len());
@@ -3370,7 +2847,7 @@ fn build_boundary_coverage_violations_section(
     items: &[fallow_types::output_dead_code::BoundaryCoverageViolationFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -3393,7 +2870,7 @@ fn build_boundary_coverage_violations_section(
         let remaining = items.len() - MAX_FLAT_ITEMS;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
     }
     push_section_footer_with_count(lines, title, items.len());
@@ -3408,7 +2885,7 @@ fn build_boundary_call_violations_section(
     items: &[fallow_types::output_dead_code::BoundaryCallViolationFinding],
     level: Level,
     root: &Path,
-    total_issues: usize,
+    total_findings: usize,
 ) {
     if items.is_empty() {
         return;
@@ -3432,53 +2909,13 @@ fn build_boundary_call_violations_section(
         let remaining = items.len() - MAX_FLAT_ITEMS;
         lines.push(format!(
             "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
+            truncation_hint(remaining, total_findings).dimmed()
         ));
     }
-    // The rule id is boundary-call-violation but the suppression token is the
-    // boundary FAMILY token, so spell it out; users would otherwise derive the
-    // wrong token by analogy with every finding where rule id and token align.
     lines.push(format!(
         "  {}",
-        "suppress: // fallow-ignore-next-line boundary-violation (one token covers all boundary findings)"
-            .dimmed()
+        "suppress: // fallow-ignore-next-line boundary-call-violation".dimmed()
     ));
-    push_section_footer_with_count(lines, title, items.len());
-    lines.push(String::new());
-}
-
-fn build_stale_suppressions_section(
-    lines: &mut Vec<String>,
-    items: &[fallow_types::results::StaleSuppression],
-    level: Level,
-    root: &Path,
-    total_issues: usize,
-) {
-    if items.is_empty() {
-        return;
-    }
-    let title = "Stale suppressions";
-    lines.push(build_section_header(title, items.len(), level));
-
-    let shown = items.len().min(MAX_FLAT_ITEMS);
-    for s in &items[..shown] {
-        let path_str = format_display_path(&s.path, root);
-        lines.push(format!(
-            "  {}:{}:{} {} {}",
-            path_str,
-            s.line,
-            s.col,
-            s.description().bold(),
-            format!("({})", s.explanation()).dimmed(),
-        ));
-    }
-    if items.len() > MAX_FLAT_ITEMS {
-        let remaining = items.len() - MAX_FLAT_ITEMS;
-        lines.push(format!(
-            "  {}",
-            truncation_hint(remaining, total_issues).dimmed()
-        ));
-    }
     push_section_footer_with_count(lines, title, items.len());
     lines.push(String::new());
 }
@@ -3547,6 +2984,25 @@ fn collect_dead_code_rules(
     }
     for m in &results.unused_store_members {
         insert_matching_rule(rules, &m.member.path, root, resolver);
+    }
+    for m in &results.unused_namespace_members {
+        insert_matching_rule(rules, &m.member.path, root, resolver);
+    }
+    for m in &results.unused_protected_class_members {
+        insert_matching_rule(rules, &m.member.path, root, resolver);
+    }
+    for e in &results.namespace_escapes {
+        insert_matching_rule(rules, &e.escape.path, root, resolver);
+    }
+    for t in &results.test_only_exports {
+        insert_matching_rule(rules, &t.export.path, root, resolver);
+    }
+    members::collect_test_and_package_rules(rules, results, root, resolver);
+    for t in &results.low_signal_tests {
+        insert_matching_rule(rules, &t.test.path, root, resolver);
+    }
+    for p in &results.constant_parameters {
+        insert_matching_rule(rules, &p.parameter.path, root, resolver);
     }
 }
 
@@ -3628,6 +3084,9 @@ fn collect_framework_rules(
     for e in &results.unused_effect_layers {
         insert_matching_rule(rules, &e.layer.path, root, resolver);
     }
+    for a in &results.duplicate_export_aliases {
+        insert_matching_rule(rules, &a.alias.path, root, resolver);
+    }
     for e in &results.unused_tagged_errors {
         insert_matching_rule(rules, &e.error.path, root, resolver);
     }
@@ -3690,6 +3149,11 @@ fn collect_dependency_rules(
             insert_matching_rule(rules, &site.path, root, resolver);
         }
     }
+    for b in &results.unlisted_binaries {
+        if let Some(site) = b.binary.used_in.first() {
+            insert_matching_rule(rules, &site.path, root, resolver);
+        }
+    }
     for d in &results.duplicate_exports {
         if let Some(location) = d.export.locations.first() {
             insert_matching_rule(rules, &location.path, root, resolver);
@@ -3741,7 +3205,7 @@ fn collect_component_health_rules(
 
 /// Print analysis results grouped by owner or directory.
 ///
-/// Each group gets a colored header with its key and issue count, followed by
+/// Each group gets a colored header with its key and finding count, followed by
 /// the same section output that `print_human` produces. Unowned groups get
 /// an advisory footer. Doc URL footers are deduplicated across groups.
 pub(in crate::report) struct PrintGroupedHumanInput<'a> {
@@ -3762,18 +3226,18 @@ pub(in crate::report) struct PrintGroupedHumanInput<'a> {
 }
 
 /// Whether the results carry an advisory component health signal. These do not
-/// count toward `total_issues`, but the flat report shows them, so a group that
+/// count toward `total_findings`, but the flat report shows them, so a group that
 /// holds only these signals must still render.
 fn has_component_health_signals(results: &AnalysisResults) -> bool {
     results.prop_drilling_chains.len() > results.enforced_prop_drilling_count()
-        || !results.thin_wrappers.is_empty()
-        || !results.duplicate_prop_shapes.is_empty()
+        || results.thin_wrappers.len() > results.enforced_thin_wrapper_count()
+        || results.duplicate_prop_shapes.len() > results.enforced_duplicate_prop_shape_count()
 }
 
-fn grouped_issue_counts(groups: &[crate::report::grouping::ResultGroup]) -> Vec<(&str, usize)> {
+fn grouped_finding_counts(groups: &[crate::report::grouping::ResultGroup]) -> Vec<(&str, usize)> {
     let mut group_counts: Vec<(&str, usize)> = groups
         .iter()
-        .map(|g| (g.key.as_str(), g.results.total_issues()))
+        .map(|g| (g.key.as_str(), g.results.total_findings()))
         .filter(|(_, count)| *count > 0)
         .collect();
     group_counts.sort_by_key(|b| std::cmp::Reverse(b.1));
@@ -3805,13 +3269,13 @@ fn grouped_header_text(
     resolver: Option<&OwnershipResolver>,
     total: usize,
 ) -> String {
-    let issue_word = if total == 1 { "issue" } else { "issues" };
-    let breakdown = build_summary_footer(&group.results, 0, 0);
-    let signals = fallow_api::health_signal_header_part(&group.results);
+    let noun = if total == 1 { "finding" } else { "findings" };
+    let breakdown = build_summary_footer(&group.results);
+    let signals = fallow_output::grouped_output::health_signal_header_part(&group.results);
     let header_text = if breakdown.is_empty() {
-        format!("{} ({total} {issue_word}{signals})", group.key)
+        format!("{} ({total} {noun}{signals})", group.key)
     } else {
-        format!("{} ({total} {issue_word}: {breakdown}{signals})", group.key)
+        format!("{} ({total} {noun}: {breakdown}{signals})", group.key)
     };
 
     match resolver {
@@ -3835,10 +3299,9 @@ fn emit_grouped_body(
     explain: bool,
     layout: ArchitectureLayout,
 ) {
-    if let Some(ref owners) = group.owners
-        && !owners.is_empty()
-    {
-        outln!("  {} {}", "owners:".dimmed(), owners.join(" ").dimmed());
+    if let Some(owners) = group.owners.as_ref().filter(|owners| !owners.is_empty()) {
+        let owners = report_line(&owners.join(" ")).dimmed();
+        outln!("  {} {owners}", "owners:".dimmed());
     }
 
     let lines = grouped_lines(&group.results, root, rules, explain, layout);
@@ -3846,15 +3309,15 @@ fn emit_grouped_body(
         if line.contains("fallow.tools/docs/") && !seen_footers.insert(line.clone()) {
             continue;
         }
-        outln!("{line}");
+        outln!("{}", report_line(line));
     }
 
     if group.key == crate::codeowners::UNOWNED_LABEL {
-        eprintln!(
+        errln!(
             "  {}",
             "Files with no CODEOWNERS entry, add ownership or verify before removing".dimmed()
         );
-        eprintln!();
+        errln!();
     }
 }
 
@@ -3877,35 +3340,6 @@ fn grouped_lines(
     })
 }
 
-fn emit_grouped_final_status(
-    groups: &[crate::report::grouping::ResultGroup],
-    grand_total: usize,
-    elapsed: Duration,
-    run_fails: bool,
-    failed_parse_files: usize,
-) {
-    if grand_total == 0 {
-        eprintln!("{}", clean_status_line(elapsed, failed_parse_files));
-    } else {
-        let non_empty_groups = groups
-            .iter()
-            .filter(|g| g.results.total_issues() > 0)
-            .count();
-        eprintln!(
-            "{}",
-            super::findings_status_line(
-                &format!(
-                    "{grand_total} issue{} across {non_empty_groups} group{} ({:.2}s)",
-                    plural(grand_total),
-                    plural(non_empty_groups),
-                    elapsed.as_secs_f64()
-                ),
-                run_fails,
-            )
-        );
-    }
-}
-
 pub(in crate::report) fn print_grouped_human(input: &PrintGroupedHumanInput<'_>) {
     let groups = input.groups;
     let root = input.root;
@@ -3915,23 +3349,23 @@ pub(in crate::report) fn print_grouped_human(input: &PrintGroupedHumanInput<'_>)
     let resolver = input.resolver;
     let explain = input.explain;
     if !quiet {
-        eprintln!();
+        errln!();
     }
 
-    emit_grouped_summary(&grouped_issue_counts(groups));
+    emit_grouped_summary(&grouped_finding_counts(groups));
 
     let mut grand_total: usize = 0;
     let mut seen_footers: FxHashSet<String> = FxHashSet::default();
 
     for group in groups {
-        let total = group.results.total_issues();
+        let total = group.results.total_findings();
         if total == 0 && !has_component_health_signals(&group.results) {
             continue;
         }
         grand_total += total;
 
         let header_text = grouped_header_text(group, root, resolver, total);
-        outln!("{}", header_text.cyan().bold());
+        outln!("{}", report_line(&header_text).cyan().bold());
         emit_grouped_body(
             group,
             root,
@@ -3953,599 +3387,14 @@ pub(in crate::report) fn print_grouped_human(input: &PrintGroupedHumanInput<'_>)
     }
 }
 
-/// Emit a config-quality advisory to stderr when unused files are dominated by one directory.
-///
-/// Called from `print_human` (not `build_human_lines`) so it respects the `quiet` flag
-/// and doesn't fire as a side effect during line-building.
-fn emit_config_quality_signal(results: &AnalysisResults, root: &Path) {
-    if results.unused_files.len() <= 50 {
-        return;
-    }
-    let mut dir_counts: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
-    for f in &results.unused_files {
-        let rel = relative_path(&f.file.path, root);
-        if let Some(first) = rel.components().next() {
-            *dir_counts
-                .entry(first.as_os_str().to_string_lossy().to_string())
-                .or_insert(0) += 1;
-        }
-    }
-    let total = results.unused_files.len();
-    if let Some((dominant_dir, count)) = dir_counts.iter().max_by_key(|(_, c)| **c) {
-        let pct = (*count as f64 / total as f64) * 100.0;
-        if pct > 80.0 {
-            let is_source_dir =
-                matches!(dominant_dir.as_str(), "packages" | "src" | "lib" | "apps");
-            let summary = format!("Note: {pct:.0}% of unused files are under {dominant_dir}/.");
-            let advice: &[&str] = if is_source_dir {
-                &["Run `fallow list --entry-points` to verify entry-point detection."]
-            } else {
-                &[
-                    "Add it to ignorePatterns, or use --production to analyze only",
-                    "production entry points.",
-                ]
-            };
-            eprintln!("  {}", summary.yellow());
-            for line in advice {
-                eprintln!("  {}", line.yellow());
-            }
-            eprintln!(
-                "  {}",
-                "https://fallow.tools/docs/explanations/dead-code/#unused-files".yellow()
-            );
-        }
-    }
-}
-
-/// Pushes a pluralized `"<count> <label>"` part onto `parts` when `count > 0`.
-///
-/// The noun must be the last word of `label`: a trailing `s` or `ies` is read
-/// as the plural suffix. Use [`push_summary_part_forms`] for other labels.
-fn push_summary_part(parts: &mut Vec<String>, count: usize, label: &str) {
-    if let Some(stem) = label.strip_suffix("ies") {
-        push_summary_part_forms(parts, count, &format!("{stem}y"), label);
-    } else if let Some(singular) = label.strip_suffix('s') {
-        push_summary_part_forms(parts, count, singular, label);
-    } else {
-        push_summary_part_forms(parts, count, label, &format!("{label}s"));
-    }
-}
-
-/// Pushes `"<count> <singular|plural>"` onto `parts` when `count > 0`.
-fn push_summary_part_forms(parts: &mut Vec<String>, count: usize, singular: &str, plural: &str) {
-    match count {
-        0 => {}
-        1 => parts.push(format!("1 {singular}")),
-        _ => parts.push(format!("{count} {plural}")),
-    }
-}
-
-/// Counts distinct file pairs participating in duplicate-export findings.
-fn count_duplicate_export_pairs(results: &AnalysisResults) -> usize {
-    let mut pair_set = rustc_hash::FxHashSet::default();
-    for dup in &results.duplicate_exports {
-        let dup = &dup.export;
-        if dup.locations.len() >= 2 {
-            let mut paths: Vec<&std::path::Path> =
-                dup.locations.iter().map(|l| l.path.as_path()).collect();
-            paths.sort();
-            paths.dedup();
-            if paths.len() >= 2 {
-                pair_set.insert((paths[0].to_path_buf(), paths[1].to_path_buf()));
-            }
-        }
-    }
-    pair_set.len()
-}
-
-/// Appends the unused-code and dependency summary parts.
-fn push_summary_core_parts(
-    parts: &mut Vec<String>,
-    results: &AnalysisResults,
-    suppressed_exports: usize,
-    suppressed_types: usize,
-) {
-    push_summary_part(parts, results.unused_files.len(), "file");
-    push_summary_part(
-        parts,
-        results
-            .unused_exports
-            .len()
-            .saturating_sub(suppressed_exports),
-        "export",
-    );
-    push_summary_part(
-        parts,
-        results.unused_types.len().saturating_sub(suppressed_types),
-        "type",
-    );
-    push_summary_member_parts(parts, results);
-    push_summary_dependency_parts(parts, results);
-    push_summary_graph_parts(parts, results);
-}
-
-fn push_summary_member_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
-    push_summary_part(parts, results.unused_enum_members.len(), "enum members");
-    push_summary_part(parts, results.unused_class_members.len(), "class members");
-    push_summary_part(parts, results.unused_store_members.len(), "store members");
-}
-
-fn push_summary_dependency_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
-    push_summary_part(
-        parts,
-        results.unused_dependencies.len(),
-        "unused dependencies",
-    );
-    push_summary_part(
-        parts,
-        results.unused_dev_dependencies.len() + results.unused_optional_dependencies.len(),
-        "dev/optional dependencies",
-    );
-    push_summary_part(
-        parts,
-        results.unresolved_imports.len(),
-        "unresolved imports",
-    );
-    push_summary_part(
-        parts,
-        results.unlisted_dependencies.len(),
-        "unlisted dependencies",
-    );
-    push_summary_part(
-        parts,
-        count_duplicate_export_pairs(results),
-        "duplicate pair",
-    );
-    push_summary_part(
-        parts,
-        results.type_only_dependencies.len(),
-        "type-only dependencies",
-    );
-    push_summary_part(
-        parts,
-        results.test_only_dependencies.len(),
-        "test-only dependencies",
-    );
-    push_summary_part(
-        parts,
-        results.misconfigured_dependency_overrides.len(),
-        "misconfigured dependency overrides",
-    );
-}
-
-fn push_summary_graph_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
-    push_summary_part_forms(
-        parts,
-        results.dev_dependencies_in_production.len(),
-        "dev dependency in production",
-        "dev dependencies in production",
-    );
-    push_summary_part(
-        parts,
-        results.circular_dependencies.len(),
-        "circular dependencies",
-    );
-    push_summary_part(parts, results.re_export_cycles.len(), "re-export cycles");
-    push_summary_part(parts, results.package_cycles.len(), "package cycles");
-    push_summary_part(
-        parts,
-        results.boundary_violations.len(),
-        "boundary violations",
-    );
-    push_summary_part(
-        parts,
-        results.boundary_coverage_violations.len(),
-        "boundary coverage violations",
-    );
-    push_summary_part(
-        parts,
-        results.boundary_call_violations.len(),
-        "boundary call violations",
-    );
-    push_summary_part(parts, results.policy_violations.len(), "policy violations");
-}
-
-/// Appends the framework-specific summary parts.
-fn push_summary_framework_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
-    push_summary_part(
-        parts,
-        results.unprovided_injects.len(),
-        "unprovided injects",
-    );
-    push_summary_part(
-        parts,
-        results.unrendered_components.len(),
-        "unrendered components",
-    );
-    push_summary_part(
-        parts,
-        results.unused_component_props.len(),
-        "unused component props",
-    );
-    push_summary_part(
-        parts,
-        results.absent_component_props.len(),
-        "optional prop review candidates",
-    );
-    push_summary_part(
-        parts,
-        results.unused_component_emits.len(),
-        "unused component emits",
-    );
-    push_summary_part(
-        parts,
-        results.unused_component_inputs.len(),
-        "unused component inputs",
-    );
-    push_summary_part(
-        parts,
-        results.unused_component_outputs.len(),
-        "unused component outputs",
-    );
-    push_summary_part(
-        parts,
-        results.unused_svelte_events.len(),
-        "unused Svelte events",
-    );
-    push_summary_part(
-        parts,
-        results.unused_effect_layers.len(),
-        "unused Effect layers",
-    );
-    push_summary_part(
-        parts,
-        results.unused_tagged_errors.len(),
-        "unused tagged errors",
-    );
-    push_summary_part(
-        parts,
-        results.unproduced_catch_tags.len(),
-        "unproduced catch tags",
-    );
-    push_summary_part(
-        parts,
-        results.unused_server_actions.len(),
-        "unused server actions",
-    );
-    push_summary_part(
-        parts,
-        results.unused_load_data_keys.len(),
-        "unused load data keys",
-    );
-    push_summary_part(
-        parts,
-        results.stale_suppressions.len(),
-        "stale suppressions",
-    );
-}
-
-/// Build a one-line summary footer showing counts per issue type.
-///
-/// `suppressed_exports` / `suppressed_types` are subtracted from the raw
-/// counts so the footer reflects the *visible* items when export suppression
-/// is active (exports from unused files are hidden).
-fn build_summary_footer(
-    results: &AnalysisResults,
-    suppressed_exports: usize,
-    suppressed_types: usize,
-) -> String {
-    let mut parts = Vec::new();
-    push_summary_core_parts(&mut parts, results, suppressed_exports, suppressed_types);
-    push_summary_framework_parts(&mut parts, results);
-    parts.join(" \u{00b7} ")
-}
-
-/// The layout of a `--summary` table.
-#[derive(Clone, Copy)]
-pub(in crate::report) struct SummaryStyle<'a> {
-    /// The bold heading above the rows, or `None` for no heading.
-    pub(in crate::report) heading: Option<&'a str>,
-    /// `Split` puts the architecture rows under their own label.
-    pub(in crate::report) layout: ArchitectureLayout,
-}
-
-/// The gate result that picks the final status line of a run.
-#[derive(Clone, Copy)]
-pub(in crate::report) struct RunStatus {
-    /// Whether a gate of this run fails it.
-    pub(in crate::report) run_fails: bool,
-    /// Files an armed `parse-error` gate failed on; see [`clean_status_line`].
-    pub(in crate::report) failed_parse_files: usize,
-}
-
-/// Print a concise summary showing only category counts, no individual items.
-pub(in crate::report) fn print_check_summary(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-    elapsed: Duration,
-    quiet: bool,
-    style: SummaryStyle<'_>,
-    status: RunStatus,
-) {
-    let SummaryStyle { heading, layout } = style;
-    let RunStatus {
-        run_fails,
-        failed_parse_files,
-    } = status;
-    let total = results.total_issues();
-    if total == 0 {
-        if !quiet {
-            eprintln!("{}", clean_status_line(elapsed, failed_parse_files));
-        }
-        return;
-    }
-
-    if let Some(heading) = heading {
-        print_check_summary_heading(heading);
-    }
-
-    if layout == ArchitectureLayout::Split {
-        let (dead_code, architecture) = split_summary_categories(results, rules);
-        print_check_summary_rows(&dead_code);
-        let has_dead_code_rows = dead_code.iter().any(|(_, count, _)| *count > 0);
-        print_architecture_summary_rows(&architecture, has_dead_code_rows);
-    } else {
-        print_check_summary_rows(&check_summary_categories(results, rules));
-    }
-    print_check_summary_total(total);
-    print_check_summary_caveat_note(results);
-
-    if !quiet {
-        print_check_summary_status(total, elapsed, run_fails);
-    }
-}
-
-/// Count the caveated findings across every array the analysis pass stamps,
-/// and collect which caveats occur, for the `--summary` footnote.
-///
-/// `--summary` prints category counts with no per-finding lines to hang a
-/// suffix on, so the run-level fact is stated once instead. Everything else is
-/// counted per finding, so this is too: "3 of these" is checkable against the
-/// full report, where "some" would not be.
-fn summary_caveat_rollup(results: &AnalysisResults) -> (usize, Vec<ReachabilityCaveat>) {
-    let per_finding: Vec<&[ReachabilityCaveat]> = results
-        .unused_files
-        .iter()
-        .map(|f| f.reachability_caveats.as_slice())
-        .chain(
-            results
-                .unused_exports
-                .iter()
-                .map(|e| e.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_types
-                .iter()
-                .map(|e| e.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_enum_members
-                .iter()
-                .map(|m| m.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_class_members
-                .iter()
-                .map(|m| m.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_store_members
-                .iter()
-                .map(|m| m.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_dependencies
-                .iter()
-                .map(|d| d.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_dev_dependencies
-                .iter()
-                .map(|d| d.reachability_caveats.as_slice()),
-        )
-        .chain(
-            results
-                .unused_optional_dependencies
-                .iter()
-                .map(|d| d.reachability_caveats.as_slice()),
-        )
-        .filter(|caveats| !caveats.is_empty())
-        .collect();
-    let mut present: Vec<ReachabilityCaveat> =
-        per_finding.iter().flat_map(|c| c.iter().copied()).collect();
-    present.sort_unstable();
-    present.dedup();
-    (per_finding.len(), present)
-}
-
-/// State the caveat once under the `--summary` totals.
-///
-/// A CI job that captures `--summary` stdout is a surface that reports a
-/// finding without ever printing the finding, so without this the caveat the
-/// full report carries is dropped on the floor. Silent when nothing degraded,
-/// which keeps a clean run's summary byte-identical.
-fn print_check_summary_caveat_note(results: &AnalysisResults) {
-    let Some(note) = check_summary_caveat_note(results) else {
-        return;
-    };
-    outln!();
-    outln!("  {}", note.dimmed());
-}
-
-/// The note's text, split out so it can be asserted without capturing the
-/// process-global report sink.
-fn check_summary_caveat_note(results: &AnalysisResults) -> Option<String> {
-    let (caveated, present) = summary_caveat_rollup(results);
-    if caveated == 0 {
-        return None;
-    }
-    let labels = caveat_labels(&present)?;
-    Some(format!("({caveated} of these carry a caveat: {labels})"))
-}
-
-fn print_check_summary_heading(heading: &str) {
-    outln!("{}", heading.bold());
-    outln!();
-}
-
-fn check_summary_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    let mut categories = check_summary_core_categories(results, rules);
-    categories.extend(check_summary_dependency_categories(results, rules));
-    categories.extend(check_summary_framework_categories(results, rules));
-    categories
-}
-
-fn check_summary_core_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    let mut categories = check_summary_unused_export_categories(results, rules);
-    categories.extend(check_summary_member_categories(results, rules));
-    categories
-}
-
-fn check_summary_unused_export_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    vec![
-        (
-            "Unused files",
-            results.unused_files.len(),
-            severity_to_level(rules.unused_files),
-        ),
-        (
-            "Unused exports",
-            results.unused_exports.len(),
-            severity_to_level(rules.unused_exports),
-        ),
-        (
-            "Unused types",
-            results.unused_types.len(),
-            severity_to_level(rules.unused_types),
-        ),
-        (
-            "Private type leaks",
-            results.private_type_leaks.len(),
-            severity_to_level(rules.private_type_leaks),
-        ),
-        (
-            "Deprecated exports in use",
-            results.deprecated_exports_in_use.len(),
-            severity_to_level(rules.deprecated_exports_in_use),
-        ),
-        (
-            "Unused dependencies",
-            results.unused_dependencies.len(),
-            severity_to_level(rules.unused_dependencies),
-        ),
-        (
-            "Unused dev dependencies",
-            results.unused_dev_dependencies.len(),
-            severity_to_level(rules.unused_dev_dependencies),
-        ),
-        (
-            "Unused optional dependencies",
-            results.unused_optional_dependencies.len(),
-            severity_to_level(rules.unused_optional_dependencies),
-        ),
-    ]
-}
-
-fn check_summary_member_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    vec![
-        (
-            "Unused enum members",
-            results.unused_enum_members.len(),
-            severity_to_level(rules.unused_enum_members),
-        ),
-        (
-            "Unused class members",
-            results.unused_class_members.len(),
-            severity_to_level(rules.unused_class_members),
-        ),
-        (
-            "Unused store members",
-            results.unused_store_members.len(),
-            severity_to_level(rules.unused_store_members),
-        ),
-        (
-            "Unresolved imports",
-            results.unresolved_imports.len(),
-            severity_to_level(rules.unresolved_imports),
-        ),
-    ]
-}
-
-fn check_summary_dependency_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    vec![
-        (
-            "Unlisted dependencies",
-            results.unlisted_dependencies.len(),
-            severity_to_level(rules.unlisted_dependencies),
-        ),
-        (
-            "Duplicate exports",
-            results.duplicate_exports.len(),
-            severity_to_level(rules.duplicate_exports),
-        ),
-        (
-            "Type-only dependencies",
-            results.type_only_dependencies.len(),
-            severity_to_level(rules.type_only_dependencies),
-        ),
-        (
-            "Test-only dependencies",
-            results.test_only_dependencies.len(),
-            severity_to_level(rules.test_only_dependencies),
-        ),
-        (
-            "Dev dependencies in production",
-            results.dev_dependencies_in_production.len(),
-            severity_to_level(rules.dev_dependencies_in_production),
-        ),
-        (
-            "Circular dependencies",
-            results.circular_dependencies.len(),
-            severity_to_level(rules.circular_dependencies),
-        ),
-        (
-            "Re-export cycles",
-            results.re_export_cycles.len(),
-            severity_to_level(rules.re_export_cycle),
-        ),
-        (
-            "Package cycles",
-            results.package_cycles.len(),
-            severity_to_level(rules.package_cycle),
-        ),
-        (
-            "Boundary violations",
-            results.boundary_violations.len(),
-            severity_to_level(rules.boundary_violation),
-        ),
-        (
-            "Policy violations",
-            results.policy_violations.len(),
-            policy_violations_level(&results.policy_violations),
-        ),
-    ]
-}
+#[path = "check_summary.rs"]
+mod check_summary;
+#[cfg(test)]
+use check_summary::{
+    ARCHITECTURE_SUMMARY_ROWS, check_summary_categories, check_summary_caveat_note,
+    split_summary_categories,
+};
+pub(in crate::report) use check_summary::{RunStatus, SummaryStyle, print_check_summary};
 
 /// The level of the rule-pack policy findings: error when any finding is an
 /// error, because a rule-level `severity` overrides the `policy-violation` rule.
@@ -4564,2318 +3413,6 @@ fn policy_violations_level(
     }
 }
 
-fn check_summary_framework_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> Vec<(&'static str, usize, Level)> {
-    vec![
-        (
-            "Unprovided injects",
-            results.unprovided_injects.len(),
-            severity_to_level(rules.unprovided_injects),
-        ),
-        (
-            "Unrendered components",
-            results.unrendered_components.len(),
-            severity_to_level(rules.unrendered_components),
-        ),
-        (
-            "Unused component props",
-            results.unused_component_props.len(),
-            severity_to_level(rules.unused_component_props),
-        ),
-        (
-            "Absent optional component props",
-            results.absent_component_props.len(),
-            severity_to_level(rules.absent_component_props),
-        ),
-        (
-            "Unused component emits",
-            results.unused_component_emits.len(),
-            severity_to_level(rules.unused_component_emits),
-        ),
-        (
-            "Unused component inputs",
-            results.unused_component_inputs.len(),
-            severity_to_level(rules.unused_component_inputs),
-        ),
-        (
-            "Unused component outputs",
-            results.unused_component_outputs.len(),
-            severity_to_level(rules.unused_component_outputs),
-        ),
-        (
-            "Unused Svelte events",
-            results.unused_svelte_events.len(),
-            severity_to_level(rules.unused_svelte_events),
-        ),
-        (
-            "Unused Effect layers",
-            results.unused_effect_layers.len(),
-            severity_to_level(rules.unused_effect_layers),
-        ),
-        (
-            "Unused tagged errors",
-            results.unused_tagged_errors.len(),
-            severity_to_level(rules.unused_tagged_errors),
-        ),
-        (
-            "Unproduced catch tags",
-            results.unproduced_catch_tags.len(),
-            severity_to_level(rules.unproduced_catch_tags),
-        ),
-        (
-            "Unused server actions",
-            results.unused_server_actions.len(),
-            severity_to_level(rules.unused_server_actions),
-        ),
-        (
-            "Unused load data keys",
-            results.unused_load_data_keys.len(),
-            severity_to_level(rules.unused_load_data_keys),
-        ),
-        (
-            "Stale suppressions",
-            results.stale_suppressions.len(),
-            severity_to_level(rules.stale_suppressions),
-        ),
-    ]
-}
-
-fn print_check_summary_rows(categories: &[(&str, usize, Level)]) {
-    for (name, count, level) in categories {
-        if *count > 0 {
-            outln!("  {}  {name}", colored_summary_count(*count, *level));
-        }
-    }
-}
-
-/// The rows of the architecture findings in a `--summary` table.
-const ARCHITECTURE_SUMMARY_ROWS: [&str; 5] = [
-    "Circular dependencies",
-    "Re-export cycles",
-    "Package cycles",
-    "Boundary violations",
-    "Policy violations",
-];
-
-/// One `--summary` row: the label, the count and the level of the count.
-type SummaryRow = (&'static str, usize, Level);
-
-/// Split the summary rows into the dead-code rows and the architecture rows,
-/// each in the order of [`check_summary_categories`].
-fn split_summary_categories(
-    results: &AnalysisResults,
-    rules: &RulesConfig,
-) -> (Vec<SummaryRow>, Vec<SummaryRow>) {
-    check_summary_categories(results, rules)
-        .into_iter()
-        .partition(|(name, _, _)| !ARCHITECTURE_SUMMARY_ROWS.contains(name))
-}
-
-/// Print the architecture rows under their own "Architecture" label, like the
-/// "Architecture" category of the bare `fallow` report. Prints nothing without
-/// a row. A blank line separates the label from dead-code rows above it.
-fn print_architecture_summary_rows(categories: &[(&str, usize, Level)], after_rows: bool) {
-    if categories.iter().all(|(_, count, _)| *count == 0) {
-        return;
-    }
-    if after_rows {
-        outln!();
-    }
-    outln!("  {}", "Architecture".bold());
-    print_check_summary_rows(categories);
-}
-
-fn colored_summary_count(count: usize, level: Level) -> String {
-    let count_str = format!("{count:>6}");
-    match level {
-        Level::Error => count_str.red().bold().to_string(),
-        Level::Warn => count_str.yellow().to_string(),
-        Level::Info => count_str.dimmed().to_string(),
-    }
-}
-
-fn print_check_summary_total(total: usize) {
-    outln!();
-    let total_str = format!("{total:>6}");
-    outln!("  {}  {}", total_str.bold(), "Total".bold());
-}
-
-fn print_check_summary_status(total: usize, elapsed: Duration, run_fails: bool) {
-    eprintln!(
-        "{}",
-        super::findings_status_line(
-            &format!(
-                "{total} issue{} ({:.2}s)",
-                plural(total),
-                elapsed.as_secs_f64()
-            ),
-            run_fails,
-        )
-    );
-}
-
 #[cfg(test)]
-mod tests {
-    use super::super::{plain, strip_ansi};
-    use super::*;
-    use fallow_config::{RulesConfig, Severity};
-    use fallow_types::extract::MemberKind;
-    use fallow_types::results::*;
-    use std::path::PathBuf;
-
-    /// Build sample results including optional deps (extends the shared helper).
-    fn sample_results(root: &Path) -> AnalysisResults {
-        crate::report::test_helpers::sample_results(root)
-    }
-
-    #[test]
-    fn cascade_footer_names_the_hidden_count_and_the_flag() {
-        let mut results = AnalysisResults::default();
-        assert_eq!(cascade_footer(&results), None);
-
-        results.cascade_hidden = 1;
-        assert_eq!(
-            cascade_footer(&results).as_deref(),
-            Some("1 finding in unused files is hidden \u{00b7} --show-cascade shows it")
-        );
-
-        results.cascade_hidden = 7;
-        assert_eq!(
-            cascade_footer(&results).as_deref(),
-            Some("7 findings in unused files are hidden \u{00b7} --show-cascade shows them")
-        );
-    }
-
-    #[test]
-    fn empty_results_produce_no_lines() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        assert!(lines.is_empty());
-    }
-
-    #[test]
-    fn truncation_hint_suggests_scoping_for_large_sections_or_totals() {
-        assert!(truncation_hint(10, 10).contains("--format json"));
-        assert!(truncation_hint(SCOPING_HINT_THRESHOLD + 1, 10).contains("--workspace"));
-        assert!(truncation_hint(10, SCOPING_HINT_THRESHOLD + 1).contains("--changed-since"));
-    }
-
-    #[test]
-    fn insert_test_src_split_only_reports_meaningful_mixed_sections() {
-        let src_a = PathBuf::from("src/a.ts");
-        let src_b = PathBuf::from("src/b.ts");
-        let src_c = PathBuf::from("src/c.ts");
-        let src_d = PathBuf::from("src/d.ts");
-        let test_a = PathBuf::from("tests/a.test.ts");
-        let test_b = PathBuf::from("tests/b.test.ts");
-        let fixture = PathBuf::from("__fixtures__/sample.ts");
-
-        let mut small = vec!["section".to_string(), String::new()];
-        insert_test_src_split(
-            &mut small,
-            &[src_a.clone(), test_a.clone()],
-            Path::new("/project"),
-            PathBuf::as_path,
-        );
-        assert_eq!(small, vec!["section".to_string(), String::new()]);
-
-        let mut mostly_src = vec!["section".to_string(), String::new()];
-        insert_test_src_split(
-            &mut mostly_src,
-            &[src_a.clone(), src_b.clone(), src_c, src_d, test_a.clone()],
-            Path::new("/project"),
-            PathBuf::as_path,
-        );
-        assert_eq!(mostly_src, vec!["section".to_string(), String::new()]);
-
-        let mut all_tests = vec!["section".to_string(), String::new()];
-        insert_test_src_split(
-            &mut all_tests,
-            &[
-                test_a.clone(),
-                test_b.clone(),
-                fixture.clone(),
-                test_a.clone(),
-                test_b.clone(),
-            ],
-            Path::new("/project"),
-            PathBuf::as_path,
-        );
-        assert_eq!(all_tests, vec!["section".to_string(), String::new()]);
-
-        let mut mixed = vec!["section".to_string()];
-        insert_test_src_split(
-            &mut mixed,
-            &[src_a, src_b, test_a, test_b, fixture],
-            Path::new("/project"),
-            PathBuf::as_path,
-        );
-        assert!(plain(&mixed).contains("2 in src, 3 in test files"));
-    }
-
-    #[test]
-    fn insert_test_src_split_ignores_directories_above_the_root() {
-        let root = PathBuf::from("/home/ci/tests/app");
-        let items = [
-            root.join("src/a.ts"),
-            root.join("src/b.ts"),
-            root.join("src/c.ts"),
-            root.join("src/a.test.ts"),
-            root.join("tests/b.ts"),
-        ];
-
-        let mut lines = vec!["section".to_string()];
-        insert_test_src_split(&mut lines, &items, &root, PathBuf::as_path);
-
-        assert!(plain(&lines).contains("3 in src, 2 in test files"));
-    }
-
-    #[test]
-    fn collect_matching_rules_covers_dependency_and_component_health_findings() {
-        // `--group-by owner` puts these findings in an owner group, so the
-        // "matched by" header must name the rule that put them there.
-        let root = PathBuf::from("/project");
-        let resolver = OwnershipResolver::Owner(
-            crate::codeowners::CodeOwners::parse("/packages/app/ @app\n/packages/ui/ @ui\n")
-                .unwrap(),
-        );
-
-        let mut deps = AnalysisResults::default();
-        deps.unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".to_string(),
-                location: fallow_types::results::DependencyLocation::Dependencies,
-                path: root.join("packages/app/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        assert_eq!(
-            collect_matching_rules(&deps, &root, &resolver),
-            vec!["/packages/app/".to_string()]
-        );
-
-        let mut health = AnalysisResults::default();
-        health
-            .thin_wrappers
-            .push(ThinWrapperFinding::with_actions(ThinWrapper {
-                file: root.join("packages/ui/Wrapper.tsx"),
-                line: 3,
-                component: "Wrapper".to_string(),
-                child_component: "Child".to_string(),
-            }));
-        assert_eq!(
-            collect_matching_rules(&health, &root, &resolver),
-            vec!["/packages/ui/".to_string()]
-        );
-    }
-
-    #[test]
-    fn collect_matching_rules_routes_mixed_client_server_barrels() {
-        // A file whose ONLY finding is a mixed-client-server-barrel must still
-        // surface its CODEOWNERS rule in the `--group-by owner` "matched by"
-        // header. Reverting the `mixed_client_server_barrels` loop in
-        // `collect_matching_rules` makes this assertion fail (empty rules),
-        // pinning the fix that was previously missing alongside the sibling
-        // invalid-client-export / misplaced-directive loops.
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .mixed_client_server_barrels
-            .push(MixedClientServerBarrelFinding::with_actions(
-                MixedClientServerBarrel {
-                    path: root.join("src/index.ts"),
-                    client_origin: "./Button".to_string(),
-                    server_origin: "./fetchUser".to_string(),
-                    line: 2,
-                    col: 0,
-                },
-            ));
-        let resolver = OwnershipResolver::Owner(
-            crate::codeowners::CodeOwners::parse("/src/ @frontend\n").unwrap(),
-        );
-        let matched = collect_matching_rules(&results, &root, &resolver);
-        assert!(
-            matched.iter().any(|r| r.contains("src")),
-            "mixed-barrel path must route through the ownership resolver, got: {matched:?}"
-        );
-    }
-
-    #[test]
-    fn unused_file_lines_normalize_backslash_separators() {
-        // A Windows path reaches the renderer with native separators. The human
-        // report is read by people and matched by tooling, so it must show the
-        // same forward-slash form on every platform.
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src\\dead.ts"),
-            }));
-        let rules = RulesConfig::default();
-        let text = super::super::plain(&build_human_lines(&results, &root, &rules, None));
-
-        assert!(
-            text.contains("src/dead.ts"),
-            "unused-file lines must use forward slashes: {text}"
-        );
-        assert!(
-            !text.contains("src\\dead.ts"),
-            "unused-file lines must not leak native separators: {text}"
-        );
-    }
-
-    #[test]
-    fn section_headers_contain_title_and_count() {
-        let root = PathBuf::from("/project");
-        let results = sample_results(&root);
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-
-        assert!(text.contains("Unused files (1)"));
-        assert!(text.contains("Unused exports (1)"));
-        assert!(text.contains("Unused type exports (1)"));
-        assert!(text.contains("Unused dependencies (1)"));
-        assert!(text.contains("Unused devDependencies (1)"));
-        assert!(text.contains("Unused optionalDependencies (1)"));
-        assert!(text.contains("Unused enum members (1)"));
-        assert!(text.contains("Unused class members (1)"));
-        assert!(text.contains("Unresolved imports (1)"));
-        assert!(text.contains("Unlisted dependencies (1)"));
-        assert!(text.contains("Duplicate exports (1)"));
-        assert!(text.contains("Type-only dependencies (consider moving to devDependencies) (1)"));
-        assert!(text.contains("Circular dependencies (1)"));
-    }
-
-    #[test]
-    fn section_header_shows_correct_count_for_multiple_items() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..5 {
-            results
-                .unused_files
-                .push(UnusedFileFinding::with_actions(UnusedFile {
-                    path: root.join(format!("src/dead{i}.ts")),
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Unused files (5)"));
-    }
-
-    #[test]
-    fn boundary_coverage_alone_renders_structure_section() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .boundary_coverage_violations
-            .push(BoundaryCoverageViolationFinding::with_actions(
-                BoundaryCoverageViolation {
-                    path: root.join("src/middleware/error.ts"),
-                    line: 1,
-                    col: 0,
-                },
-            ));
-
-        let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
-        let text = plain(&lines);
-
-        assert!(text.contains("Structure"));
-        assert!(text.contains("Boundary coverage (1)"));
-        assert!(text.contains("src/middleware/error.ts:1"));
-    }
-
-    #[test]
-    fn boundary_violation_through_a_barrel_names_the_barrel() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .boundary_violations
-            .push(BoundaryViolationFinding::with_actions(BoundaryViolation {
-                from_path: root.join("src/ui/Button.ts"),
-                to_path: root.join("src/core/named.ts"),
-                from_zone: "ui".to_string(),
-                to_zone: "core".to_string(),
-                import_specifier: "src/core/named.ts".to_string(),
-                line: 1,
-                col: 9,
-                via_path: Some(root.join("src/shared/index.ts")),
-            }));
-
-        let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
-        let text = plain(&lines);
-
-        assert!(
-            text.contains(
-                "src/ui/Button.ts:1 \u{2192} src/core/named.ts (ui \u{2192} core) via src/shared/index.ts"
-            ),
-            "got: {text}"
-        );
-    }
-
-    #[test]
-    fn boundary_calls_alone_render_structure_section() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .boundary_call_violations
-            .push(BoundaryCallViolationFinding::with_actions(
-                BoundaryCallViolation {
-                    path: root.join("src/domain/policy.ts"),
-                    line: 5,
-                    col: 2,
-                    zone: "domain".to_string(),
-                    callee: "execSync".to_string(),
-                    pattern: "child_process.*".to_string(),
-                },
-            ));
-
-        let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
-        let text = plain(&lines);
-
-        assert!(text.contains("Structure"));
-        assert!(text.contains("Boundary calls (1)"));
-        assert!(text.contains("src/domain/policy.ts:5"));
-        assert!(text.contains("execSync"));
-        assert!(text.contains("child_process.*"));
-        assert!(text.contains("zone 'domain'"));
-        // The rule id is boundary-call-violation but the working token is the
-        // family token; the section must teach the literal token.
-        assert!(text.contains("// fallow-ignore-next-line boundary-violation"));
-    }
-
-    #[test]
-    fn policy_violations_render_policy_section_with_message() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .policy_violations
-            .push(PolicyViolationFinding::with_actions(PolicyViolation {
-                path: root.join("src/app.ts"),
-                line: 7,
-                col: 2,
-                pack: "team-policy".to_string(),
-                rule_id: "no-moment".to_string(),
-                kind: fallow_types::results::PolicyRuleKind::BannedImport,
-                matched: "moment/locale/nl".to_string(),
-                severity: fallow_types::results::PolicyViolationSeverity::Error,
-                message: Some("Use date-fns.".to_string()),
-            }));
-
-        let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
-        let text = plain(&lines);
-
-        assert!(text.contains("Policy"));
-        assert!(text.contains("Policy violations (1)"));
-        assert!(text.contains("src/app.ts:7"));
-        assert!(text.contains("moment/locale/nl"));
-        assert!(text.contains("team-policy/no-moment"));
-        assert!(text.contains("Use date-fns."));
-        assert!(text.contains("fallow-ignore-next-line policy-violation:<pack>/<rule-id>"));
-    }
-
-    #[test]
-    fn unused_files_show_relative_paths() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/components/Button.tsx"),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("src/components/Button.tsx"));
-        assert!(!text.contains("/project/"));
-    }
-
-    #[test]
-    fn unused_files_show_src_test_split_when_mixed() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for path in [
-            "src/dead-a.ts",
-            "src/dead-b.ts",
-            "tests/dead-a.test.ts",
-            "tests/dead-b.test.ts",
-            "__fixtures__/dead-fixture.ts",
-        ] {
-            results
-                .unused_files
-                .push(UnusedFileFinding::with_actions(UnusedFile {
-                    path: root.join(path),
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-
-        assert!(text.contains("2 in src, 3 in test files"));
-    }
-
-    /// The `source-parse-degraded` diagnostic sits at the top of the JSON
-    /// envelope, and the human report never showed it next to the finding it
-    /// distorts. A person reading `src/helper.ts` under a `delete-file`
-    /// heading has to see that the verdict rests on an incomplete parse.
-    #[test]
-    fn a_caveated_finding_carries_a_compact_suffix_in_the_human_report() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        let mut file = UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("src/helper.ts"),
-        });
-        file.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_files.push(file);
-
-        let mut export = UnusedExportFinding::with_actions(UnusedExport {
-            path: root.join("src/lib.ts"),
-            export_name: "needed".to_string(),
-            is_type_only: false,
-            line: 1,
-            col: 13,
-            span_start: 13,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        });
-        export.reachability_caveats = vec![
-            ReachabilityCaveat::IncompleteFileAnalysis,
-            ReachabilityCaveat::IncompleteImportGraph,
-        ];
-        results.unused_exports.push(export);
-
-        let mut dep = UnusedDependencyFinding::with_actions(UnusedDependency {
-            package_name: "lodash".to_string(),
-            location: fallow_types::results::DependencyLocation::Dependencies,
-            path: root.join("package.json"),
-            line: 5,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        });
-        dep.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_dependencies.push(dep);
-
-        // All three member arrays are stamped by the same reachability-free
-        // access walk, so all three lines have to hedge.
-        let member = |parent: &str, name: &str, kind| UnusedMember {
-            path: root.join("src/lib.ts"),
-            parent_name: parent.to_string(),
-            member_name: name.to_string(),
-            kind,
-            line: 7,
-            col: 2,
-        };
-        let mut enum_member =
-            UnusedEnumMemberFinding::with_actions(member("Mode", "Legacy", MemberKind::EnumMember));
-        enum_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_enum_members.push(enum_member);
-
-        let mut class_member = UnusedClassMemberFinding::with_actions(member(
-            "Widget",
-            "render",
-            MemberKind::ClassMethod,
-        ));
-        class_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_class_members.push(class_member);
-
-        let mut store_member = UnusedStoreMemberFinding::with_actions(member(
-            "useCart",
-            "subtotal",
-            MemberKind::StoreMember,
-        ));
-        store_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_store_members.push(store_member);
-
-        let rules = RulesConfig::default();
-        let text = plain(&build_human_lines(&results, &root, &rules, None));
-
-        assert!(
-            text.contains("src/helper.ts (caveat: incomplete import graph)"),
-            "the unused-file line must name the caveat: {text}"
-        );
-        assert!(
-            text.contains(":1 needed (caveat: incomplete file analysis, incomplete import graph)"),
-            "the unused-export line must name both caveats: {text}"
-        );
-        assert!(
-            text.contains("lodash (caveat: incomplete import graph)"),
-            "the dependency line must name the caveat: {text}"
-        );
-        for expected in [
-            "Mode.Legacy (caveat: incomplete import graph)",
-            "Widget.render (caveat: incomplete import graph)",
-            "useCart.subtotal (caveat: incomplete import graph)",
-        ] {
-            assert!(
-                text.contains(expected),
-                "every member line must name the caveat, missing {expected}: {text}"
-            );
-        }
-    }
-
-    /// `--summary` prints category counts with no per-finding lines, so a CI
-    /// job that captures only this output would otherwise lose the caveat the
-    /// full report carries. It is stated once under the totals instead.
-    #[test]
-    fn the_summary_view_states_the_caveat_under_the_totals() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        let mut file = UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("src/helper.ts"),
-        });
-        file.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_files.push(file);
-        let mut dep = UnusedDependencyFinding::with_actions(UnusedDependency {
-            package_name: "lodash".to_string(),
-            location: fallow_types::results::DependencyLocation::Dependencies,
-            path: root.join("package.json"),
-            line: 5,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        });
-        dep.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_dependencies.push(dep);
-
-        assert_eq!(
-            check_summary_caveat_note(&results).as_deref(),
-            Some("(2 of these carry a caveat: incomplete import graph)")
-        );
-    }
-
-    /// The rollup walks every stamped array, and two of them arrived through
-    /// separate merges. Counting a caveated type or enum member once per
-    /// chained iterator made the footnote over-report: on a fixture with one
-    /// caveated entry per array it claimed more than it printed. "N of these"
-    /// is only checkable against the full report while N is the number of
-    /// findings the report prints, so this pins one count per finding, with a
-    /// caveated entry in every array the rollup walks.
-    #[test]
-    fn the_summary_rollup_counts_each_caveated_finding_exactly_once() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        let caveat = vec![ReachabilityCaveat::IncompleteImportGraph];
-
-        let mut file = UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("src/helper.ts"),
-        });
-        file.reachability_caveats.clone_from(&caveat);
-        results.unused_files.push(file);
-
-        let export = |name: &str| UnusedExport {
-            path: root.join("src/lib.ts"),
-            export_name: name.to_string(),
-            is_type_only: false,
-            line: 1,
-            col: 13,
-            span_start: 13,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        };
-
-        let mut unused_export = UnusedExportFinding::with_actions(export("needed"));
-        unused_export.reachability_caveats.clone_from(&caveat);
-        results.unused_exports.push(unused_export);
-
-        let mut unused_type = UnusedTypeFinding::with_actions(export("Shape"));
-        unused_type.reachability_caveats.clone_from(&caveat);
-        results.unused_types.push(unused_type);
-
-        let mut member = UnusedEnumMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/enums.ts"),
-            parent_name: "Color".to_string(),
-            member_name: "Purple".to_string(),
-            kind: MemberKind::EnumMember,
-            line: 5,
-            col: 2,
-        });
-        member.reachability_caveats.clone_from(&caveat);
-        results.unused_enum_members.push(member);
-
-        let mut class_member = UnusedClassMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/widget.ts"),
-            parent_name: "Widget".to_string(),
-            member_name: "render".to_string(),
-            kind: MemberKind::ClassMethod,
-            line: 4,
-            col: 2,
-        });
-        class_member.reachability_caveats.clone_from(&caveat);
-        results.unused_class_members.push(class_member);
-
-        let mut store_member = UnusedStoreMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/cart.ts"),
-            parent_name: "useCart".to_string(),
-            member_name: "subtotal".to_string(),
-            kind: MemberKind::StoreMember,
-            line: 6,
-            col: 2,
-        });
-        store_member.reachability_caveats.clone_from(&caveat);
-        results.unused_store_members.push(store_member);
-
-        let dependency = |name: &str, location| UnusedDependency {
-            package_name: name.to_string(),
-            location,
-            path: root.join("package.json"),
-            line: 5,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        };
-
-        let mut prod = UnusedDependencyFinding::with_actions(dependency(
-            "lodash",
-            fallow_types::results::DependencyLocation::Dependencies,
-        ));
-        prod.reachability_caveats.clone_from(&caveat);
-        results.unused_dependencies.push(prod);
-
-        let mut dev = UnusedDevDependencyFinding::with_actions(dependency(
-            "chalk",
-            fallow_types::results::DependencyLocation::DevDependencies,
-        ));
-        dev.reachability_caveats.clone_from(&caveat);
-        results.unused_dev_dependencies.push(dev);
-
-        let mut optional = UnusedOptionalDependencyFinding::with_actions(dependency(
-            "fsevents",
-            fallow_types::results::DependencyLocation::OptionalDependencies,
-        ));
-        optional.reachability_caveats.clone_from(&caveat);
-        results.unused_optional_dependencies.push(optional);
-
-        assert_eq!(
-            check_summary_caveat_note(&results).as_deref(),
-            Some("(9 of these carry a caveat: incomplete import graph)")
-        );
-
-        // Every finding above carries exactly one caveat, which makes "one per
-        // finding" and "one per caveat token" indistinguishable. A real run
-        // produces both tokens on one finding whenever the finding's own file
-        // is the degraded one, so stamp that shape and hold the same total:
-        // the count is of findings, and a finding with two caveats is still
-        // one line in the report the reader checks it against.
-        results.unused_files[0].reachability_caveats = vec![
-            ReachabilityCaveat::IncompleteFileAnalysis,
-            ReachabilityCaveat::IncompleteImportGraph,
-        ];
-        assert_eq!(
-            check_summary_caveat_note(&results).as_deref(),
-            Some("(9 of these carry a caveat: incomplete file analysis, incomplete import graph)"),
-            "a finding carrying both caveats must still be counted once"
-        );
-    }
-
-    /// Silent on a run that read every file it discovered, so the default
-    /// `--summary` output stays byte-identical.
-    #[test]
-    fn the_summary_view_stays_silent_without_a_caveat() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/helper.ts"),
-            }));
-
-        assert_eq!(check_summary_caveat_note(&results), None);
-    }
-
-    /// A project that parses cleanly must render exactly as before.
-    #[test]
-    fn an_uncaveated_finding_renders_without_a_suffix() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/helper.ts"),
-            }));
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".to_string(),
-                location: fallow_types::results::DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-
-        let rules = RulesConfig::default();
-        let text = plain(&build_human_lines(&results, &root, &rules, None));
-
-        assert!(
-            !text.contains("caveat"),
-            "clean output must not change: {text}"
-        );
-    }
-
-    /// Above the rollup threshold the per-file lines collapse into directory
-    /// counts, so the caveat is stated once for the section instead of being
-    /// silently dropped.
-    #[test]
-    fn the_directory_rollup_states_the_caveat_once() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for index in 0..=DIR_ROLLUP_THRESHOLD {
-            let mut file = UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join(format!("src/dead{index}.ts")),
-            });
-            if index % 2 == 0 {
-                file.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-            }
-            results.unused_files.push(file);
-        }
-        let expected = results
-            .unused_files
-            .iter()
-            .filter(|finding| !finding.reachability_caveats.is_empty())
-            .count();
-
-        let rules = RulesConfig::default();
-        let text = plain(&build_human_lines(&results, &root, &rules, None));
-
-        assert!(
-            text.contains(&format!(
-                "({expected} of these carry a caveat: incomplete import graph)"
-            )),
-            "the rollup must still surface the caveat: {text}"
-        );
-    }
-
-    /// The rollup labels a directory entry with a trailing slash. A file that
-    /// sits directly in the dominant directory has no subdirectory to group
-    /// under, and the split read its second path component regardless, so a
-    /// file name was labelled as though it were a directory: `src/orphan.ts/`.
-    /// It belongs to the dominant directory itself.
-    #[test]
-    fn the_dominant_directory_split_never_labels_a_file_as_a_directory() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for index in 0..DIR_ROLLUP_THRESHOLD {
-            results
-                .unused_files
-                .push(UnusedFileFinding::with_actions(UnusedFile {
-                    path: root.join(format!("src/components/dead{index}.ts")),
-                }));
-        }
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/orphan.ts"),
-            }));
-
-        let rules = RulesConfig::default();
-        let text = plain(&build_human_lines(&results, &root, &rules, None));
-
-        assert!(
-            !text.contains("src/orphan.ts/"),
-            "a file must never be rendered as a directory: {text}"
-        );
-        assert!(
-            text.contains("src/  1 file"),
-            "the loose file counts under the directory it lives in: {text}"
-        );
-    }
-
-    #[test]
-    fn unused_exports_grouped_by_file_with_line_and_name() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/utils.ts"),
-                export_name: "helperFn".to_string(),
-                is_type_only: false,
-                line: 10,
-                col: 4,
-                span_start: 120,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/utils.ts"),
-                export_name: "anotherFn".to_string(),
-                is_type_only: false,
-                line: 25,
-                col: 0,
-                span_start: 300,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-
-        assert!(text.contains("Unused exports (2)"));
-        assert!(text.contains("src/utils.ts"));
-        assert!(text.contains(":10 helperFn"));
-        assert!(text.contains(":25 anotherFn"));
-    }
-
-    #[test]
-    fn re_exports_are_tagged() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/index.ts"),
-                export_name: "reExported".to_string(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: true,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("(re-export)"));
-    }
-
-    #[test]
-    fn non_re_exports_have_no_tag() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/utils.ts"),
-                export_name: "helper".to_string(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(!text.contains("(re-export)"));
-    }
-
-    #[test]
-    fn unused_enum_members_show_parent_dot_member() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: root.join("src/enums.ts"),
-                parent_name: "Color".to_string(),
-                member_name: "Purple".to_string(),
-                kind: MemberKind::EnumMember,
-                line: 5,
-                col: 2,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Color.Purple"));
-        assert!(text.contains(":5"));
-    }
-
-    #[test]
-    fn unused_class_members_show_parent_dot_member() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_class_members
-            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: root.join("src/service.ts"),
-                parent_name: "ApiService".to_string(),
-                member_name: "disconnect".to_string(),
-                kind: MemberKind::ClassMethod,
-                line: 99,
-                col: 4,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("ApiService.disconnect"));
-        assert!(text.contains(":99"));
-    }
-
-    #[test]
-    fn unused_deps_at_root_show_package_name_only() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("lodash"));
-        assert!(!text.contains("(package.json)"));
-    }
-
-    #[test]
-    fn unused_deps_in_workspace_show_workspace_path() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "axios".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("packages/web/package.json"),
-                line: 8,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("axios"));
-        assert!(text.contains("(packages/web/package.json)"));
-    }
-
-    #[test]
-    fn unused_deps_show_cross_workspace_context() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash-es".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("packages/shared/package.json"),
-                line: 8,
-                used_in_workspaces: vec![root.join("packages/consumer")],
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("lodash-es"));
-        assert!(text.contains("packages/shared/package.json; imported in packages/consumer"));
-    }
-
-    #[test]
-    fn unused_root_dep_with_cross_workspace_context_uses_context_label() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash-es".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 8,
-                used_in_workspaces: vec![root.join("packages/consumer")],
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("lodash-es"));
-        assert!(text.contains("(imported in packages/consumer)"));
-        assert!(!text.contains("(package.json; imported in packages/consumer)"));
-    }
-
-    #[test]
-    fn unused_root_dep_names_the_workspaces_that_declare_and_import_it() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 8,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: vec![root.join("packages/app")],
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(
-            text.contains("lodash (package.json; declared and imported in packages/app)"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn unused_dep_with_many_workspaces_holds_80_columns() {
-        let root = PathBuf::from("/project");
-        let manifest = root.join("packages/design-tokens/package.json");
-        let workspaces = vec![
-            root.join("packages/web-application"),
-            root.join("packages/mobile-application"),
-            root.join("packages/documentation-site"),
-        ];
-        let name = "@acme/tokens";
-        let natural: usize = name.chars().count()
-            + DEP_LINE_DECORATION
-            + relative_path(&manifest, &root)
-                .display()
-                .to_string()
-                .chars()
-                .count()
-            + IMPORTED_IN.chars().count()
-            + workspaces
-                .iter()
-                .map(|path| {
-                    relative_path(path, &root)
-                        .display()
-                        .to_string()
-                        .chars()
-                        .count()
-                        + 2
-                })
-                .sum::<usize>();
-        // Unelided, this line runs well past the ceiling it has to hold.
-        // The bound is a literal: written as DEP_LINE_WIDTH + 30 it would
-        // travel with the constant under test and guard nothing.
-        assert!(natural > 110, "{natural}");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: name.to_string(),
-                location: DependencyLocation::Dependencies,
-                path: manifest,
-                line: 8,
-                used_in_workspaces: workspaces,
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        let rendered = text
-            .lines()
-            .find(|line| line.contains(name))
-            .expect("dependency line rendered");
-        // Eighty columns is the contract with the terminal, not a restatement
-        // of DEP_LINE_WIDTH, so it is asserted as a literal. The fixture is
-        // sized to land on the ceiling exactly, which is what makes widening
-        // the constant fail here instead of passing while the output overruns.
-        assert_eq!(rendered.chars().count(), 80, "{rendered}");
-        // The declaring package survives the elision, and the workspaces the
-        // clause could not seat are disclosed rather than dropped.
-        assert!(rendered.contains("design-tokens/package.json"));
-        assert!(rendered.contains("imported in"));
-        assert!(rendered.contains("+2 more"));
-    }
-
-    #[test]
-    fn a_caveated_dep_line_keeps_its_caveat_inside_80_columns() {
-        let root = PathBuf::from("/project");
-        let name = "react-native-gzip";
-        let mut dep = UnusedDependencyFinding::with_actions(UnusedDependency {
-            package_name: name.to_string(),
-            location: DependencyLocation::Dependencies,
-            path: root.join("packages/mobile-application/package.json"),
-            line: 8,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        });
-        dep.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        let mut results = AnalysisResults::default();
-        results.unused_dependencies.push(dep);
-        let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
-        let text = plain(&lines);
-        let rendered = text
-            .lines()
-            .find(|line| line.contains(name))
-            .expect("dependency line rendered");
-        // The caveat is appended after the label, so the label budget has to
-        // leave room for it. Unreserved, this line renders at 95 columns.
-        assert!(
-            rendered.chars().count() <= 80,
-            "{} columns: {rendered}",
-            rendered.chars().count()
-        );
-        assert!(
-            rendered.ends_with("(caveat: incomplete import graph)"),
-            "the caveat is never cut: {rendered}"
-        );
-        assert!(
-            rendered.contains("package.json"),
-            "the manifest still renders: {rendered}"
-        );
-    }
-
-    #[test]
-    fn dep_label_caps_the_workspace_list_and_keeps_whole_paths() {
-        let label = dep_label(
-            "packages/tsc/package.json",
-            WorkspaceClause::ImportedIn,
-            &[
-                "packages/bench".to_string(),
-                "packages/treeshake".to_string(),
-            ],
-            DEP_LINE_WIDTH - "valibot".len() - DEP_LINE_DECORATION,
-        )
-        .expect("label rendered");
-        assert_eq!(
-            label,
-            "packages/tsc/package.json; imported in packages/bench +1 more"
-        );
-    }
-
-    #[test]
-    fn dep_label_elides_a_deep_manifest_on_segment_boundaries() {
-        let label = dep_label(
-            "packages/platform/internal/tooling/generators/package.json",
-            WorkspaceClause::ImportedIn,
-            &[],
-            40,
-        )
-        .expect("label rendered");
-        assert!(label.chars().count() <= 40, "{label}");
-        assert_eq!(label, ".../tooling/generators/package.json");
-    }
-
-    #[test]
-    fn dep_label_drops_the_clause_that_would_erode_the_manifest_path() {
-        let label = dep_label(
-            "packages/platform/design-system/package.json",
-            WorkspaceClause::ImportedIn,
-            &["packages/platform/web-application".to_string()],
-            DEP_LINE_WIDTH - "@internal/design-system-tokens".len() - DEP_LINE_DECORATION,
-        )
-        .expect("label rendered");
-        // Seating the clause would leave `.../package.json`, which names no
-        // package, so the path takes the label instead.
-        assert_eq!(label, "packages/platform/design-system/package.json");
-    }
-
-    #[test]
-    fn root_dep_label_without_room_for_the_declaring_workspaces_stays_bare() {
-        let workspaces = ["packages/app".to_string()];
-        // The root manifest alone says nothing, so it renders only with the
-        // clause that it introduces.
-        assert_eq!(
-            dep_label(
-                ROOT_MANIFEST,
-                WorkspaceClause::DeclaredAndImportedIn,
-                &workspaces,
-                31
-            ),
-            None
-        );
-        assert_eq!(
-            dep_label(
-                ROOT_MANIFEST,
-                WorkspaceClause::DeclaredAndImportedIn,
-                &workspaces,
-                60
-            )
-            .as_deref(),
-            Some("package.json; declared and imported in packages/app")
-        );
-    }
-
-    #[test]
-    fn dep_label_is_dropped_when_the_package_name_consumes_the_line() {
-        let manifest = "packages/platform/design-system/package.json";
-        let workspaces = ["packages/platform/web-application".to_string()];
-        // Sixteen columns is the width of a manifest elided to its file name,
-        // the narrowest label that still names something. Both budgets are
-        // literals: as MIN_LABEL_WIDTH +/- 1 they would follow the constant
-        // and leave the boundary it exists to express unpinned.
-        assert_eq!(
-            dep_label(manifest, WorkspaceClause::ImportedIn, &workspaces, 15),
-            None
-        );
-        assert_eq!(
-            dep_label(manifest, WorkspaceClause::ImportedIn, &workspaces, 16).as_deref(),
-            Some(".../package.json")
-        );
-    }
-
-    #[test]
-    fn summarize_workspaces_reserves_room_for_the_more_suffix() {
-        let workspaces: Vec<String> = ["a/bb", "c/ddddddddddd", "e/ff", "g/hh", "i/jj"]
-            .iter()
-            .map(|path| (*path).to_string())
-            .collect();
-        let list = summarize_workspaces(&workspaces, 30);
-        // Seating a third path leaves no room for the `+N more` that the two
-        // it displaces still need, so the loop stops one earlier and every
-        // path it did seat renders whole. Drop the reservation and the joined
-        // list overruns, gets elided from the left, and silently loses entries
-        // the count is still promising are shown.
-        assert_eq!(list, "a/bb, c/ddddddddddd +3 more");
-        assert!(list.chars().count() <= 30, "{list}");
-    }
-
-    #[test]
-    fn summarize_workspaces_elides_a_single_overlong_path() {
-        let list = summarize_workspaces(
-            &["packages/platform/internal/generators".to_string()],
-            MIN_WORKSPACE_LIST_WIDTH,
-        );
-        assert!(list.chars().count() <= MIN_WORKSPACE_LIST_WIDTH, "{list}");
-        assert_eq!(list, ".../generators");
-    }
-
-    #[test]
-    fn unresolved_imports_show_specifier_and_line() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: root.join("src/app.ts"),
-                specifier: "@org/missing-pkg".to_string(),
-                line: 7,
-                col: 0,
-                specifier_col: 0,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("src/app.ts"));
-        assert!(text.contains(":7"));
-        assert!(text.contains("@org/missing-pkg"));
-    }
-
-    fn make_dup(name: &str, paths: &[&str]) -> DuplicateExportFinding {
-        DuplicateExportFinding::with_actions(DuplicateExport {
-            export_name: name.to_string(),
-            locations: paths
-                .iter()
-                .map(|p| DuplicateLocation {
-                    path: PathBuf::from(p),
-                    line: 1,
-                    col: 0,
-                })
-                .collect(),
-        })
-    }
-
-    #[test]
-    fn is_namespace_barrel_location_matches_documented_extensions() {
-        assert!(is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.ts"
-        )));
-        assert!(is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.tsx"
-        )));
-        assert!(is_namespace_barrel_location(Path::new("src/x/index.mjs")));
-        assert!(is_namespace_barrel_location(Path::new("src/x/index.cjs")));
-        assert!(is_namespace_barrel_location(Path::new("src/x/index.jsx")));
-        assert!(is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.TS"
-        )));
-        assert!(is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.Tsx"
-        )));
-    }
-
-    #[test]
-    fn is_namespace_barrel_location_rejects_non_index_files() {
-        assert!(!is_namespace_barrel_location(Path::new(
-            "components/ui/button/Button.ts"
-        )));
-        assert!(!is_namespace_barrel_location(Path::new(
-            "components/ui/button/Index.ts"
-        )));
-        assert!(!is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.svelte"
-        )));
-        assert!(!is_namespace_barrel_location(Path::new(
-            "components/ui/button/index.vue"
-        )));
-        assert!(!is_namespace_barrel_location(Path::new(
-            "components/ui/button/index"
-        )));
-    }
-
-    #[test]
-    fn namespace_barrel_hint_fires_when_4_of_5_findings_match() {
-        let items = vec![
-            make_dup(
-                "Root",
-                &["packages/ui/a/index.ts", "packages/ui/b/index.ts"],
-            ),
-            make_dup(
-                "Content",
-                &["packages/ui/c/index.ts", "packages/ui/d/index.ts"],
-            ),
-            make_dup(
-                "Trigger",
-                &["packages/ui/e/index.ts", "packages/ui/f/index.ts"],
-            ),
-            make_dup(
-                "Item",
-                &["packages/ui/g/index.ts", "packages/ui/h/index.ts"],
-            ),
-            make_dup("Config", &["src/config.ts", "src/types.ts"]),
-        ];
-        assert!(should_show_namespace_barrel_hint(&items));
-    }
-
-    #[test]
-    fn namespace_barrel_hint_does_not_fire_when_2_of_5_findings_match() {
-        let items = vec![
-            make_dup(
-                "Root",
-                &["packages/ui/a/index.ts", "packages/ui/b/index.ts"],
-            ),
-            make_dup("Content", &["packages/ui/c/index.ts", "src/types.ts"]),
-            make_dup("Trigger", &["src/a.ts", "src/b.ts"]),
-            make_dup("Item", &["src/c.ts", "src/d.ts"]),
-            make_dup("Config", &["src/config.ts", "src/types.ts"]),
-        ];
-        assert!(!should_show_namespace_barrel_hint(&items));
-    }
-
-    #[test]
-    fn namespace_barrel_hint_does_not_fire_below_findings_floor() {
-        let items = vec![
-            make_dup(
-                "Root",
-                &["packages/ui/a/index.ts", "packages/ui/b/index.ts"],
-            ),
-            make_dup(
-                "Content",
-                &["packages/ui/c/index.ts", "packages/ui/d/index.ts"],
-            ),
-        ];
-        assert!(!should_show_namespace_barrel_hint(&items));
-    }
-
-    #[test]
-    fn namespace_barrel_hint_fires_when_47_of_47_findings_match() {
-        let items: Vec<DuplicateExportFinding> = (0..47)
-            .map(|i| {
-                let path_a = format!("packages/ui/dir_{i}/index.ts");
-                let path_b = format!("packages/ui/other_{i}/index.tsx");
-                make_dup(&format!("Sym{i}"), &[path_a.as_str(), path_b.as_str()])
-            })
-            .collect();
-        assert!(should_show_namespace_barrel_hint(&items));
-    }
-
-    #[test]
-    fn namespace_barrel_hint_skips_single_location_findings_when_computing_ratio() {
-        let items = vec![
-            make_dup(
-                "Root",
-                &["packages/ui/a/index.ts", "packages/ui/b/index.ts"],
-            ),
-            make_dup(
-                "Content",
-                &["packages/ui/c/index.ts", "packages/ui/d/index.ts"],
-            ),
-            make_dup(
-                "Trigger",
-                &["packages/ui/e/index.ts", "packages/ui/f/index.ts"],
-            ),
-            make_dup("Lonely", &["src/lonely.ts"]),
-        ];
-        assert!(should_show_namespace_barrel_hint(&items));
-    }
-
-    #[test]
-    fn duplicate_exports_section_emits_hint_when_gate_passes() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..4 {
-            results.duplicate_exports.push(make_dup(
-                &format!("Sym{i}"),
-                &[
-                    &format!("/project/packages/ui/dir_{i}/index.ts"),
-                    &format!("/project/packages/ui/other_{i}/index.tsx"),
-                ],
-            ));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(
-            text.contains("namespace-barrel"),
-            "expected hint substring in output: {text}"
-        );
-    }
-
-    #[test]
-    fn duplicate_exports_section_omits_hint_when_gate_fails() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results.duplicate_exports.push(make_dup(
-            "Sym",
-            &[
-                "/project/packages/ui/a/index.ts",
-                "/project/packages/ui/b/index.ts",
-            ],
-        ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(
-            !text.contains("namespace-barrel"),
-            "hint must not fire below the 3-finding floor: {text}"
-        );
-    }
-
-    #[test]
-    fn duplicate_exports_show_name_and_locations() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "Config".to_string(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: root.join("src/config.ts"),
-                        line: 15,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: root.join("src/types.ts"),
-                        line: 30,
-                        col: 0,
-                    },
-                ],
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Config"));
-        assert!(text.contains("src/config.ts"));
-        assert!(text.contains("types.ts"));
-    }
-
-    #[test]
-    fn circular_dependencies_show_cycle_with_arrow_and_repeat() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        root.join("src/a.ts"),
-                        root.join("src/b.ts"),
-                        root.join("src/c.ts"),
-                    ],
-                    length: 3,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("a.ts"));
-        assert!(text.contains("b.ts"));
-        assert!(text.contains("c.ts"));
-        assert!(text.contains("\u{2192}"));
-    }
-
-    #[test]
-    fn package_cycle_in_a_truncated_group_shows_a_note() {
-        let root = PathBuf::from("/project");
-        let hop = |from: &str, to: &str, file: &str| PackageCycleEdge {
-            from_package: from.to_string(),
-            to_package: to.to_string(),
-            path: root.join(file),
-            target_path: root.join(file),
-            line: 1,
-            col: 0,
-            type_only: false,
-        };
-        let cycle = |group_truncated: bool| {
-            PackageCycleFinding::with_actions(PackageCycle {
-                packages: vec!["a".to_string(), "b".to_string()],
-                package_roots: vec![root.join("packages/a"), root.join("packages/b")],
-                length: 2,
-                edges: vec![
-                    hop("a", "b", "packages/a/x.ts"),
-                    hop("b", "a", "packages/b/y.ts"),
-                ],
-                group_truncated,
-            })
-        };
-        let mut results = AnalysisResults::default();
-        results.package_cycles.push(cycle(true));
-        results.package_cycles.push(cycle(false));
-        let rules = RulesConfig::default();
-        let text = plain(&build_human_lines(&results, &root, &rules, None));
-        assert_eq!(
-            text.matches("(this package group has more cycles than listed)")
-                .count(),
-            1,
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn empty_sections_are_omitted() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/dead.ts"),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Unused files (1)"));
-        assert!(!text.contains("Unused exports"));
-        assert!(!text.contains("Unused dependencies"));
-        assert!(!text.contains("Unresolved imports"));
-    }
-
-    #[test]
-    fn section_header_uses_bullet_indicator() {
-        let header = build_section_header("Test section", 3, Level::Error);
-        let text = strip_ansi(&header);
-        assert!(text.contains("\u{25cf}"));
-        assert!(text.contains("Test section (3)"));
-    }
-
-    #[test]
-    fn section_header_formats_for_all_levels() {
-        for level in [Level::Error, Level::Warn, Level::Info] {
-            let header = build_section_header("Items", 7, level);
-            let text = strip_ansi(&header);
-            assert!(
-                text.contains("Items (7)"),
-                "Missing title for level {level:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn grouped_exports_from_different_files_sorted_by_path() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/z-file.ts"),
-                export_name: "zExport".to_string(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: root.join("src/a-file.ts"),
-                export_name: "aExport".to_string(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        let a_pos = text.find("src/a-file.ts").unwrap();
-        let z_pos = text.find("src/z-file.ts").unwrap();
-        assert!(a_pos < z_pos, "Files should be sorted alphabetically");
-    }
-
-    #[test]
-    fn grouped_items_from_same_file_share_one_file_header() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..3_u32 {
-            results
-                .unused_exports
-                .push(UnusedExportFinding::with_actions(UnusedExport {
-                    path: root.join("src/utils.ts"),
-                    export_name: format!("fn{i}"),
-                    is_type_only: false,
-                    line: i + 1,
-                    col: 0,
-                    span_start: 0,
-                    is_re_export: false,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        let count = text.matches("src/utils.ts").count();
-        assert_eq!(count, 1, "File header should appear once, found {count}");
-    }
-
-    #[test]
-    fn off_severity_still_shows_section_when_items_present() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/dead.ts"),
-            }));
-        let rules = RulesConfig {
-            unused_files: Severity::Off,
-            ..RulesConfig::default()
-        };
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Unused files (1)"));
-    }
-
-    #[test]
-    fn deeply_nested_paths_display_correctly() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("packages/ui/src/components/forms/inputs/TextInput.tsx"),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("packages/ui/src/components/forms/inputs/TextInput.tsx"));
-    }
-
-    #[test]
-    fn all_issue_types_produce_output_lines() {
-        let root = PathBuf::from("/project");
-        let results = sample_results(&root);
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Unused files (1)"));
-        assert!(text.contains("Unused exports (1)"));
-        assert!(text.contains("Unused type exports (1)"));
-        assert!(text.contains("Unused dependencies (1)"));
-        assert!(text.contains("Unused devDependencies (1)"));
-        assert!(text.contains("Unused optionalDependencies (1)"));
-        assert!(text.contains("Unused enum members (1)"));
-        assert!(text.contains("Unused class members (1)"));
-        assert!(text.contains("Unresolved imports (1)"));
-        assert!(text.contains("Unlisted dependencies (1)"));
-        assert!(text.contains("Duplicate exports (1)"));
-        assert!(text.contains("Type-only dependencies (consider moving to devDependencies) (1)"));
-        assert!(text.contains(
-            "Test-only production dependencies (consider moving to devDependencies) (1)"
-        ));
-        assert!(text.contains("Circular dependencies (1)"));
-    }
-
-    #[test]
-    fn each_section_ends_with_empty_line_separator() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/a.ts"),
-            }));
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "pkg".to_string(),
-                location: DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 1,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let empty_count = lines.iter().filter(|l| l.is_empty()).count();
-        assert_eq!(
-            empty_count, 4,
-            "Expected 4 empty separators (2 category headers + 2 sections), got {empty_count}"
-        );
-    }
-
-    #[test]
-    fn type_only_deps_section_title_includes_suggestion() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "zod".to_string(),
-                    path: root.join("package.json"),
-                    line: 8,
-                },
-            ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("Type-only dependencies (consider moving to devDependencies)"));
-    }
-
-    #[test]
-    fn warn_severity_produces_header_with_bullet() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "zod".to_string(),
-                    path: root.join("package.json"),
-                    line: 8,
-                },
-            ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("\u{25cf}"));
-        assert!(text.contains("Type-only dependencies"));
-    }
-
-    #[test]
-    fn unlisted_deps_show_package_name() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "@scope/unknown-pkg".to_string(),
-                    imported_from: vec![],
-                },
-            ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("@scope/unknown-pkg"));
-    }
-
-    #[test]
-    fn circular_deps_grouped_by_hub() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![root.join("src/hub.ts"), root.join("src/a.ts")],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![root.join("src/hub.ts"), root.join("src/b.ts")],
-                    length: 2,
-                    line: 5,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("(2 cycles)"));
-        assert_eq!(text.matches("hub.ts").count(), 3); // header + 2 chain endings
-    }
-
-    #[test]
-    fn summary_footer_uses_short_labels() {
-        let root = PathBuf::from("/project");
-        let results = sample_results(&root);
-        let footer = build_summary_footer(&results, 0, 0);
-        assert!(footer.contains("1 file"));
-        assert!(footer.contains("1 export"));
-        assert!(footer.contains("1 circular"));
-        assert!(!footer.contains("unused file"));
-    }
-
-    #[test]
-    fn summary_footer_counts_misconfigured_dependency_overrides() {
-        let mut results = AnalysisResults::default();
-        results.misconfigured_dependency_overrides.push(
-            MisconfiguredDependencyOverrideFinding::with_actions(MisconfiguredDependencyOverride {
-                raw_key: "bad>".to_string(),
-                target_package: None,
-                raw_value: "^1".to_string(),
-                reason: DependencyOverrideMisconfigReason::UnparsableKey,
-                source: DependencyOverrideSource::PnpmPackageJson,
-                path: PathBuf::from("/project/package.json"),
-                line: 3,
-            }),
-        );
-        assert!(
-            build_summary_footer(&results, 0, 0).contains("1 misconfigured dependency override")
-        );
-    }
-
-    #[test]
-    fn summary_footer_singularizes_pre_pluralized_labels_for_count_1() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results.unused_enum_members.push(
-            fallow_types::output_dead_code::UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: root.join("src/types.ts"),
-                parent_name: "Status".to_string(),
-                member_name: "Unused".to_string(),
-                line: 10,
-                col: 0,
-                kind: MemberKind::EnumMember,
-            }),
-        );
-        results.unused_class_members.push(
-            fallow_types::output_dead_code::UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: root.join("src/foo.ts"),
-                parent_name: "Foo".to_string(),
-                member_name: "bar".to_string(),
-                line: 5,
-                col: 0,
-                kind: MemberKind::ClassMethod,
-            }),
-        );
-        let footer = build_summary_footer(&results, 0, 0);
-        assert!(
-            footer.contains("1 enum member"),
-            "Expected '1 enum member' but got: {footer}"
-        );
-        assert!(
-            !footer.contains("1 enum members"),
-            "Should not contain '1 enum members': {footer}"
-        );
-        assert!(
-            footer.contains("1 class member"),
-            "Expected '1 class member' but got: {footer}"
-        );
-        assert!(
-            !footer.contains("1 class members"),
-            "Should not contain '1 class members': {footer}"
-        );
-    }
-
-    fn push_dev_dependency_in_production(results: &mut AnalysisResults, package_name: &str) {
-        results.dev_dependencies_in_production.push(
-            fallow_types::output_dead_code::DevDependencyInProductionFinding::with_actions(
-                DevDependencyInProduction {
-                    package_name: package_name.to_string(),
-                    path: PathBuf::from("/project/package.json"),
-                    line: 5,
-                },
-            ),
-        );
-    }
-
-    #[test]
-    fn summary_footer_pluralizes_noun_before_trailing_qualifier() {
-        let mut results = AnalysisResults::default();
-        push_dev_dependency_in_production(&mut results, "vitest");
-        assert_eq!(
-            build_summary_footer(&results, 0, 0),
-            "1 dev dependency in production"
-        );
-
-        push_dev_dependency_in_production(&mut results, "tinyspy");
-        assert_eq!(
-            build_summary_footer(&results, 0, 0),
-            "2 dev dependencies in production"
-        );
-    }
-
-    #[test]
-    fn section_footer_contains_docs_link() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/dead.ts"),
-            }));
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("fallow.tools/docs/explanations/dead-code/"));
-        assert!(text.contains("Files not reachable from any entry point"));
-    }
-
-    #[test]
-    fn flat_section_truncates_at_max() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..15 {
-            results
-                .unused_files
-                .push(UnusedFileFinding::with_actions(UnusedFile {
-                    path: root.join(format!("src/dead{i}.ts")),
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("... and 5 more"));
-    }
-
-    #[test]
-    fn grouped_section_truncates_files() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..15 {
-            results
-                .unused_exports
-                .push(UnusedExportFinding::with_actions(UnusedExport {
-                    path: root.join(format!("src/file{i:02}.ts")),
-                    export_name: format!("fn{i}"),
-                    is_type_only: false,
-                    line: 1,
-                    col: 0,
-                    span_start: 0,
-                    is_re_export: false,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, None);
-        let text = plain(&lines);
-        assert!(text.contains("... and 5 more in 5 files"));
-    }
-
-    #[test]
-    fn top_flag_limits_unused_files_shown() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        for i in 0..5 {
-            results
-                .unused_files
-                .push(UnusedFileFinding::with_actions(UnusedFile {
-                    path: root.join(format!("src/dead{i}.ts")),
-                }));
-        }
-        let rules = RulesConfig::default();
-        let lines = build_human_lines(&results, &root, &rules, Some(2));
-        let text = plain(&lines);
-
-        assert!(text.contains("Unused files (5)"));
-
-        let file_lines: Vec<&str> = text
-            .lines()
-            .filter(|l| l.contains("src/dead") && l.contains(".ts"))
-            .collect();
-        assert_eq!(
-            file_lines.len(),
-            2,
-            "Expected 2 file lines with top=2, got {}: {file_lines:?}",
-            file_lines.len()
-        );
-
-        assert!(
-            text.contains("... and 3 more"),
-            "Expected truncation hint, got:\n{text}"
-        );
-    }
-
-    fn architecture_sample(root: &Path) -> AnalysisResults {
-        let mut results = sample_results(root);
-        results
-            .policy_violations
-            .push(PolicyViolationFinding::with_actions(PolicyViolation {
-                path: root.join("src/app.ts"),
-                line: 7,
-                col: 2,
-                pack: "team-policy".to_string(),
-                rule_id: "no-moment".to_string(),
-                kind: fallow_types::results::PolicyRuleKind::BannedImport,
-                matched: "moment".to_string(),
-                severity: fallow_types::results::PolicyViolationSeverity::Warn,
-                message: None,
-            }));
-        results
-    }
-
-    fn layout_lines(
-        results: &AnalysisResults,
-        root: &Path,
-        layout: ArchitectureLayout,
-    ) -> Vec<String> {
-        build_layout_lines(&LayoutLinesInput {
-            results,
-            root,
-            rules: &RulesConfig::default(),
-            top: None,
-            explain: false,
-            layout,
-        })
-    }
-
-    #[test]
-    fn embedded_layout_is_the_classic_dead_code_report() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let lines = layout_lines(&results, &root, ArchitectureLayout::Embedded);
-        assert_eq!(
-            lines,
-            build_human_lines(&results, &root, &RulesConfig::default(), None)
-        );
-        let text = plain(&lines);
-        assert!(text.contains("Structure"));
-        assert!(!text.contains("\u{2500}\u{2500} Architecture"));
-        assert!(text.contains("Circular dependencies (1)"));
-        assert!(text.contains("Policy violations (1)"));
-    }
-
-    #[test]
-    fn split_layout_moves_architecture_findings_and_keeps_component_findings() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let text = plain(&layout_lines(&results, &root, ArchitectureLayout::Split));
-        let heading = text
-            .find("\u{2500}\u{2500} Architecture ")
-            .unwrap_or_else(|| panic!("architecture category: {text}"));
-        let (dead_code, architecture) = text.split_at(heading);
-
-        assert!(dead_code.contains("Duplicate exports"));
-        assert!(dead_code.contains("Unrendered components"));
-        assert!(!dead_code.contains("Circular dependencies"));
-        assert!(!dead_code.contains("Boundary violations"));
-        assert!(!dead_code.contains("Policy violations"));
-
-        assert!(architecture.contains("Circular dependencies (1)"));
-        assert!(architecture.contains("Boundary violations (1)"));
-        assert!(architecture.contains("Policy violations (1)"));
-        assert_eq!(
-            text.matches("\u{2500}\u{2500} Architecture").count(),
-            1,
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn split_layout_equals_the_grouped_layout() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let rules = RulesConfig::default();
-        assert_eq!(
-            layout_lines(&results, &root, ArchitectureLayout::Split),
-            grouped_lines(&results, &root, &rules, false, ArchitectureLayout::Split)
-        );
-    }
-
-    #[test]
-    fn only_layout_prints_one_architecture_category() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        let sample = architecture_sample(&root);
-        results.circular_dependencies = sample.circular_dependencies;
-        results.boundary_violations = sample.boundary_violations;
-        results.policy_violations = sample.policy_violations;
-
-        let text = plain(&layout_lines(&results, &root, ArchitectureLayout::Only));
-        assert!(text.starts_with("\u{2500}\u{2500} Architecture "), "{text}");
-        assert!(!text.contains("Structure"));
-        assert!(!text.contains("\u{2500}\u{2500} Policy"));
-        assert!(text.contains("Circular dependencies (1)"));
-        assert!(text.contains("Policy violations (1)"));
-    }
-
-    #[test]
-    fn split_layout_without_architecture_findings_has_no_architecture_lines() {
-        let root = PathBuf::from("/project");
-        let mut results = sample_results(&root);
-        results.circular_dependencies.clear();
-        results.boundary_violations.clear();
-        assert_eq!(
-            layout_lines(&results, &root, ArchitectureLayout::Split),
-            build_human_lines(&results, &root, &RulesConfig::default(), None)
-        );
-    }
-
-    #[test]
-    fn split_summary_moves_the_architecture_rows() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let (dead_code, architecture) = split_summary_categories(&results, &RulesConfig::default());
-        let names = |rows: &[(&str, usize, Level)]| -> Vec<String> {
-            rows.iter()
-                .map(|(name, _, _)| (*name).to_string())
-                .collect()
-        };
-        assert_eq!(
-            names(&architecture),
-            ARCHITECTURE_SUMMARY_ROWS.map(String::from)
-        );
-        assert!(names(&dead_code).contains(&"Duplicate exports".to_string()));
-        assert_eq!(
-            dead_code.len() + architecture.len(),
-            check_summary_categories(&results, &RulesConfig::default()).len()
-        );
-    }
-
-    #[test]
-    fn grouped_split_lines_use_one_architecture_category() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let rules = RulesConfig::default();
-        let text = plain(&grouped_lines(
-            &results,
-            &root,
-            &rules,
-            false,
-            ArchitectureLayout::Split,
-        ));
-        assert!(text.contains("\u{2500}\u{2500} Architecture "), "{text}");
-        assert_eq!(text.matches("Policy violations").count(), 1, "{text}");
-        let unused = text.find("Duplicate exports").expect("dead-code lines");
-        let architecture = text.find("\u{2500}\u{2500} Architecture ").expect("arch");
-        assert!(unused < architecture, "{text}");
-        assert_eq!(
-            grouped_lines(&results, &root, &rules, false, ArchitectureLayout::Embedded),
-            build_human_lines(&results, &root, &rules, None)
-        );
-    }
-
-    #[test]
-    fn summary_counts_policy_violations() {
-        let root = PathBuf::from("/project");
-        let results = architecture_sample(&root);
-        let categories = check_summary_categories(&results, &RulesConfig::default());
-        assert!(
-            categories
-                .iter()
-                .any(|(name, count, _)| *name == "Policy violations" && *count == 1)
-        );
-    }
-}
+#[path = "check_tests.rs"]
+mod tests;

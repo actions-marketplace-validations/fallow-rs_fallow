@@ -20,7 +20,7 @@ use super::{
     analyze_commands_with_context,
 };
 
-fn scripts_map(scripts: &[(&str, &str)]) -> HashMap<String, String> {
+pub(super) fn scripts_map(scripts: &[(&str, &str)]) -> HashMap<String, String> {
     scripts
         .iter()
         .map(|(name, body)| ((*name).to_string(), (*body).to_string()))
@@ -183,7 +183,9 @@ fn a_task_runner_forwards_no_entry() {
 /// selects a workspace or a directory runs the script in another location,
 /// so no file becomes an entry of the calling package.
 fn assert_npm_consumes_values(group: &[&str]) {
-    let scripts = [("gen", "node scripts/gen.js")];
+    // `mocha` runs every forwarded file, so a flag value that npm forwards
+    // would become an entry.
+    let scripts = [("gen", "mocha scripts/gen.js")];
     for flag in group {
         for command in [
             format!("npm run gen {flag} cfg/value.ts src/a.ts"),
@@ -231,32 +233,8 @@ fn npm_publish_flags_take_a_value() {
 }
 
 #[test]
-fn npm_flags_named_in_the_issue_take_a_value() {
-    let scripts = [("gen", "node scripts/gen.js")];
-    for flag in [
-        "--tag",
-        "--scope",
-        "--otp",
-        "--before",
-        "--node-options",
-        "--include",
-        "--omit",
-        "--registry",
-        "--userconfig",
-    ] {
-        let command = format!("npm run gen {flag} cfg/value.ts src/a.ts");
-        let result = analyze(&command, &scripts, &[]);
-        assert_eq!(
-            result.entry_files,
-            vec!["scripts/gen.js", "src/a.ts"],
-            "`{command}`"
-        );
-    }
-}
-
-#[test]
 fn a_declared_script_named_after_a_linter_keeps_its_targets() {
-    let scripts = [("eslint", "node tools/check.js")];
+    let scripts = [("eslint", "mocha tools/check.js")];
     for command in [
         "yarn eslint src/a.ts",
         "yarn run eslint src/a.ts",
@@ -477,6 +455,29 @@ fn a_runner_in_every_workspace_package_resolves_its_file_in_each_package() {
             vec!["packages/api/scripts/a.ts", "packages/web/scripts/a.ts"],
             "`{command}`"
         );
+    }
+}
+
+#[test]
+fn lerna_exec_resolves_its_file_in_each_selected_package() {
+    const API: &str = "packages/api/scripts/a.ts";
+    const WEB: &str = "packages/web/scripts/a.ts";
+    let cases: &[(&str, &[&str])] = &[
+        ("", &[API, WEB]),
+        ("--parallel --concurrency 2", &[API, WEB]),
+        ("--since main", &[API, WEB]),
+        ("--scope web", &[WEB]),
+        ("--scope='@acme/*'", &[API]),
+        ("--scope '*'", &[WEB]),
+        ("--scope web --scope @acme/api", &[API, WEB]),
+        ("--scope '!web'", &[API]),
+        ("--ignore web", &[API]),
+        ("--ignore='@acme/*'", &[WEB]),
+        ("--scope web --include-dependencies", &[API, WEB]),
+    ];
+    for (options, expected) in cases {
+        let command = format!("lerna exec {options} -- node scripts/a.ts");
+        assert_eq!(sorted_entries(&command, ""), *expected, "`{command}`");
     }
 }
 
@@ -789,4 +790,173 @@ fn npm_include_workspace_root_adds_the_root_to_a_workspace_selection() {
         vec!["scripts/a.ts"],
         "the flag without a workspace selection runs in the calling package"
     );
+}
+
+#[test]
+fn yarn_run_flags_keep_the_jest_config_of_the_binary() {
+    for command in [
+        "run -T jest --config ./jest.config.front.js",
+        "run --top-level jest --config ./jest.config.front.js",
+        "run -B jest --config ./jest.config.front.js",
+        "yarn run -T jest --config ./jest.config.front.js",
+        "yarn run --binaries-only jest --config ./jest.config.front.js",
+        "yarn run --inspect jest --config ./jest.config.front.js",
+        "yarn run --require ./hook.js jest --config ./jest.config.front.js",
+    ] {
+        let result = analyze(command, &[], &["jest"]);
+        let pairs: Vec<(&str, &str)> = result
+            .binary_config_files
+            .iter()
+            .map(|file| (file.binary.as_str(), file.path.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("jest", "./jest.config.front.js")],
+            "`{command}`"
+        );
+        assert!(
+            result.used_packages.contains("jest"),
+            "`{command}` did not credit jest: {:?}",
+            result.used_packages
+        );
+    }
+}
+
+#[test]
+fn bare_yarn_run_of_a_declared_script_follows_the_script() {
+    let scripts = [("check", "eslint src/a.ts")];
+    let result = analyze("run check", &scripts, &["eslint"]);
+    assert!(
+        result.used_packages.is_empty() && result.entry_files.is_empty(),
+        "{:?} {:?}",
+        result.used_packages,
+        result.entry_files
+    );
+}
+
+#[test]
+fn yarn_run_top_level_and_binaries_only_skip_a_local_script_of_that_name() {
+    let scripts = [("jest", "echo local")];
+    for command in [
+        "run -T jest --config ./jest.config.front.js",
+        "yarn run --binaries-only jest --config ./jest.config.front.js",
+    ] {
+        let result = analyze(command, &scripts, &["jest"]);
+        let pairs: Vec<(&str, &str)> = result
+            .binary_config_files
+            .iter()
+            .map(|file| (file.binary.as_str(), file.path.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("jest", "./jest.config.front.js")],
+            "`{command}`"
+        );
+    }
+}
+
+#[test]
+fn nub_exec_runs_its_binary() {
+    for command in [
+        "nub exec tsx scripts/a.ts",
+        "nub exec --node tsx scripts/a.ts",
+        "nub exec --node --no-check tsx scripts/a.ts",
+        "nub --silent exec --node tsx scripts/a.ts",
+        "nub exec --color=never tsx scripts/a.ts",
+        "nub --env-file .env exec tsx scripts/a.ts",
+        "nub --env-file=.env --loglevel error --no-env-file exec tsx scripts/a.ts",
+        "nub exec -- tsx scripts/a.ts",
+        "nubx tsx scripts/a.ts",
+        "nubx --node -y -p tsx tsx scripts/a.ts",
+        "nubx --env-file-if-exists .env.local --show-warnings tsx scripts/a.ts",
+    ] {
+        let result = analyze(command, &[], &["tsx"]);
+        assert!(
+            result.used_packages.contains("tsx"),
+            "`{command}` did not credit tsx: {:?}",
+            result.used_packages
+        );
+        assert_eq!(result.entry_files, vec!["scripts/a.ts"], "`{command}`");
+    }
+}
+
+#[test]
+fn nub_exec_of_a_linter_makes_no_entry() {
+    let result = analyze("nub exec --node eslint src/a.ts", &[], &["eslint"]);
+    assert!(result.used_packages.contains("eslint"));
+    assert!(result.entry_files.is_empty(), "{:?}", result.entry_files);
+}
+
+#[test]
+fn nub_run_follows_the_script_and_forwards_arguments() {
+    for command in [
+        "nub run lint --format gha",
+        "nub run lint -- --format gha",
+        "nub run --if-present lint --format gha",
+        "nub --loglevel error run lint --format gha",
+    ] {
+        let result = analyze(
+            command,
+            &[("lint", "eslint .")],
+            &["eslint", "eslint-formatter-gha"],
+        );
+        assert!(
+            result.used_packages.contains("eslint-formatter-gha"),
+            "`{command}` did not forward to the script: {:?}",
+            result.used_packages
+        );
+    }
+}
+
+#[test]
+fn nub_run_never_runs_a_binary() {
+    let result = analyze("nub run eslint src/a.ts", &[], &["eslint"]);
+    assert!(!result.used_packages.contains("eslint"));
+    assert!(result.entry_files.is_empty(), "{:?}", result.entry_files);
+}
+
+#[test]
+fn nub_selects_workspace_packages_and_directories() {
+    for command in [
+        "nub exec -r tsx scripts/a.ts",
+        "nub exec --recursive --parallel tsx scripts/a.ts",
+        "nub exec --workspaces tsx scripts/a.ts",
+    ] {
+        assert_eq!(
+            sorted_entries(command, ""),
+            vec!["packages/api/scripts/a.ts", "packages/web/scripts/a.ts"],
+            "`{command}`"
+        );
+    }
+    for command in [
+        "nub exec --filter web tsx scripts/a.ts",
+        "nub exec -F web --node tsx scripts/a.ts",
+        "nub exec --workspace=web tsx scripts/a.ts",
+        "nub run --filter web gen scripts/a.ts",
+        "nub --cwd packages/web exec tsx scripts/a.ts",
+    ] {
+        assert_eq!(
+            sorted_entries(command, ""),
+            vec!["packages/web/scripts/a.ts"],
+            "`{command}`"
+        );
+    }
+}
+
+#[test]
+fn nub_file_runs_and_nubx_binaries_named_like_a_subcommand_keep_their_reading() {
+    let result = analyze(
+        "nubx run scripts/a.ts",
+        &[("run", "node tools/run.js")],
+        &[],
+    );
+    assert!(
+        !result.entry_files.contains(&"tools/run.js".to_string()),
+        "`nubx run` runs a binary named run, not the script: {:?}",
+        result.entry_files
+    );
+    for command in ["nub scripts/a.ts", "nub --conditions dev scripts/a.ts"] {
+        let result = analyze(command, &[], &[]);
+        assert_eq!(result.entry_files, vec!["scripts/a.ts"], "`{command}`");
+    }
 }

@@ -14,9 +14,12 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use fallow_config::{ResolvedConfig, RulesConfig, Severity};
 use fallow_types::extract::{ExportName, ModuleInfo};
-use fallow_types::output::{FixAction, FixActionType, IssueAction};
-use fallow_types::output_dead_code::{UnusedExportFinding, UnusedFileFinding};
+use fallow_types::output::{FindingAction, FixAction, FixActionType};
+use fallow_types::output_dead_code::{
+    BoundaryViolationFinding, UnusedExportFinding, UnusedFileFinding,
+};
 use fallow_types::results::{
     SecurityAttackSurfaceEntry, SecurityCandidateBoundary, SecurityDeadCodeContext,
     SecurityDeadCodeKind, SecurityDefensiveBoundary, SecurityDefensiveControl, SecurityFinding,
@@ -27,6 +30,7 @@ use fallow_types::results::{
 use crate::discover::FileId;
 use crate::graph::ModuleGraph;
 
+use super::tainted_sink::is_low_value_anchor;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 use fallow_security::{catalogue, derive_security_severity};
 
@@ -57,7 +61,7 @@ pub fn annotate_dead_code_cross_links(
         .map(|module| (module.file_id, module))
         .collect();
     let module_by_path: FxHashMap<&Path, &ModuleInfo> = graph
-        .modules
+        .modules()
         .iter()
         .filter_map(|node| {
             modules_by_id
@@ -78,6 +82,71 @@ pub fn annotate_dead_code_cross_links(
             unused_exports,
         );
     }
+}
+
+/// Keep the unused files and unused exports that the rule pass will report.
+///
+/// The cross-links run before the per-path `overrides` remove dead-code
+/// findings (issue #3853), so the links must apply the same per-path rules.
+/// Only findings in files with a security candidate are checked.
+pub fn reportable_dead_code_for_cross_links(
+    config: &ResolvedConfig,
+    findings: &[SecurityFinding],
+    unused_files: &[UnusedFileFinding],
+    unused_exports: &[UnusedExportFinding],
+) -> (Vec<UnusedFileFinding>, Vec<UnusedExportFinding>) {
+    let sink_paths: FxHashSet<&Path> = findings
+        .iter()
+        .map(|finding| finding.path.as_path())
+        .collect();
+    let mut rules_by_path: FxHashMap<&Path, RulesConfig> = FxHashMap::default();
+    let mut is_on = |path: &Path, pick: fn(&RulesConfig) -> Severity| {
+        let Some(&sink_path) = sink_paths.get(path) else {
+            return false;
+        };
+        let rules = rules_by_path
+            .entry(sink_path)
+            .or_insert_with(|| config.resolve_rules_for_path(sink_path));
+        pick(rules) != Severity::Off
+    };
+    let unused_files = unused_files
+        .iter()
+        .filter(|finding| is_on(&finding.file.path, |rules| rules.unused_files))
+        .cloned()
+        .collect();
+    let unused_exports = unused_exports
+        .iter()
+        .filter(|finding| is_on(&finding.export.path, |rules| rules.unused_exports))
+        .cloned()
+        .collect();
+    (unused_files, unused_exports)
+}
+
+/// Map each file on a boundary violation to its lowest `(from, to)` zone pair.
+pub fn boundary_crossings_by_file(
+    boundary_violations: &[BoundaryViolationFinding],
+) -> FxHashMap<PathBuf, (String, String)> {
+    let mut boundary_crossings: FxHashMap<PathBuf, (String, String)> = FxHashMap::default();
+    for violation in boundary_violations {
+        let zones = (
+            violation.violation.from_zone.clone(),
+            violation.violation.to_zone.clone(),
+        );
+        for path in [
+            violation.violation.from_path.clone(),
+            violation.violation.to_path.clone(),
+        ] {
+            boundary_crossings
+                .entry(path)
+                .and_modify(|existing| {
+                    if zones < *existing {
+                        *existing = zones.clone();
+                    }
+                })
+                .or_insert_with(|| zones.clone());
+        }
+    }
+    boundary_crossings
 }
 
 fn annotate_finding_dead_code(
@@ -160,7 +229,7 @@ fn prepend_dead_code_action(finding: &mut SecurityFinding) {
         return;
     };
     let action = match context.kind {
-        SecurityDeadCodeKind::UnusedFile => IssueAction::Fix(FixAction {
+        SecurityDeadCodeKind::UnusedFile => FindingAction::Fix(FixAction {
             kind: FixActionType::DeleteFile,
             auto_fixable: false,
             description: "Delete this unused file instead of hardening the sink".to_string(),
@@ -170,7 +239,7 @@ fn prepend_dead_code_action(finding: &mut SecurityFinding) {
             available_in_catalogs: None,
             suggested_target: None,
         }),
-        SecurityDeadCodeKind::UnusedExport => IssueAction::Fix(FixAction {
+        SecurityDeadCodeKind::UnusedExport => FindingAction::Fix(FixAction {
             kind: FixActionType::RemoveExport,
             auto_fixable: false,
             description: "Remove the unused export instead of hardening the sink".to_string(),
@@ -207,6 +276,8 @@ pub struct SecurityRankingInput<'a> {
     pub declared_deps: &'a FxHashSet<String>,
     pub request_receivers: &'a FxHashSet<String>,
     pub boundary_crossings: &'a FxHashMap<PathBuf, (String, String)>,
+    /// Project root. Source origins are judged on the root-relative path.
+    pub root: &'a Path,
 }
 
 pub fn rank_security_findings(input: &SecurityRankingInput<'_>, findings: &mut [SecurityFinding]) {
@@ -237,22 +308,23 @@ impl<'a> SecurityRankingContext<'a> {
         let graph = input.graph;
         let modules = input.modules;
         let path_to_id = graph
-            .modules
+            .modules()
             .iter()
             .map(|node| (node.path.as_path(), node.file_id))
             .collect();
-        let source_index = UntrustedSourceIndex::build(
+        let source_index = UntrustedSourceIndex::build(&SourceIndexInput {
             graph,
             modules,
-            input.declared_deps,
-            input.request_receivers,
-        );
+            declared_deps: input.declared_deps,
+            request_receivers: input.request_receivers,
+            root: input.root,
+        });
         let modules_by_id: FxHashMap<FileId, &ModuleInfo> = modules
             .iter()
             .map(|module| (module.file_id, module))
             .collect();
         let modules_by_path = graph
-            .modules
+            .modules()
             .iter()
             .filter_map(|node| {
                 modules_by_id
@@ -304,32 +376,26 @@ fn enrich_ranked_security_finding(
 /// before dead, then a deterministic path/line/col/category tiebreak.
 fn compare_ranked_findings(a: &SecurityFinding, b: &SecurityFinding) -> std::cmp::Ordering {
     let (ra, rb) = (a.reachability.as_ref(), b.reachability.as_ref());
-    // Reachable-from-entry findings sort first.
     let reach_a = ra.is_some_and(|r| r.reachable_from_entry);
     let reach_b = rb.is_some_and(|r| r.reachable_from_entry);
     reach_b
         .cmp(&reach_a)
-        // Then same-module source-backed sinks first.
         .then_with(|| b.source_backed.cmp(&a.source_backed))
-        // Then module-level source-reachable sinks first.
         .then_with(|| {
             let source_a = ra.is_some_and(|r| r.reachable_from_untrusted_source);
             let source_b = rb.is_some_and(|r| r.reachable_from_untrusted_source);
             source_b.cmp(&source_a)
         })
-        // Then larger blast radius first.
         .then_with(|| {
             let ba = ra.map_or(0, |r| r.blast_radius);
             let bb = rb.map_or(0, |r| r.blast_radius);
             bb.cmp(&ba)
         })
-        // Then boundary-crossing candidates first.
         .then_with(|| {
             let ca = ra.is_some_and(|r| r.crosses_boundary);
             let cb = rb.is_some_and(|r| r.crosses_boundary);
             cb.cmp(&ca)
         })
-        // Then active-code candidates before dead-code candidates.
         .then_with(|| a.dead_code.is_some().cmp(&b.dead_code.is_some()))
         // Deterministic tiebreak (matches the detectors' own ordering).
         .then_with(|| a.path.cmp(&b.path))
@@ -348,7 +414,7 @@ fn compute_reachability(
     line_offsets_by_file: &LineOffsetsMap<'_>,
 ) -> SecurityReachability {
     let reachable_from_entry = graph
-        .modules
+        .modules()
         .get(file_id.0 as usize)
         .is_some_and(|node| node.is_runtime_reachable());
     let source_trace = source_index.trace_for(graph, file_id, finding, line_offsets_by_file);
@@ -473,7 +539,7 @@ fn defensive_controls_for_path(
         let Some(module) = modules_by_path.get(hop.path.as_path()).copied() else {
             continue;
         };
-        for control in &module.security_control_sites {
+        for control in module.security_control_sites() {
             let (line, col) =
                 byte_offset_to_line_col(line_offsets_by_file, module.file_id, control.span_start);
             controls.push(SecurityDefensiveControl {
@@ -519,26 +585,42 @@ struct UntrustedSourceTrace {
     trace: Vec<TraceHop>,
 }
 
+/// The inputs that select the untrusted-source origins of a run.
+struct SourceIndexInput<'a> {
+    graph: &'a ModuleGraph,
+    modules: &'a [ModuleInfo],
+    declared_deps: &'a FxHashSet<String>,
+    request_receivers: &'a FxHashSet<String>,
+    root: &'a Path,
+}
+
 impl UntrustedSourceIndex {
-    fn build(
-        graph: &ModuleGraph,
-        modules: &[ModuleInfo],
-        declared_deps: &FxHashSet<String>,
-        request_receivers: &FxHashSet<String>,
-    ) -> Self {
+    fn build(input: &SourceIndexInput<'_>) -> Self {
+        let SourceIndexInput {
+            graph,
+            modules,
+            declared_deps,
+            request_receivers,
+            root,
+        } = *input;
         let modules_by_id: FxHashMap<FileId, &ModuleInfo> = modules
             .iter()
             .map(|module| (module.file_id, module))
             .collect();
-        let mut source_for = vec![None; graph.modules.len()];
-        let mut parent = vec![None; graph.modules.len()];
+        let mut source_for = vec![None; graph.module_count()];
+        let mut parent = vec![None; graph.module_count()];
         let mut queue: VecDeque<FileId> = VecDeque::new();
 
-        for node in &graph.modules {
+        for node in graph.modules() {
             let Some(module) = modules_by_id.get(&node.file_id) else {
                 continue;
             };
-            if !module_contains_untrusted_source(module, declared_deps, request_receivers) {
+            // A test, story or tooling-config file is not production input. Its
+            // request reads drive the code under test, so it is never an origin.
+            let rel_path = node.path.strip_prefix(root).unwrap_or(&node.path);
+            if is_low_value_anchor(rel_path)
+                || !module_contains_untrusted_source(module, declared_deps, request_receivers)
+            {
                 continue;
             }
             let idx = node.file_id.0 as usize;
@@ -619,18 +701,13 @@ impl UntrustedSourceIndex {
         UntrustedSourceTrace {
             hop_count,
             trace: vec![
-                TraceHop {
-                    path: finding.path.clone(),
-                    line: source_line,
-                    col: source_col,
-                    role: source_role,
-                },
-                TraceHop {
-                    path: finding.path.clone(),
-                    line: finding.line,
-                    col: finding.col,
-                    role: TraceHopRole::Sink,
-                },
+                TraceHop::new(finding.path.clone(), source_line, source_col, source_role),
+                TraceHop::new(
+                    finding.path.clone(),
+                    finding.line,
+                    finding.col,
+                    TraceHopRole::Sink,
+                ),
             ],
         }
     }
@@ -645,13 +722,14 @@ impl UntrustedSourceIndex {
     ) -> Option<Vec<TraceHop>> {
         let mut trace = Vec::with_capacity(ids.len().saturating_add(1));
         for (idx, &file_id) in ids.iter().enumerate() {
-            let path = graph.modules.get(file_id.0 as usize)?.path.clone();
+            let path = graph.module(file_id)?.path.clone();
             if idx == ids.len() - 1 {
                 trace.push(TraceHop {
                     path,
                     line: finding.line,
                     col: finding.col,
                     role: TraceHopRole::Sink,
+                    secret_reads: Vec::new(),
                 });
                 continue;
             }
@@ -677,6 +755,7 @@ impl UntrustedSourceIndex {
                 } else {
                     TraceHopRole::Intermediate
                 },
+                secret_reads: Vec::new(),
             });
         }
         Some(trace)
@@ -688,36 +767,46 @@ fn is_source_reachability_candidate(finding: &SecurityFinding) -> bool {
         && finding.category.as_deref() != Some(super::hardcoded_secret::CATEGORY_ID)
 }
 
+/// Whether the module reads attacker-controlled input.
 fn module_contains_untrusted_source(
     module: &ModuleInfo,
     declared_deps: &FxHashSet<String>,
     request_receivers: &FxHashSet<String>,
 ) -> bool {
+    !module_input_source_kinds(module, declared_deps, request_receivers).is_empty()
+}
+
+/// The catalogue source kinds of the attacker-controlled input that a module
+/// reads. A deployment secret (`process.env`) is not attacker input, so its
+/// kinds are left out.
+pub(super) fn module_input_source_kinds(
+    module: &ModuleInfo,
+    declared_deps: &FxHashSet<String>,
+    request_receivers: &FxHashSet<String>,
+) -> FxHashSet<&'static str> {
     let cat = catalogue();
-    module.tainted_bindings.iter().any(|binding| {
-        cat.matching_source_for_deps_with_receivers(
-            &binding.source_path,
-            declared_deps,
-            request_receivers,
-        )
-        .is_some()
-    }) || module.security_sinks.iter().any(|sink| {
-        sink.arg_source_paths.iter().any(|path| {
+    let mut kinds = FxHashSet::default();
+    let mut record = |path: &str| {
+        if let Some((id, _)) =
             cat.matching_source_for_deps_with_receivers(path, declared_deps, request_receivers)
-                .is_some()
-        })
-    }) || module.member_accesses.iter().any(|access| {
-        let full_path = format!("{}.{}", access.object, access.member);
-        cat.matching_source_for_deps_with_receivers(&full_path, declared_deps, request_receivers)
-            .is_some()
-            || cat
-                .matching_source_for_deps_with_receivers(
-                    &access.object,
-                    declared_deps,
-                    request_receivers,
-                )
-                .is_some()
-    })
+            && !cat.is_secret_source(id)
+        {
+            kinds.insert(id);
+        }
+    };
+    for binding in module.tainted_bindings() {
+        record(&binding.source_path);
+    }
+    for sink in module.security_sinks() {
+        for path in &sink.arg_source_paths {
+            record(path);
+        }
+    }
+    for access in module.member_accesses.iter() {
+        record(&format!("{}.{}", access.object, access.member));
+        record(&access.object);
+    }
+    kinds
 }
 
 /// Count the distinct modules that transitively depend on `target` (fan-in) via
@@ -730,10 +819,7 @@ fn transitive_dependent_count(graph: &ModuleGraph, target: FileId) -> u32 {
     visited.insert(target);
 
     while let Some(current) = queue.pop_front() {
-        let Some(dependents) = graph.reverse_deps.get(current.0 as usize) else {
-            continue;
-        };
-        for &dep in dependents {
+        for &dep in graph.reverse_deps(current) {
             if visited.insert(dep) {
                 queue.push_back(dep);
             }
@@ -752,7 +838,7 @@ mod tests {
     use fallow_types::extract::{
         MemberAccess, SecurityControlKind, SecurityControlSite, TaintedBinding,
     };
-    use fallow_types::output::{FixActionType, IssueAction};
+    use fallow_types::output::{FindingAction, FixActionType};
     use fallow_types::output_dead_code::{UnusedExportFinding, UnusedFileFinding};
     use fallow_types::results::{
         SecurityDeadCodeKind, SecurityFindingKind, SecuritySeverity, TraceHop, TraceHopRole,
@@ -795,16 +881,17 @@ mod tests {
                     .filter(|(from, _, _)| *from == f.id.0 as usize)
                     .map(|&(_, to, is_type_only)| ResolvedImport {
                         target: ResolveResult::InternalModule(FileId(to as u32)),
-                        info: fallow_types::extract::ImportInfo {
-                            source: format!("./{}", file_names[to]),
-                            imported_name: fallow_types::extract::ImportedName::Default,
-                            local_name: "x".to_string(),
-                            is_type_only,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::new(0, 10),
-                        },
+                        info: fallow_types::extract::ImportInfo::new(
+                            format!("./{}", file_names[to]),
+                            fallow_types::extract::ImportedName::Default,
+                            "x".to_string(),
+                        )
+                        .with_spans(
+                            oxc_span::Span::new(0, 10),
+                            oxc_span::Span::new(0, 10),
+                            oxc_span::Span::default(),
+                        )
+                        .with_type_only(is_type_only),
                     })
                     .collect();
                 ResolvedModule {
@@ -828,6 +915,8 @@ mod tests {
                     exported_factory_return_object_shapes: std::sync::Arc::default(),
                     type_member_types: std::sync::Arc::default(),
                     missing_export_targets: vec![],
+                    resolved_augmentations: Vec::new(),
+                    multiline_statement_spans: Box::default(),
                 }
             })
             .collect();
@@ -868,6 +957,7 @@ mod tests {
                 declared_deps: &declared_deps,
                 request_receivers: &request_receivers,
                 boundary_crossings: &boundary_crossings,
+                root: Path::new(ROOT),
             },
             findings,
         );
@@ -890,6 +980,7 @@ mod tests {
                 declared_deps: &declared_deps,
                 request_receivers: &request_receivers,
                 boundary_crossings: &boundary_crossings,
+                root: Path::new(ROOT),
             },
             findings,
         );
@@ -911,21 +1002,25 @@ mod tests {
 
     fn tainted_binding_source_module(file_id: u32) -> ModuleInfo {
         let mut module = module(file_id);
-        module.tainted_bindings.push(TaintedBinding {
-            local: "body".to_string(),
-            source_path: "req.body".to_string(),
-            source_span_start: 0,
+        module.update_security_facts(|facts| {
+            facts.tainted_bindings.push(TaintedBinding {
+                local: "body".to_string(),
+                source_path: "req.body".to_string(),
+                source_span_start: 0,
+            });
         });
         module
     }
 
     fn validation_control_module(file_id: u32) -> ModuleInfo {
         let mut module = module(file_id);
-        module.security_control_sites.push(SecurityControlSite {
-            kind: SecurityControlKind::Validation,
-            callee_path: "schema.parse".to_string(),
-            span_start: 0,
-            span_end: 12,
+        module.update_security_facts(|facts| {
+            facts.security_control_sites.push(SecurityControlSite {
+                kind: SecurityControlKind::Validation,
+                callee_path: "schema.parse".to_string(),
+                span_start: 0,
+                span_end: 12,
+            });
         });
         module
     }
@@ -935,6 +1030,9 @@ mod tests {
         let path = PathBuf::from(ROOT).join(name);
         SecurityFinding {
             finding_id: String::new(),
+            stable_finding_id: None,
+            stable_group_id: None,
+            stable_id_input: None,
             kind: SecurityFindingKind::TaintedSink,
             category: Some("dangerous-html".to_string()),
             cwe: Some(79),
@@ -942,13 +1040,8 @@ mod tests {
             line: 1,
             col: 0,
             evidence: "candidate".to_string(),
-            trace: vec![TraceHop {
-                path: path.clone(),
-                line: 1,
-                col: 0,
-                role: TraceHopRole::Sink,
-            }],
-            actions: Vec::<IssueAction>::new(),
+            trace: vec![TraceHop::new(path.clone(), 1, 0, TraceHopRole::Sink)],
+            actions: Vec::<FindingAction>::new(),
             dead_code: None,
             reachability: None,
             source_backed: false,
@@ -964,6 +1057,7 @@ mod tests {
                     cwe: Some(79),
                     callee: None,
                     url_shape: None,
+                    imported_callee: None,
                 },
                 boundary: SecurityCandidateBoundary::default(),
                 network: None,
@@ -1130,7 +1224,7 @@ mod tests {
         assert_eq!(context.kind, SecurityDeadCodeKind::UnusedFile);
         assert_eq!(context.export_name, None);
         match &findings[0].actions[0] {
-            IssueAction::Fix(action) => assert_eq!(action.kind, FixActionType::DeleteFile),
+            FindingAction::Fix(action) => assert_eq!(action.kind, FixActionType::DeleteFile),
             other => panic!("expected delete-file action, got {other:?}"),
         }
     }
@@ -1166,7 +1260,7 @@ mod tests {
         assert_eq!(context.export_name.as_deref(), Some("dangerous"));
         assert_eq!(context.line, Some(1));
         match &findings[0].actions[0] {
-            IssueAction::Fix(action) => assert_eq!(action.kind, FixActionType::RemoveExport),
+            FindingAction::Fix(action) => assert_eq!(action.kind, FixActionType::RemoveExport),
             other => panic!("expected remove-export action, got {other:?}"),
         }
     }
@@ -1311,6 +1405,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![TraceHopRole::ModuleSource, TraceHopRole::Sink]
         );
+    }
+
+    #[test]
+    fn test_file_is_not_an_untrusted_source_origin() {
+        // A test file reads request input to drive the code under test. That
+        // read is not production input, so it must not mark the imported
+        // module as reachable from an untrusted source.
+        let graph = build_graph(&["src/app.test.ts", "src/url.ts"], &[(0, 1)], &[]);
+        let modules = vec![member_source_module(0), module(1)];
+        let mut findings = vec![finding("src/url.ts")];
+
+        rank_with_modules(&graph, &modules, &mut findings);
+
+        let reach = findings[0].reachability.as_ref().expect("ranked");
+        assert!(!reach.reachable_from_untrusted_source);
+        assert!(reach.untrusted_source_trace.is_empty());
+        assert_eq!(findings[0].severity, SecuritySeverity::Low);
+    }
+
+    #[test]
+    fn env_secret_is_not_an_untrusted_source_origin() {
+        // `process.env` is a deployment secret, not attacker input.
+        let graph = build_graph(&["src/config.ts", "src/paths.ts"], &[(0, 1)], &[]);
+        let mut env_module = module(0);
+        env_module.member_accesses = vec![MemberAccess {
+            object: "process.env".to_string(),
+            member: "OUT_DIR".to_string(),
+        }]
+        .into();
+        let modules = vec![env_module, module(1)];
+        let mut findings = vec![finding("src/paths.ts")];
+
+        rank_with_modules(&graph, &modules, &mut findings);
+
+        let reach = findings[0].reachability.as_ref().expect("ranked");
+        assert!(!reach.reachable_from_untrusted_source);
     }
 
     #[test]

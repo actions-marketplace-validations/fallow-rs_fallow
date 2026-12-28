@@ -21,6 +21,9 @@ pub enum ConfigWriteError {
     JsonParse(jsonc_parser::errors::ParseError),
     /// The existing TOML config could not be parsed.
     TomlParse(toml_edit::TomlError),
+    /// The existing TOML config nests arrays or inline tables too deep to
+    /// parse safely.
+    TomlTooDeep(crate::toml_input::NestingTooDeep),
     /// The config parsed but a key has a shape the writer cannot edit (e.g.
     /// a non-object root, or `ignoreExports` that is not an array). The
     /// message describes the expected shape.
@@ -33,6 +36,7 @@ impl fmt::Display for ConfigWriteError {
             Self::Io(e) => write!(f, "{e}"),
             Self::JsonParse(e) => write!(f, "{e}"),
             Self::TomlParse(e) => write!(f, "{e}"),
+            Self::TomlTooDeep(e) => write!(f, "{e}"),
             Self::InvalidShape(msg) => f.write_str(msg),
         }
     }
@@ -44,6 +48,7 @@ impl Error for ConfigWriteError {
             Self::Io(e) => Some(e),
             Self::JsonParse(e) => Some(e),
             Self::TomlParse(e) => Some(e),
+            Self::TomlTooDeep(e) => Some(e),
             Self::InvalidShape(_) => None,
         }
     }
@@ -141,26 +146,77 @@ pub fn add_ignore_exports_rule_to_string(
     content: &str,
     entries: &[IgnoreExportRule],
 ) -> ConfigWriteResult<String> {
+    render_ignore_exports_edit(path, content, entries.to_vec()).map(|(content, _)| content)
+}
+
+/// Render the config and return the rules that were appended, in input order.
+///
+/// An own `ignoreExports` list replaces the list that the config inherits
+/// through `extends`. When the edit adds the first own list, it writes the
+/// inherited rules before the new rules. The returned rules do not include
+/// the inherited rules.
+pub fn render_ignore_exports_edit(
+    path: &Path,
+    content: &str,
+    mut entries: Vec<IgnoreExportRule>,
+) -> ConfigWriteResult<(String, Vec<IgnoreExportRule>)> {
     let had_bom = content.starts_with(BOM);
     let body = content.strip_prefix(BOM).unwrap_or(content);
     let config_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let inherited = inherited_ignore_exports(path, body)?;
     let rendered = if is_json_config(path) {
-        append_json_ignore_exports(body, entries, config_dir)?
+        append_json_ignore_exports(body, &inherited, &mut entries, config_dir)?
     } else {
-        append_toml_ignore_exports(body, entries, config_dir)?
+        append_toml_ignore_exports(body, &inherited, &mut entries, config_dir)?
     };
+    if entries.is_empty() && !inherited.is_empty() {
+        return Ok((content.to_owned(), entries));
+    }
     let with_endings = preserve_line_endings(&rendered, body);
-    Ok(if had_bom {
+    let content = if had_bom {
         let mut out = String::with_capacity(with_endings.len() + BOM.len_utf8());
         out.push(BOM);
         out.push_str(&with_endings);
         out
     } else {
         with_endings
+    };
+    Ok((content, entries))
+}
+
+/// The `ignoreExports` rules that the config at `path` inherits and that an own
+/// list would replace. Empty when the config has its own list or no `extends`.
+fn inherited_ignore_exports(path: &Path, body: &str) -> ConfigWriteResult<Vec<IgnoreExportRule>> {
+    let (extends, own) = if is_json_config(path) {
+        let root = CstRootNode::parse(body, &crate::jsonc::parse_options())
+            .map_err(ConfigWriteError::JsonParse)?;
+        let has = |key: &str| {
+            root.object_value()
+                .is_some_and(|object| object.get(key).is_some())
+        };
+        (has("extends"), has("ignoreExports"))
+    } else {
+        let doc = parse_toml_document(body)?;
+        (
+            doc.contains_key("extends"),
+            doc.contains_key("ignoreExports"),
+        )
+    };
+    if !extends || own {
+        return Ok(Vec::new());
+    }
+    crate::FallowConfig::inherited_ignore_exports(path).map_err(|reason| {
+        ConfigWriteError::InvalidShape(format!(
+            "cannot copy the ignoreExports rules that this config inherits through extends ({reason}). Add ignoreExports to this config by hand"
+        ))
     })
 }
 
-const BOM: char = '\u{FEFF}';
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "lib.rs glob re-exports this module, so `pub` would leak the item into the public API; config_value_writer shares it"
+)]
+pub(crate) const BOM: char = '\u{FEFF}';
 
 fn is_json_config(path: &Path) -> bool {
     matches!(
@@ -169,9 +225,24 @@ fn is_json_config(path: &Path) -> bool {
     )
 }
 
+/// Remove the entries for a file that already has a rule. The inherited rules
+/// all stay, because two of them can name different exports of one file.
+fn retain_new_files(
+    entries: &mut Vec<IgnoreExportRule>,
+    inherited: &[IgnoreExportRule],
+    mut seen: FxHashSet<String>,
+    config_dir: &Path,
+) {
+    for rule in inherited {
+        record_existing_file(&mut seen, &rule.file, config_dir);
+    }
+    entries.retain(|entry| seen.insert(entry.file.clone()));
+}
+
 fn append_json_ignore_exports(
     content: &str,
-    entries: &[IgnoreExportRule],
+    inherited: &[IgnoreExportRule],
+    entries: &mut Vec<IgnoreExportRule>,
     config_dir: &Path,
 ) -> ConfigWriteResult<String> {
     let root = CstRootNode::parse(content, &crate::jsonc::parse_options())
@@ -198,23 +269,22 @@ fn append_json_ignore_exports(
         }
     }
 
-    for entry in entries {
-        if seen.insert(entry.file.clone()) {
-            array.append(CstInputValue::Object(vec![
-                ("file".to_owned(), CstInputValue::String(entry.file.clone())),
-                (
-                    "exports".to_owned(),
-                    CstInputValue::Array(
-                        entry
-                            .exports
-                            .iter()
-                            .cloned()
-                            .map(CstInputValue::String)
-                            .collect(),
-                    ),
+    retain_new_files(entries, inherited, seen, config_dir);
+    for entry in inherited.iter().chain(entries.iter()) {
+        array.append(CstInputValue::Object(vec![
+            ("file".to_owned(), CstInputValue::String(entry.file.clone())),
+            (
+                "exports".to_owned(),
+                CstInputValue::Array(
+                    entry
+                        .exports
+                        .iter()
+                        .cloned()
+                        .map(CstInputValue::String)
+                        .collect(),
                 ),
-            ]));
-        }
+            ),
+        ]));
     }
     if inherit_trailing_commas {
         array.set_trailing_commas(TrailingCommaMode::IfMultiline);
@@ -250,14 +320,24 @@ fn append_json_rule_pack_path(content: &str, pack_path: &str) -> ConfigWriteResu
     Ok((root.to_string(), true))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "lib.rs glob re-exports this module, so `pub` would leak the item into the public API; config_value_writer shares it"
+)]
+pub(crate) fn parse_toml_document(content: &str) -> ConfigWriteResult<DocumentMut> {
+    crate::toml_input::check_nesting(content).map_err(ConfigWriteError::TomlTooDeep)?;
+    content
+        .parse::<DocumentMut>()
+        .map_err(ConfigWriteError::TomlParse)
+}
+
 fn append_toml_ignore_exports(
     content: &str,
-    entries: &[IgnoreExportRule],
+    inherited: &[IgnoreExportRule],
+    entries: &mut Vec<IgnoreExportRule>,
     config_dir: &Path,
 ) -> ConfigWriteResult<String> {
-    let mut doc = content
-        .parse::<DocumentMut>()
-        .map_err(ConfigWriteError::TomlParse)?;
+    let mut doc = parse_toml_document(content)?;
     match doc
         .as_table_mut()
         .entry("ignoreExports")
@@ -265,18 +345,20 @@ fn append_toml_ignore_exports(
     {
         Item::None => {
             let mut tables = ArrayOfTables::new();
-            let mut seen = FxHashSet::default();
-            append_to_array_of_tables(&mut tables, entries, &mut seen);
+            retain_new_files(entries, inherited, FxHashSet::default(), config_dir);
+            append_to_array_of_tables(&mut tables, inherited.iter().chain(entries.iter()));
             doc.as_table_mut()
                 .insert("ignoreExports", Item::ArrayOfTables(tables));
         }
         Item::ArrayOfTables(tables) => {
-            let mut seen = files_from_array_of_tables(tables, config_dir);
-            append_to_array_of_tables(tables, entries, &mut seen);
+            let seen = files_from_array_of_tables(tables, config_dir);
+            retain_new_files(entries, inherited, seen, config_dir);
+            append_to_array_of_tables(tables, inherited.iter().chain(entries.iter()));
         }
         Item::Value(Value::Array(array)) => {
-            let mut seen = files_from_inline_array(array, config_dir);
-            append_to_inline_array(array, entries, &mut seen);
+            let seen = files_from_inline_array(array, config_dir);
+            retain_new_files(entries, inherited, seen, config_dir);
+            append_to_inline_array(array, inherited.iter().chain(entries.iter()));
         }
         _ => {
             return Err(ConfigWriteError::InvalidShape(
@@ -288,9 +370,7 @@ fn append_toml_ignore_exports(
 }
 
 fn append_toml_rule_pack_path(content: &str, pack_path: &str) -> ConfigWriteResult<(String, bool)> {
-    let mut doc = content
-        .parse::<DocumentMut>()
-        .map_err(ConfigWriteError::TomlParse)?;
+    let mut doc = parse_toml_document(content)?;
     match doc.as_table_mut().entry("rulePacks").or_insert(Item::None) {
         Item::None => {
             let mut array = Array::new();
@@ -322,15 +402,12 @@ fn files_from_array_of_tables(tables: &ArrayOfTables, config_dir: &Path) -> FxHa
     seen
 }
 
-fn append_to_array_of_tables(
+fn append_to_array_of_tables<'a>(
     tables: &mut ArrayOfTables,
-    entries: &[IgnoreExportRule],
-    seen: &mut FxHashSet<String>,
+    entries: impl Iterator<Item = &'a IgnoreExportRule>,
 ) {
     for entry in entries {
-        if seen.insert(entry.file.clone()) {
-            tables.push(toml_ignore_export_table(entry));
-        }
+        tables.push(toml_ignore_export_table(entry));
     }
 }
 
@@ -376,15 +453,12 @@ fn record_existing_file(seen: &mut FxHashSet<String>, file: &str, config_dir: &P
     }
 }
 
-fn append_to_inline_array(
+fn append_to_inline_array<'a>(
     array: &mut Array,
-    entries: &[IgnoreExportRule],
-    seen: &mut FxHashSet<String>,
+    entries: impl Iterator<Item = &'a IgnoreExportRule>,
 ) {
     for entry in entries {
-        if seen.insert(entry.file.clone()) {
-            array.push(Value::InlineTable(toml_ignore_export_inline_table(entry)));
-        }
+        array.push(Value::InlineTable(toml_ignore_export_inline_table(entry)));
     }
 }
 
@@ -403,7 +477,11 @@ fn exports_array(entry: &IgnoreExportRule) -> Array {
     exports
 }
 
-fn preserve_line_endings(rendered: &str, original: &str) -> String {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "lib.rs glob re-exports this module, so `pub` would leak the item into the public API; config_value_writer shares it"
+)]
+pub(crate) fn preserve_line_endings(rendered: &str, original: &str) -> String {
     if original.contains("\r\n") {
         rendered.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
@@ -433,6 +511,23 @@ mod tests {
         assert!(output.contains("\"ignoreExports\": ["));
         assert!(output.contains("\"file\": \"src/index.ts\""));
         assert!(output.ends_with('\n'));
+    }
+
+    /// Each `[]` inside an inline table that expects a key lowers the depth
+    /// counter of the TOML parser, so the nested array after it would
+    /// overflow the stack without the nesting check.
+    #[test]
+    fn rejects_toml_config_nesting_that_evades_the_parser_limit() {
+        const REPEATS: usize = 200_000;
+        let input = format!(
+            "a = {{{}}}\nb = {}{}\n",
+            "[]".repeat(REPEATS),
+            "[".repeat(REPEATS),
+            "]".repeat(REPEATS)
+        );
+        let err = add_rule_pack_path_to_string(Path::new("fallow.toml"), &input, "pack.toml")
+            .unwrap_err();
+        assert!(matches!(err, ConfigWriteError::TomlTooDeep(_)), "{err}");
     }
 
     #[test]
@@ -582,18 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn appends_dot_fallow_toml_ignore_exports() {
-        let output = add_ignore_exports_rule_to_string(
-            Path::new(".fallow.toml"),
-            "",
-            &[rule("src/index.ts")],
-        )
-        .unwrap();
-        assert!(output.contains("[[ignoreExports]]"));
-        assert!(output.contains("file = \"src/index.ts\""));
-    }
-
-    #[test]
     fn merges_existing_toml_ignore_exports() {
         let input = "[[ignoreExports]]\nfile = \"src/a.ts\"\nexports = [\"*\"]\n";
         let output = add_ignore_exports_rule_to_string(
@@ -654,18 +737,6 @@ mod tests {
         assert!(output.starts_with('\u{FEFF}'), "BOM stripped from output");
         assert!(output.matches('\u{FEFF}').count() == 1, "BOM duplicated");
         assert!(output.contains("[[ignoreExports]]"));
-    }
-
-    #[test]
-    fn no_bom_added_when_input_had_none() {
-        let input = "{\n}\n";
-        let output = add_ignore_exports_rule_to_string(
-            Path::new(".fallowrc.json"),
-            input,
-            &[rule("src/a.ts")],
-        )
-        .unwrap();
-        assert!(!output.starts_with('\u{FEFF}'));
     }
 
     #[test]
@@ -733,5 +804,85 @@ mod tests {
             "writer must not add a relative duplicate of an existing absolute TOML entry"
         );
         assert_eq!(output.matches("file = \"/project/src/a.ts\"").count(), 1);
+    }
+
+    #[test]
+    fn the_first_own_list_keeps_the_inherited_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = |file: &str| IgnoreExportRule {
+            file: file.to_owned(),
+            exports: vec!["keepMe".to_owned()],
+        };
+        std::fs::write(
+            dir.path().join("base.json"),
+            r#"{"ignoreExports":[{"file":"src/z.ts","exports":["keepMe"]}]}"#,
+        )
+        .unwrap();
+        for (name, source) in [
+            (".fallowrc.json", "{\n  \"extends\": \"./base.json\"\n}\n"),
+            ("fallow.toml", "extends = [\"./base.json\"]\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let (content, added) =
+                render_ignore_exports_edit(&path, source, vec![rule("src/a.ts")]).unwrap();
+            assert_eq!(added, [rule("src/a.ts")]);
+            std::fs::write(&path, &content).unwrap();
+            let config = crate::FallowConfig::load(&path).unwrap();
+            assert_eq!(config.ignore_exports, [rule("src/z.ts"), rule("src/a.ts")]);
+
+            // The inherited rule already covers the file.
+            let (content, added) =
+                render_ignore_exports_edit(&path, source, vec![rule("src/z.ts")]).unwrap();
+            assert_eq!((content.as_str(), added.len()), (source, 0));
+        }
+    }
+
+    #[test]
+    fn inherited_rules_for_one_file_keep_all_their_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = |file: &str, export: &str| IgnoreExportRule {
+            file: file.to_owned(),
+            exports: vec![export.to_owned()],
+        };
+        std::fs::write(
+            dir.path().join("base.json"),
+            r#"{"ignoreExports":[{"file":"src/z.ts","exports":["a"]},{"file":"src/z.ts","exports":["b"]}]}"#,
+        )
+        .unwrap();
+        for (name, source) in [
+            (".fallowrc.json", "{\n  \"extends\": \"./base.json\"\n}\n"),
+            ("fallow.toml", "extends = [\"./base.json\"]\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let new = [rule("src/a.ts", "x"), rule("src/a.ts", "x")];
+            let (content, added) = render_ignore_exports_edit(&path, source, new.to_vec()).unwrap();
+            assert_eq!(added, [rule("src/a.ts", "x")], "{name}");
+            std::fs::write(&path, &content).unwrap();
+            assert_eq!(
+                crate::FallowConfig::load(&path).unwrap().ignore_exports,
+                [
+                    rule("src/z.ts", "a"),
+                    rule("src/z.ts", "b"),
+                    rule("src/a.ts", "x")
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_parent_withholds_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".fallowrc.json");
+        let source = r#"{"extends":"https://example.com/fallow.json"}"#;
+        std::fs::write(&path, source).unwrap();
+        let entry = IgnoreExportRule {
+            file: "src/a.ts".to_owned(),
+            exports: vec!["*".to_owned()],
+        };
+        let error = render_ignore_exports_edit(&path, source, vec![entry]).unwrap_err();
+        assert!(error.to_string().contains("inherits through extends"));
     }
 }

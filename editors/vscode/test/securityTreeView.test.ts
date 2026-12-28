@@ -38,17 +38,21 @@ const result = (
     Pick<SecurityOutput, "unresolved_edge_files" | "unresolved_callee_sites">
   > = {},
 ): SecurityOutput => ({
-  schema_version: "3",
+  schema_version: 1,
+  protocol_version: 1,
+  exit_code: 0,
+  type_aware: { enabled: false, version: null },
   version: "test",
   elapsed_ms: 0,
   config: {
     rules: {
-      security_client_server_leak: { configured: "off", effective: "warn" },
-      security_sink: { configured: "off", effective: "warn" },
+      "client-server-leak": { configured: null, effective: "warn", opt_in: false },
+      "hardcoded-secret": { configured: null, effective: "off", opt_in: true },
     },
-    categories_include: null,
-    categories_exclude: null,
+    candidates: [],
   },
+  summary: { by_rule: {}, total_findings: findings.length },
+  findings: [],
   security_findings: findings.map(finding),
   unresolved_edge_files: overrides.unresolved_edge_files ?? 0,
   unresolved_callee_sites: overrides.unresolved_callee_sites ?? 0,
@@ -262,5 +266,29 @@ describe("SecurityTreeProvider", () => {
     provider.update(result([]));
 
     expect(provider.getChildren()).toEqual([]);
+  });
+
+  it("keeps a stable group id when the finding count changes", () => {
+    const sink = (line: number): SecurityFindingInput => ({
+      kind: "tainted-sink",
+      category: "dangerous-html",
+      cwe: 79,
+      path: "src/app.tsx",
+      line,
+      col: 4,
+      evidence: "innerHTML reaches req.query.html",
+      trace: [],
+      actions: [],
+    });
+    const provider = new SecurityTreeProvider();
+    provider.update(result([sink(1)]));
+    const before = (provider.getChildren() as TestTreeItem[])[0];
+
+    provider.update(result([sink(1), sink(2)]));
+    const after = (provider.getChildren() as TestTreeItem[])[0];
+
+    expect(after?.label).toBe("dangerous-html (CWE-79) (2)");
+    expect(before?.id).toBeDefined();
+    expect(after?.id).toBe(before?.id);
   });
 });

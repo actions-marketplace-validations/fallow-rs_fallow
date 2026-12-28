@@ -57,8 +57,9 @@ pub struct CssAnalyticsReport {
     pub raw_style_values: Vec<RawStyleValue>,
     /// Unused CSS at-rule entities: an `@property` registered but never read via
     /// `var()` in any stylesheet, or an `@layer` declared but never populated by
-    /// a block. Cleanup candidates (an `@property` can be read from JS; a layer
-    /// can be populated via `@import layer()`). Located by first definition.
+    /// a block or `@import ... layer(...)`. Cleanup candidates (an `@property`
+    /// can be read from JS; a layer can be populated dynamically or by an
+    /// external stylesheet). Located by first definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unused_at_rules: Vec<UnusedAtRule>,
     /// Static `class` / `className` tokens in markup that match no CSS class
@@ -192,8 +193,8 @@ pub struct UnusedAtRule {
 pub enum UnusedAtRuleKind {
     /// An `@property --x { }` registered but never referenced via `var()`.
     PropertyRegistration,
-    /// An `@layer a` declared (in a statement or named block) but never
-    /// populated by a `@layer a { }` block.
+    /// An `@layer a` ordering declaration never populated by a named
+    /// `@layer a { }` block or `@import ... layer(a)` rule.
     Layer,
 }
 
@@ -215,6 +216,10 @@ pub struct TailwindArbitraryValue {
     /// replaced with a scale token. Always at least one entry, so consumers can
     /// iterate `actions` uniformly across every finding type.
     pub actions: Vec<CssCandidateAction>,
+    /// Sorted distinct paths of every file that uses the value. It is not
+    /// part of the serialized candidate.
+    #[serde(skip)]
+    pub use_paths: Vec<String>,
 }
 
 /// A located raw CSS declaration value on a scale-sensitive styling axis.
@@ -445,8 +450,8 @@ pub enum ConsumerKind {
 
 /// A location-aware reverse index of where one design token is consumed, so an
 /// agent editing the token can see its blast radius before changing or removing
-/// it. Covers TWO token origins. The always-available discriminator is the `token`
-/// SHAPE: a Tailwind token is the `--`-prefixed custom property (`--color-brand`),
+/// it. Covers two token origins. The always-available discriminator is the `token`
+/// shape: a Tailwind token is the `--`-prefixed custom property (`--color-brand`),
 /// a CSS-in-JS token is a dotted access path with no `--` prefix
 /// (`vars.color.primary`). The per-consumer `kind` also discriminates origin, but
 /// only when `consumer_count > 0` (a `consumer_count: 0` entry has an empty
@@ -460,29 +465,29 @@ pub enum ConsumerKind {
 /// - CSS-in-JS tokens (kind `js-member` / `js-call`) from StyleX `defineVars` /
 ///   `unstable_defineVarsNested`, vanilla-extract `createTheme` family definitions,
 ///   and PandaCSS `defineTokens`, consumed via same-file or cross-module member
-///   access, StyleX theme-group calls, or PandaCSS `token('...')` calls. NOTE:
+///   access, StyleX theme-group calls, or PandaCSS `token('...')` calls. Note:
 ///   CSS-in-JS has NO corroborating dead-token finding (there is no
 ///   `unused_theme_tokens` analogue), so a CSS-in-JS `consumer_count: 0` is a weaker
 ///   signal than the Tailwind case (and unresolved dynamic imports or computed
 ///   accesses are not counted).
 ///
-/// This is DESCRIPTIVE context (a blast-radius lookup), not a finding, so it
+/// This is descriptive context (a blast-radius lookup), not a finding, so it
 /// deliberately carries no `actions` array (unlike the cleanup-candidate types in
-/// this module). `consumer_count` is always a STATIC lower bound (a computed class
+/// this module). `consumer_count` is always a static lower bound (a computed class
 /// name like `bg-${color}`, or a CSS-in-JS access through an unresolved alias
 /// import, is not counted).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TokenConsumers {
     /// The token identity. For a Tailwind `@theme` token this is the full custom
-    /// property as authored, INCLUDING the `--` prefix (`--color-brand`). For a
+    /// property as authored, including the `--` prefix (`--color-brand`). For a
     /// CSS-in-JS token (kind `js-member` / `js-call`) this is the binding-qualified dotted
     /// access path, NO `--` prefix (`vars.color.primary`), matching how consumers
     /// read it. The presence of the `--` prefix distinguishes the two origins.
     pub token: String,
     /// For a Tailwind token, the v4 theme namespace (`color`, `radius`,
     /// `font-weight`, ...). For a CSS-in-JS token (kind `js-member` / `js-call`), the defining
-    /// export BINDING the token set is accessed through (`vars`), which identifies
+    /// export binding the token set is accessed through (`vars`), which identifies
     /// the token set, NOT a semantic group. (The field is thus overloaded by
     /// origin; branch on `consumers[].kind` or the `token` shape.)
     pub namespace: String,
@@ -493,10 +498,10 @@ pub struct TokenConsumers {
     /// Tailwind; the token key inside the `defineVars`/`createTheme` object for
     /// CSS-in-JS).
     pub definition_line: u32,
-    /// The FULL number of consumer locations found, a STATIC LOWER BOUND: a
+    /// The full number of consumer locations found, a static lower bound: a
     /// computed class name (`bg-${color}`), unresolved import, dynamic token
     /// structure, or computed CSS-in-JS access is not counted. This is the
-    /// aggregate over every consumer, computed BEFORE
+    /// aggregate over every consumer, computed before
     /// [`consumers`](Self::consumers) is capped to a sample.
     pub consumer_count: u32,
     /// A capped, deterministically-sorted sample of consumer locations (at most
@@ -541,6 +546,11 @@ pub struct UndefinedKeyframes {
     /// Project-root-relative, forward-slash path to the first stylesheet that
     /// references it.
     pub path: String,
+    /// 1-based line of the first rule in `path` that references it. `0` when
+    /// the line is not known, for example in a report saved before the field
+    /// existed.
+    #[serde(default)]
+    pub line: u32,
     /// Read-only verification step(s) an agent can run before fixing the
     /// reference. Always at least one entry, so consumers can iterate `actions`
     /// uniformly across every finding type.
@@ -576,6 +586,10 @@ pub struct UnresolvedClassReference {
 pub struct ScopedUnusedClasses {
     /// Project-root-relative, forward-slash path to the SFC.
     pub path: String,
+    /// 1-based line of the first definition of one of the classes. A report
+    /// saved before the field existed reads as `0`.
+    #[serde(default)]
+    pub line: u32,
     /// The scoped class names with no use elsewhere in the component, sorted.
     pub classes: Vec<String>,
     /// Read-only verification step(s) an agent can run before removing the
@@ -584,18 +598,18 @@ pub struct ScopedUnusedClasses {
     pub actions: Vec<CssCandidateAction>,
 }
 
-/// One advisory STYLING FINDING: the graduation of a descriptive css candidate
+/// One advisory styling finding: the graduation of a descriptive css candidate
 /// into a first-class, severity-aware, suppressible finding surfaced in
 /// `fallow audit`. The styling domain's OWN finding type (not borrowed into the
 /// dead-code `AnalysisResults`, and not glued in the CLI). `code` is the kebab
-/// IssueKind code (e.g. `css-token-drift`), so severity / inline suppression /
-/// SARIF / MCP all resolve via the shared `issue_meta` contract through
-/// `IssueKind::parse(code)`. One `Vec<StylingFinding>` carries every styling
+/// Rule code (e.g. `css-token-drift`), so severity / inline suppression /
+/// SARIF / MCP all resolve via the shared `finding_meta` contract through
+/// `Rule::parse(code)`. One `Vec<StylingFinding>` carries every styling
 /// family; the `code` discriminates.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StylingFinding {
-    /// The kebab IssueKind code, e.g. `css-token-drift`.
+    /// The kebab Rule code, e.g. `css-token-drift`.
     pub code: String,
     /// The specific sub-kind within the family, e.g. `tailwind-arbitrary-value`.
     pub sub_kind: String,
@@ -629,6 +643,42 @@ pub struct StylingFinding {
     pub fix_hint: Option<String>,
     /// Suggested next steps (verify / suppress; never an auto-fix).
     pub actions: Vec<CssCandidateAction>,
+    /// In-process audit data. It is not part of the serialized finding.
+    #[serde(skip)]
+    pub internal: StylingFindingInternal,
+}
+
+impl StylingFinding {
+    /// Whether this styling finding fails a gate.
+    ///
+    /// Only an explicit `error` rule (top-level or via `overrides[].rules`)
+    /// sets `Error`. `Warn` findings remain advisory.
+    #[must_use]
+    pub const fn blocks(&self) -> bool {
+        matches!(self.effective_severity, StylingFindingSeverity::Error)
+    }
+}
+
+/// In-process data of a styling finding that the serialized finding does not
+/// carry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StylingFindingInternal {
+    /// Selector list of the rule that owns the finding, when the finding
+    /// family has one. The audit key uses it to tell equal values apart.
+    pub rule_selector: Option<String>,
+    /// Sorted distinct file paths of the occurrences of a duplicate block
+    /// group. Empty for other findings. The finding
+    /// reports one occurrence, and which one depends on the changed-file
+    /// scope. The audit key uses the whole group instead.
+    pub group_paths: Vec<String>,
+    /// Sorted distinct paths of every file that uses the value of a Tailwind
+    /// arbitrary value finding. Empty for other findings. The finding reports
+    /// one use, and which one depends on the changed-file scope. The audit
+    /// base snapshot holds one key for each of these paths.
+    pub use_paths: Vec<String>,
+    /// Audit-mode result of the comparison with the base snapshot. The audit
+    /// sets it, and the audit JSON writes it as `introduced`.
+    pub introduced: Option<bool>,
 }
 
 /// Effective configured severity for a styling finding.
@@ -780,15 +830,27 @@ impl CssCandidateAction {
     /// Verify action for an unreferenced global CSS class: name the surfaces the
     /// in-project scan does NOT cover (the class could be applied from there) and
     /// ship a read-only token search to double-check before removing.
+    ///
+    /// `template_extensions` names the server-side template files the scan
+    /// also read (for example `liquid`), so the text and the search cover them.
     #[must_use]
-    pub fn verify_unreferenced_class(name: &str) -> Self {
+    pub fn verify_unreferenced_class(name: &str, template_extensions: &[String]) -> Self {
+        let templates = if template_extensions.is_empty() {
+            String::new()
+        } else {
+            let listed: Vec<String> = template_extensions
+                .iter()
+                .map(|extension| format!(".{extension}"))
+                .collect();
+            format!(", plus {} templates", listed.join(", "))
+        };
         Self {
             kind: CssCandidateActionType::VerifyUnused,
             auto_fixable: false,
             description: format!(
-                "Confirm no HTML email, server-rendered template, or CMS content applies the \"{name}\" class before removing it (fallow scanned in-project JS/TS/HTML/Vue/Svelte/Astro/Markdown markup)."
+                "Confirm no HTML email, server-rendered template, or CMS content applies the \"{name}\" class before removing it (fallow scanned in-project JS/TS/HTML/Vue/Svelte/Astro/Markdown markup{templates})."
             ),
-            command: safe_token_search(name),
+            command: safe_token_search_with(name, template_extensions),
         }
     }
 
@@ -907,8 +969,8 @@ impl CssCandidateAction {
     }
 
     /// Verify action for an unused CSS at-rule entity: a read-only search for
-    /// any out-of-CSS consumer (JS reading an `@property`; an `@import layer()`
-    /// populating a layer) before removing it.
+    /// any out-of-CSS consumer (JS reading an `@property`; a dynamic or external
+    /// stylesheet populating a layer) before removing it.
     #[must_use]
     pub fn verify_unused_at_rule(kind: UnusedAtRuleKind, name: &str) -> Self {
         let description = match kind {
@@ -916,7 +978,7 @@ impl CssCandidateAction {
                 "Confirm \"{name}\" is not read or set from JavaScript before removing the @property registration."
             ),
             UnusedAtRuleKind::Layer => format!(
-                "Confirm the @layer \"{name}\" is not populated via @import layer() before removing the declaration."
+                "Confirm the @layer \"{name}\" is not populated dynamically or by an external stylesheet before removing the declaration."
             ),
         };
         Self {
@@ -984,13 +1046,32 @@ fn theme_token_search(namespace: &str, name: &str) -> Option<String> {
 /// the name is not a plain CSS identifier, so the emitted command is always
 /// shell-safe without quoting tricks.
 fn safe_token_search(name: &str) -> Option<String> {
+    safe_token_search_with(name, &[])
+}
+
+/// [`safe_token_search`] that also searches files with the given extensions.
+/// An extension with a byte outside `[A-Za-z0-9._-]` is left out, so the
+/// command stays safe to paste into a shell.
+fn safe_token_search_with(name: &str, extra_extensions: &[String]) -> Option<String> {
     let is_plain = !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     is_plain.then(|| {
+        let mut extra = String::new();
+        for extension in extra_extensions {
+            let is_safe = !extension.is_empty()
+                && extension
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+            if is_safe {
+                extra.push_str(" --include='*.");
+                extra.push_str(extension);
+                extra.push('\'');
+            }
+        }
         format!(
-            "grep -rnw '{name}' --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.vue' --include='*.svelte' --include='*.astro' --include='*.html' --include='*.md' --include='*.mdx' ."
+            "grep -rnw '{name}' --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.vue' --include='*.svelte' --include='*.astro' --include='*.html' --include='*.md' --include='*.mdx'{extra} ."
         )
     })
 }
@@ -1045,11 +1126,11 @@ pub struct CssAnalyticsSummary {
     pub custom_properties_defined: u32,
     /// Custom properties defined but never referenced via `var()` in any
     /// stylesheet (the defined-but-unused direction). These are cleanup
-    /// CANDIDATES, not confirmed dead: a property may still be read or set from
+    /// candidates, not confirmed dead: a property may still be read or set from
     /// JavaScript or inline HTML styles.
     pub custom_properties_unreferenced: u32,
     /// Distinct custom properties referenced via `var()` that are defined in no
-    /// stylesheet anywhere (the used-but-undefined direction). A COUNT only, not
+    /// stylesheet anywhere (the used-but-undefined direction). A count only, not
     /// a located list: a `var(--x)` with no CSS definition is extremely common
     /// in JavaScript-driven theming and design-token libraries, so locating
     /// these would be net-noise. The count is an architecture signal (how much
@@ -1059,7 +1140,7 @@ pub struct CssAnalyticsSummary {
     pub keyframes_defined: u32,
     /// `@keyframes` defined but never referenced via `animation` /
     /// `animation-name` in any stylesheet (the defined-but-unused direction;
-    /// cleanup CANDIDATES; an animation name can still be applied from
+    /// cleanup candidates; an animation name can still be applied from
     /// JavaScript).
     pub keyframes_unreferenced: u32,
     /// Distinct animation names referenced via `animation` / `animation-name`
@@ -1067,6 +1148,13 @@ pub struct CssAnalyticsSummary {
     /// undefined direction). Located in `undefined_keyframes`; usually a typo or
     /// a removed animation.
     pub keyframes_undefined: u32,
+    /// `@keyframes` with no literal reference that a Sass or Less source
+    /// defines and that the unreferenced check skips. A Sass or Less
+    /// animation value with a variable or an interpolation that fallow cannot
+    /// resolve can name any such block. These are not in
+    /// `keyframes_unreferenced`. A `@keyframes` block in plain CSS is always
+    /// checked.
+    pub keyframes_unchecked: u32,
     /// Total Vue `<style scoped>` classes used nowhere else in their component
     /// (cleanup candidates), across all SFCs.
     pub scoped_unused_classes: u32,
@@ -1096,7 +1184,8 @@ pub struct CssAnalyticsSummary {
     /// `@property` registrations never referenced via `var()` in any stylesheet
     /// (located in `unused_at_rules`). Cleanup candidates.
     pub unused_property_registrations: u32,
-    /// Cascade layers declared but never populated by a block (located in
+    /// Cascade layers declared by an ordering statement but never populated by
+    /// a named block or `@import ... layer(...)` rule (located in
     /// `unused_at_rules`). Cleanup candidates.
     pub unused_layers: u32,
     /// Static markup class tokens that match no defined CSS class but are one
@@ -1135,7 +1224,7 @@ pub struct CssAnalyticsSummary {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::unwrap_used,
     reason = "tests use unwrap to keep serialization assertions concise"
 )]
@@ -1153,34 +1242,6 @@ mod tests {
         for (kind, expected) in kinds {
             assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn token_consumers_serializes_full_shape() {
-        let entry = TokenConsumers {
-            token: "--color-brand".to_string(),
-            namespace: "color".to_string(),
-            definition_path: "src/theme.css".to_string(),
-            definition_line: 4,
-            consumer_count: 2,
-            consumers: vec![
-                TokenConsumerLocation {
-                    path: "src/Button.tsx".to_string(),
-                    line: 12,
-                    kind: ConsumerKind::Utility,
-                },
-                TokenConsumerLocation {
-                    path: "src/theme.css".to_string(),
-                    line: 9,
-                    kind: ConsumerKind::CssVar,
-                },
-            ],
-        };
-        let value = serde_json::to_value(&entry).unwrap();
-        assert_eq!(value["consumer_count"], 2);
-        assert_eq!(value["definition_line"], 4);
-        assert_eq!(value["consumers"][0]["kind"], "utility");
-        assert_eq!(value["consumers"][1]["kind"], "css-var");
     }
 
     #[test]

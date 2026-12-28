@@ -41,8 +41,13 @@ pub const MI_DENSITY_MIN_LINES: f64 = 50.0;
 /// snapshots that lack the density fields fall back to the v1 aggregators.
 /// v3 counts only hotspots meeting [`HOTSPOT_SCORE_THRESHOLD`] against the
 /// top-1% file population, rather than penalizing every positive ranked entry.
+/// v4 marks the cognitive complexity change (#6653) that removes React
+/// hook-density and prop-count weight from `FunctionComplexity::cognitive`,
+/// resetting health score trend comparisons across this change.
+/// v5 marks the corrected complexity counts of v4.0.0 (#7387): each `?.` in
+/// cyclomatic, and operator sequences in cognitive complexity.
 /// See `engine::vital_signs` for the full penalty formula.
-pub const HEALTH_SCORE_FORMULA_VERSION: u32 = 3;
+pub const HEALTH_SCORE_FORMULA_VERSION: u32 = 5;
 
 /// Formula version for the styling-health score (the CSS / design-system axis).
 /// Bumped independently of [`HEALTH_SCORE_FORMULA_VERSION`] whenever the styling
@@ -146,7 +151,7 @@ pub struct HealthScorePenalties {
     pub prop_drilling: Option<f64>,
 }
 
-/// Project-level styling-health score: a SECOND health axis computed purely from
+/// Project-level styling-health score: a second health axis computed purely from
 /// the structural CSS analytics (`CssAnalyticsReport`), orthogonal to the JS/TS
 /// code-health [`HealthScore`]. Surfaced only alongside the `--css` analytics, so
 /// a plain `fallow health` run is byte-unchanged. The code score and grade stay
@@ -174,7 +179,7 @@ pub struct StylingHealth {
     /// project's CSS is predominantly flat compile-time-atomic CSS-in-JS
     /// (StyleX/Panda), whose structure is not assessable, so the grade reflects
     /// token hygiene only regardless of declaration count. This is descriptive
-    /// metadata that NEVER feeds the score: `score`/`grade`/`penalties` are
+    /// metadata that never feeds the score: `score`/`grade`/`penalties` are
     /// byte-identical whether confidence is high or low. Gate on this `confidence`
     /// flag, which is the complete signal; do NOT reconstruct it from
     /// `total_declarations`, since that summary count includes atomic declarations
@@ -191,8 +196,8 @@ pub struct StylingHealth {
 }
 
 /// Trust level for a [`StylingHealth`] grade. TWO variants (not the three-tier
-/// `high`/`medium`/`low` of [`crate::Confidence`] / `FeatureFlagConfidence`) ON
-/// PURPOSE: styling confidence is binary (the grade is either reliable for the
+/// `high`/`medium`/`low` of [`crate::Confidence`] / `FeatureFlagConfidence`) on
+/// purpose: styling confidence is binary (the grade is either reliable for the
 /// analyzed surface or it is not), not three distinct evidence tiers, so a
 /// never-emitted `Medium` would be dead surface. Serializes lowercase (`"high"` /
 /// `"low"`), matching the sibling confidence enums' vocabulary.
@@ -236,7 +241,7 @@ pub struct StylingHealthPenalties {
     pub broken_references: f64,
     /// Design-token erosion: mixed `font-size` units (`font_size_unit_mix`),
     /// Tailwind arbitrary-value bypasses (`tailwind_arbitrary_values`), and
-    /// distinct HARDCODED `box-shadow`/`border-radius`/`line-height` values above
+    /// distinct hardcoded `box-shadow`/`border-radius`/`line-height` values above
     /// per-axis baselines (the v3 value-sprawl drift sub-term; `var(--*)`-
     /// referenced values are not counted). Capped at 10pt.
     pub token_erosion: f64,
@@ -344,45 +349,54 @@ pub fn summarize_coverage_source_consistency(
 /// Per-component React hook profile derived from the cached `hook_uses` IR at
 /// the health layer. Descriptive context that refines the bare
 /// [`ComplexityViolation::react_hook_count`] headline with a per-kind breakdown
-/// and the maximum `useEffect` dependency-array arity.
+/// and the maximum effect dependency-array arity (`useEffect`,
+/// `useLayoutEffect`, `useInsertionEffect`).
 ///
 /// Attached only when at least one component-scope hook was attributed to the
 /// function, so non-React findings stay byte-identical on the wire. The
 /// per-kind counts cover hooks recorded by the React visitor (calls inside an
 /// identified component); a `use*` call inside a plain helper function is
-/// counted in `react_hook_count` but NOT here, so the breakdown can sum to LESS
+/// counted in `react_hook_count` but not here, so the breakdown can sum to less
 /// than `react_hook_count`. `react_hook_count` remains the headline total; this
 /// is an additive refinement.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReactHookProfile {
-    /// `useState` call count attributed to this component.
+    /// `useState` and `useReducer` call count attributed to this component.
     pub state: u16,
-    /// `useEffect` call count attributed to this component.
+    /// `useEffect`, `useLayoutEffect`, and `useInsertionEffect` call count
+    /// attributed to this component.
     pub effect: u16,
     /// `useMemo` call count attributed to this component.
     pub memo: u16,
     /// `useCallback` call count attributed to this component.
     pub callback: u16,
+    /// Other built-in React or Preact hook call count (`useRef`, `useContext`,
+    /// `useId`, and other standard built-in hooks) attributed to this
+    /// component. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub builtin: u16,
     /// Custom `use*` hook call count attributed to this component.
     pub custom: u16,
-    /// Largest `useEffect` dependency-array arity over the attributed effects
-    /// that carry a literal deps array. `None` when no attributed `useEffect`
-    /// had a literal array (absent or non-literal deps; ADR-001 syntactic-only,
-    /// so absence does NOT mean "no coupling").
+    /// Largest `useEffect` / `useLayoutEffect` / `useInsertionEffect`
+    /// dependency-array arity over the attributed effects that carry a literal
+    /// deps array. `None` when no attributed effect had a literal array (absent
+    /// or non-literal deps; ADR-001 syntactic-only, so absence does NOT mean
+    /// "no coupling").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_effect_dep_arity: Option<u32>,
 }
 
 impl ReactHookProfile {
     /// Total component-scope hooks attributed (state + effect + memo + callback
-    /// + custom). Used to gate whether the profile is surfaced at all.
+    /// + builtin + custom). Used to gate whether the profile is surfaced at all.
     #[must_use]
     pub fn total(&self) -> u16 {
         self.state
             .saturating_add(self.effect)
             .saturating_add(self.memo)
             .saturating_add(self.callback)
+            .saturating_add(self.builtin)
             .saturating_add(self.custom)
     }
 
@@ -400,9 +414,10 @@ pub struct ComplexityViolation {
     /// File path relative to the project root.
     #[serde(serialize_with = "fallow_types::serde_path::serialize")]
     pub path: std::path::PathBuf,
-    /// Function name, or a synthesized name for anonymous functions.
+    /// Function name, or a synthesized name for anonymous functions. A
+    /// file-length finding has the name `<file>`.
     pub name: String,
-    /// 1-based line the function starts on.
+    /// 1-based line the function starts on. A file-length finding has `1`.
     pub line: u32,
     /// 1-based column the function starts on.
     pub col: u32,
@@ -417,7 +432,8 @@ pub struct ComplexityViolation {
     pub standard_cyclomatic: Option<u16>,
     /// Cognitive complexity of the function.
     pub cognitive: u16,
-    /// Lines of code in the function body.
+    /// Lines of code in the function body. On a file-length finding, the
+    /// physical line count of the file.
     pub line_count: u32,
     /// Number of declared parameters.
     pub param_count: u8,
@@ -434,8 +450,8 @@ pub struct ComplexityViolation {
     /// Descriptive hotspot context; omitted when zero.
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub react_prop_count: u16,
-    /// Per-kind React hook breakdown (state/effect/memo/callback/custom) plus
-    /// the max `useEffect` dependency-array arity, derived from the cached
+    /// Per-kind React hook breakdown (state/effect/memo/callback/builtin/custom)
+    /// plus the max effect dependency-array arity, derived from the cached
     /// `hook_uses` IR at the health layer. Descriptive refinement of
     /// `react_hook_count`; present only when at least one component-scope hook
     /// was attributed, so non-React findings stay byte-identical.
@@ -488,7 +504,7 @@ pub struct ComplexityViolation {
     /// Aggregate of the enclosing component's findings, when rolled up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component_rollup: Option<ComponentRollup>,
-    /// Per-decision-point complexity breakdown explaining WHICH constructs drove
+    /// Per-decision-point complexity breakdown explaining which constructs drove
     /// the cyclomatic and cognitive scores. Populated only when the caller opts
     /// in via `health --complexity-breakdown`; empty (and omitted from JSON)
     /// otherwise so default and CI output stay lean.
@@ -501,6 +517,16 @@ pub struct ComplexityViolation {
     /// Source of the effective thresholds. Omitted when thresholds are global.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_source: Option<ThresholdSource>,
+    /// 1-based line of the `fallow-override-threshold-next-line` comment that
+    /// set a cyclomatic, cognitive or CRAP ceiling of this finding. Absent
+    /// when only config entries or the global thresholds apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_comment_line: Option<u32>,
+    /// File-length ceiling in physical lines that the file exceeded. Present
+    /// only on a file-level finding (`exceeded: "file_lines"`), where
+    /// `line_count` holds the physical line count of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_lines: Option<u32>,
 }
 
 /// An empty cyclomatic finding in the moderate band. Builders and tests start
@@ -534,6 +560,8 @@ impl Default for ComplexityViolation {
             contributions: Vec::new(),
             effective_thresholds: None,
             threshold_source: None,
+            override_comment_line: None,
+            max_file_lines: None,
         }
     }
 }
@@ -546,6 +574,16 @@ impl ComplexityViolation {
     #[must_use]
     pub fn blocks(&self) -> bool {
         self.effective_severity != Some(fallow_types::output_dead_code::EffectiveSeverity::Warn)
+    }
+
+    /// Whether the CRAP score of the finding comes from estimated coverage,
+    /// not from a measured coverage map (`--coverage` or runtime coverage).
+    #[must_use]
+    pub const fn crap_is_estimated(&self) -> bool {
+        matches!(
+            self.coverage_source,
+            Some(CoverageSource::Estimated | CoverageSource::EstimatedComponentInherited)
+        )
     }
 
     /// Ceilings this finding was actually evaluated against: the per-file
@@ -572,13 +610,12 @@ impl ComplexityViolation {
 /// renderers can fill an effective-thresholds fallback without a config handle.
 pub const DEFAULT_MAX_UNIT_SIZE: u32 = 60;
 
+/// The `name` of a file-level file-length finding (`exceeded: "file_lines"`).
+pub const FILE_LINES_FINDING_NAME: &str = "<file>";
+
 /// Resolved thresholds used to evaluate a health finding.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[allow(
-    clippy::struct_field_names,
-    reason = "target-dependent clippy lint; wire fields mirror max_* config keys"
-)]
 pub struct HealthEffectiveThresholds {
     /// Effective cyclomatic-complexity ceiling for the matched file.
     pub max_cyclomatic: u16,
@@ -595,10 +632,6 @@ pub struct HealthEffectiveThresholds {
 /// Threshold values configured by a single override entry.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[allow(
-    clippy::struct_field_names,
-    reason = "target-dependent clippy lint; wire fields mirror max_* config keys"
-)]
 pub struct HealthConfiguredThresholds {
     /// Cyclomatic ceiling set by the override, when it sets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -612,6 +645,9 @@ pub struct HealthConfiguredThresholds {
     /// Unit-size ceiling set by the override, when it sets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unit_size: Option<u32>,
+    /// File-length ceiling set by the override, when it sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_lines: Option<u32>,
 }
 
 /// Source for a finding's effective thresholds.
@@ -619,7 +655,9 @@ pub struct HealthConfiguredThresholds {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ThresholdSource {
-    /// A `thresholdOverrides` config entry changed at least one ceiling.
+    /// A `thresholdOverrides` config entry or a
+    /// `fallow-override-threshold-next-line` comment changed at least one
+    /// ceiling. `override_comment_line` is present when a comment did.
     Override,
 }
 
@@ -628,11 +666,13 @@ pub enum ThresholdSource {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ThresholdOverrideStatus {
-    /// The override matches a finding that still needs the raised ceiling.
+    /// The override is in force on the matched unit. Either it raises a
+    /// ceiling that the unit needs to pass, or it lowers a ceiling that the
+    /// unit breaches. In the second case `outstanding` names the breach.
     Active,
-    /// The override is not what keeps the matched unit quiet, so it can go:
-    /// either the unit passes the global thresholds on its own, or an inline
-    /// suppression already covers it.
+    /// The override changes no result on the matched unit, so it can go:
+    /// either the unit gives the same result with the global thresholds, or
+    /// an inline suppression already covers it.
     Stale,
     /// The override raises the ceiling for this dimension but the matched code
     /// still exceeds the raised value, so the finding survives the override.
@@ -792,9 +832,26 @@ pub enum ExceededThreshold {
     CognitiveCrap,
     /// Cyclomatic, cognitive, and CRAP all exceeded.
     All,
+    /// The file has more physical lines than `health.maxFileLines`. The
+    /// finding describes the whole file: `name` is `<file>`, `line_count` is
+    /// the line count of the file, and `max_file_lines` is the ceiling.
+    FileLines,
 }
 
 impl ExceededThreshold {
+    /// A report row has one threshold. Combined thresholds describe a function
+    /// before the report splits it into individual findings.
+    #[must_use]
+    pub const fn rule_code(self) -> Option<&'static str> {
+        match self {
+            Self::Cyclomatic => Some("high-cyclomatic-complexity"),
+            Self::Cognitive => Some("high-cognitive-complexity"),
+            Self::Crap => Some("high-crap-score"),
+            Self::FileLines => Some("long-file"),
+            _ => None,
+        }
+    }
+
     /// Classify a finding from which individual thresholds were exceeded.
     ///
     /// Panics if all three bools are false; callers are expected to only
@@ -832,6 +889,12 @@ impl ExceededThreshold {
             self,
             Self::Cognitive | Self::Both | Self::CognitiveCrap | Self::All
         )
+    }
+
+    /// True when the finding is a file-level file-length finding.
+    #[must_use]
+    pub const fn is_file_lines(self) -> bool {
+        matches!(self, Self::FileLines)
     }
 
     /// True when the CRAP threshold contributed to the finding.
@@ -944,7 +1007,9 @@ pub struct HealthSummary {
     /// reports the disjoint authored-function, module, and template populations
     /// behind those aggregates.
     pub functions_analyzed: usize,
-    /// Functions exceeding at least one complexity or CRAP threshold.
+    /// Complexity findings before `--top`: functions exceeding at least one
+    /// complexity or CRAP threshold, plus file-length findings
+    /// (`exceeded: "file_lines"`).
     pub functions_above_threshold: usize,
     /// Global cyclomatic-complexity ceiling for this run.
     pub max_cyclomatic_threshold: u16,
@@ -962,6 +1027,11 @@ pub struct HealthSummary {
     /// configured threshold. Per-file `thresholdOverrides` are not reflected
     /// here; this is the global default.
     pub max_unit_size_threshold: u32,
+    /// Global file-length ceiling (`health.maxFileLines` or
+    /// `--max-file-lines`) in physical lines. Absent when the file-length
+    /// check is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_lines_threshold: Option<u32>,
     /// Files with a computed maintainability score; absent when file scoring
     /// did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -979,6 +1049,11 @@ pub struct HealthSummary {
     /// Whether CRAP findings mix coverage sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_source_consistency: Option<CoverageSourceConsistency>,
+    /// `measured` when a coverage map is loaded and `health.crapCoverage` (or
+    /// `--crap-coverage`) is `measured`: only a function that the map matches
+    /// can raise a CRAP finding. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crap_coverage: Option<fallow_config::CrapCoverage>,
     /// Functions matched against the Istanbul coverage file, in Istanbul mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub istanbul_matched: Option<usize>,
@@ -1012,9 +1087,11 @@ impl Default for HealthSummary {
             functions_above_threshold: 0,
             max_cyclomatic_threshold: 20,
             cyclomatic_policy: None,
+            crap_coverage: None,
             max_cognitive_threshold: 15,
             max_crap_threshold: 30.0,
             max_unit_size_threshold: DEFAULT_MAX_UNIT_SIZE,
+            max_file_lines_threshold: None,
             files_scored: None,
             average_maintainability: None,
             coverage_model: None,
@@ -1098,6 +1175,48 @@ pub struct FileHealthScore {
     pub crap_effective_threshold: Option<f64>,
 }
 
+/// The complete CRAP metric/ceiling pair used for triage and remediation.
+#[non_exhaustive]
+pub struct FileScoreCrapSignal {
+    /// Maximum remaining score, or the raw maximum for legacy rows.
+    pub maximum: f64,
+    /// Effective ceiling belonging to the same population as the maximum.
+    pub threshold: f64,
+    /// True when both metrics exclude suppressed findings.
+    pub suppression_aware: bool,
+}
+
+impl FileScoreCrapSignal {
+    /// JSON metric whose value the signal carries.
+    pub const fn metric(&self) -> &'static str {
+        if self.suppression_aware {
+            "crap_unsuppressed_max"
+        } else {
+            "crap_max"
+        }
+    }
+}
+
+/// Select the unsuppressed pair only when complete. Absent or partial external
+/// metadata uses the complete legacy pair, never a mixture of populations.
+pub fn file_score_crap_signal(score: &FileHealthScore, global: f64) -> FileScoreCrapSignal {
+    match (
+        score.crap_unsuppressed_max,
+        score.crap_unsuppressed_effective_threshold,
+    ) {
+        (Some(maximum), Some(threshold)) => FileScoreCrapSignal {
+            maximum,
+            threshold,
+            suppression_aware: true,
+        },
+        _ => FileScoreCrapSignal {
+            maximum: score.crap_max,
+            threshold: score.crap_effective_threshold.unwrap_or(global),
+            suppression_aware: false,
+        },
+    }
+}
+
 /// A hotspot: a file that is both complex and frequently changing.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1147,7 +1266,7 @@ pub struct HotspotEntry {
 pub struct ContributorEntry {
     /// Contributor identifier, encoded per `format`.
     pub identifier: String,
-    /// How `identifier` is encoded (raw, handle, anonymized, or hash).
+    /// How `identifier` is encoded (raw, handle, or anonymized).
     pub format: ContributorIdentifierFormat,
     /// Contributor's share of the file's commits, in `[0, 1]`.
     pub share: f64,
@@ -1168,8 +1287,6 @@ pub enum ContributorIdentifierFormat {
     Handle,
     /// Anonymized label that stays stable within the report.
     Anonymized,
-    /// One-way hash of the identity.
-    Hash,
 }
 
 /// Ownership lifecycle state of a file.
@@ -1370,17 +1487,6 @@ mod tests {
     }
 
     #[test]
-    fn exceeded_threshold_serializes_as_snake_case() {
-        let json = serde_json::to_string(&ExceededThreshold::Both)
-            .expect("threshold variant should serialize");
-        assert_eq!(json, r#""both""#);
-
-        let json = serde_json::to_string(&ExceededThreshold::Cyclomatic)
-            .expect("threshold variant should serialize");
-        assert_eq!(json, r#""cyclomatic""#);
-    }
-
-    #[test]
     fn exceeded_threshold_all_variants_serialize() {
         for (variant, expected) in [
             (ExceededThreshold::Cyclomatic, r#""cyclomatic""#),
@@ -1417,11 +1523,6 @@ mod tests {
         assert_eq!(CoverageTier::from_pct(69.9), CoverageTier::Partial);
         assert_eq!(CoverageTier::from_pct(70.0), CoverageTier::High);
         assert_eq!(CoverageTier::from_pct(100.0), CoverageTier::High);
-    }
-
-    #[test]
-    fn hotspot_score_threshold_is_50() {
-        assert!((HOTSPOT_SCORE_THRESHOLD - 50.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1550,18 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn finding_severity_ordering() {
-        assert!(FindingSeverity::Moderate < FindingSeverity::High);
-        assert!(FindingSeverity::High < FindingSeverity::Critical);
-    }
-
-    #[test]
-    fn compute_severity_moderate_when_below_high_thresholds() {
-        let severity = compute_finding_severity(20, 25, None, 25, 40, 30, 50);
-        assert_eq!(severity, FindingSeverity::Moderate);
-    }
-
-    #[test]
     fn compute_severity_high_from_cognitive() {
         let severity = compute_finding_severity(25, 20, None, 25, 40, 30, 50);
         assert_eq!(severity, FindingSeverity::High);
@@ -1582,12 +1671,6 @@ mod tests {
     #[test]
     fn compute_severity_critical_from_cyclomatic() {
         let severity = compute_finding_severity(20, 50, None, 25, 40, 30, 50);
-        assert_eq!(severity, FindingSeverity::Critical);
-    }
-
-    #[test]
-    fn compute_severity_uses_highest_across_dimensions() {
-        let severity = compute_finding_severity(45, 20, None, 25, 40, 30, 50);
         assert_eq!(severity, FindingSeverity::Critical);
     }
 

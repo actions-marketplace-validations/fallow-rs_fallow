@@ -1,4 +1,4 @@
-//! `fallow trace-error [FILE|-]`: resolve a runtime stack trace's frames
+//! `fallow trace error [FILE|-]`: resolve a runtime stack trace's frames
 //! against the project graph.
 //!
 //! Its own surface (`kind: "trace-error"`, `schema_version: "1"`), like the
@@ -8,31 +8,30 @@
 //! failed analysis exits 2.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
-use fallow_config::{OutputFormat, ProductionAnalysis};
+use fallow_config::OutputFormat;
 use fallow_engine::trace_error::MAX_STACK_TRACE_BYTES;
 use fallow_types::trace_error::{ErrorTrace, FrameResolution};
 
-use crate::error::emit_error;
+use crate::error::emit_input_error;
+use crate::exit_codes::INVALID_INPUT;
 use crate::report;
-use crate::report::sink::outln;
-use crate::{ConfigLoadOptions, load_config_for_analysis};
+use crate::report::sink::{outln, textln};
 
 /// The stdin sentinel, matching `--diff-file -`.
 const STDIN_SENTINEL: &str = "-";
 
-/// Options for `fallow trace-error`.
+/// Options for `fallow trace error`.
 pub struct TraceErrorOptions<'a> {
     pub root: &'a Path,
-    pub config_path: &'a Option<PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
-    pub no_cache: bool,
-    pub threads: usize,
     pub quiet: bool,
-    pub allow_remote_extends: bool,
+    /// Resolves the run of the command line. The command calls it after its
+    /// own checks of the command line.
+    pub resolve: crate::cli_production::ResolveRun<'a>,
     /// The trace file, or `-` / `None` to read stdin.
     pub trace_file: Option<&'a str>,
 }
@@ -42,36 +41,23 @@ pub fn run_trace_error(opts: &TraceErrorOptions<'_>) -> ExitCode {
     let (input, source) = match read_trace(opts.root, opts.trace_file) {
         Ok(pair) => pair,
         Err((message, hint)) => {
-            return crate::error::emit_error_with_hint(&message, hint, 2, opts.output);
+            return crate::error::emit_error_with_hint(&message, hint, INVALID_INPUT, opts.output);
         }
     };
 
-    let config = match load_config_for_analysis(
-        opts.root,
-        opts.config_path,
-        ConfigLoadOptions {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production_override: None,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-        ProductionAnalysis::DeadCode,
-    ) {
-        Ok(config) => config,
+    let run = match (opts.resolve)() {
+        Ok(run) => run,
         Err(code) => return code,
     };
-
-    let session = match fallow_engine::session::AnalysisSession::from_resolved_config(config) {
-        Ok(session) => session,
-        Err(err) => return emit_error(&format!("Analysis error: {err}"), 2, opts.output),
+    let session = match crate::cli_production::dead_code_runnable(&run, opts.output) {
+        Ok(runnable) => runnable.open_session(),
+        Err(code) => return code,
     };
 
     let trace = match fallow_engine::trace_error::trace_error_with_session(&session, &input, source)
     {
         Ok(trace) => trace,
-        Err(err) => return emit_error(&format!("Analysis error: {err}"), 2, opts.output),
+        Err(err) => return emit_input_error(&format!("Analysis error: {err}"), opts.output),
     };
 
     emit_trace_error(trace, opts)
@@ -169,23 +155,22 @@ fn emit_trace_error(trace: ErrorTrace, opts: &TraceErrorOptions<'_>) -> ExitCode
             ) {
                 Ok(value) => value,
                 Err(err) => {
-                    return emit_error(
+                    return emit_input_error(
                         &format!("failed to serialize trace-error output: {err}"),
-                        2,
                         opts.output,
                     );
                 }
             };
-            report::emit_report_json(&value, "trace-error", opts.json_style)
+            report::emit_report_json(value, "trace-error", opts.json_style)
         }
         OutputFormat::Human => {
             print_human(&trace, opts.quiet);
             ExitCode::SUCCESS
         }
         _ => crate::error::emit_error_with_hint(
-            "trace-error supports --format json or human",
+            "trace error supports --format json or human",
             "re-run with `--format json` for a machine-readable answer, or drop `--format`",
-            2,
+            INVALID_INPUT,
             opts.output,
         ),
     }
@@ -194,7 +179,7 @@ fn emit_trace_error(trace: ErrorTrace, opts: &TraceErrorOptions<'_>) -> ExitCode
 /// The next step for an input that produced no frames, and the one thing the
 /// help text does not make obvious at the point of failure.
 const PIPE_HINT: &str =
-    "pass a stack-trace file, or pipe one: `node app.js 2>&1 | fallow trace-error -`";
+    "pass a stack-trace file, or pipe one: `node app.js 2>&1 | fallow trace error -`";
 
 /// The remedy for an input over the size ceiling. The frames that matter sit at
 /// the top of a stack, so trimming is a real fix rather than a workaround.
@@ -204,9 +189,9 @@ const TRIM_HINT: &str =
 fn print_human(trace: &ErrorTrace, quiet: bool) {
     outln!("Stack-trace frames (syntactic; OFF the ranked path)");
     outln!();
-    outln!("  source: {}", trace.source);
+    textln!("  source: {}", trace.source);
     if let Some(header) = &trace.header {
-        outln!("  error:  {header}");
+        textln!("  error:  {header}");
     }
     outln!();
     if trace.frames.is_empty() {
@@ -225,7 +210,7 @@ fn print_human(trace: &ErrorTrace, quiet: bool) {
             (Some(file), None) => file.clone(),
             (None, _) => "<no location>".to_string(),
         };
-        outln!(
+        textln!(
             "  [{}] {} {} [{}/{}]",
             frame.index,
             frame.function.as_deref().unwrap_or("<anonymous>"),
@@ -243,7 +228,7 @@ fn print_human(trace: &ErrorTrace, quiet: bool) {
             let line = candidate
                 .line
                 .map_or_else(String::new, |line| format!(":{line}"));
-            outln!(
+            textln!(
                 "        -> {}{} {}{} ({})",
                 candidate.file,
                 line,
@@ -264,7 +249,7 @@ fn print_human(trace: &ErrorTrace, quiet: bool) {
         if (frame.resolution != FrameResolution::Resolved || frame.line_mismatch)
             && last_reason != Some(frame.reason.as_str())
         {
-            outln!("        {}", frame.reason);
+            textln!("        {}", frame.reason);
             last_reason = Some(&frame.reason);
         }
     }
@@ -274,17 +259,17 @@ fn print_human(trace: &ErrorTrace, quiet: bool) {
     // human output while the JSON payload keeps it either way.
     if !quiet {
         outln!();
-        outln!("{}", trace.reason);
+        textln!("{}", trace.reason);
     }
 }
 
 /// The empty state: one statement of the fact, then what to do about it.
 ///
-/// It used to state the same thing three times (a literal `No stack frames
-/// recognised.`, a counts line that was all zeroes, and the prose `reason`) and
-/// then stop, with no next step and nothing saying the input can be piped. The
-/// unparsed-line count is folded into the sentence rather than left on a counts
-/// line so it survives `--quiet`, which drops prose.
+/// It states the fact once, instead of a literal `No stack frames recognised.`,
+/// a counts line of zeroes and the prose `reason`, and it names the next step,
+/// including that the input can be piped. The unparsed-line count is folded
+/// into the sentence rather than left on a counts line so it survives
+/// `--quiet`, which drops prose.
 fn print_empty_human(trace: &ErrorTrace) {
     let unparsed = trace.counts.unparsed_lines;
     if unparsed > 0 {

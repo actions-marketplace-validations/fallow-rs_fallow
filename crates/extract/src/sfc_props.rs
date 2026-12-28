@@ -17,39 +17,15 @@
 //! the detector skips the whole file rather than risk a false positive.
 
 use crate::js_text::JsText;
-use fallow_types::extract::{ComponentEmit, ComponentProp};
+use fallow_types::extract::{ComponentEmit, ComponentProp, ComponentPropSource};
 use oxc_ast::ast::*;
 use oxc_semantic::SemanticBuilder;
+use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Result of harvesting `defineProps` from a `<script setup>` program.
-#[derive(Debug, Default)]
-pub struct DefinePropsHarvest {
-    /// Declared props with their span and `used_in_script` flag. The
-    /// `used_in_template` flag is left `false` here and set in `apply_template_usage`.
-    pub props: Vec<ComponentProp>,
-    /// `defineProps` had a type-reference type argument (names unharvestable).
-    pub has_unharvestable_props: bool,
-    /// The `defineProps` return is rest-destructured (`const { ...rest } = ...`).
-    pub has_props_attrs_fallthrough: bool,
-    /// `defineExpose(...)` was called.
-    pub has_define_expose: bool,
-    /// `defineModel(...)` was called.
-    pub has_define_model: bool,
-    /// The `defineProps` return binding name (`const props = defineProps(...)`),
-    /// used by the template scanner to credit `props.<name>` member accesses in
-    /// the template. `None` for the destructure form.
-    pub props_return_binding: Option<String>,
-    /// Prop fields whose declared type is an array of a non-builtin class,
-    /// keyed by prop field name -> element class name (`items` -> `Util` for
-    /// `defineProps<{ items: Util[] }>()`). Consumed in `sfc.rs` to record
-    /// `props.<field>` -> element class into the visitor's
-    /// `array_binding_element_types` map so a Vue `v-for="(util) of props.items"`
-    /// types the loop item to the element class (issue #1711). Only the inline
-    /// TS literal form is harvested; only non-builtin array element types are
-    /// recorded (over-credit only, never a false positive).
-    pub props_array_element_types: FxHashMap<String, String>,
-}
+#[path = "sfc_prop_harvest.rs"]
+mod harvest;
+pub use harvest::{DefinePropsHarvest, PropFlags};
 
 /// Harvest `defineProps` declared props and abstain flags from a `<script setup>`
 /// program. The byte spans returned are RELATIVE to the script body; the caller
@@ -109,7 +85,9 @@ fn scan_define_props_statement(
                 let Some(call) = unwrap_define_props_call(init) else {
                     continue;
                 };
-                if scan.prop_names.is_empty() && !harvest.has_unharvestable_props {
+                if scan.prop_names.is_empty()
+                    && !harvest.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS)
+                {
                     collect_define_props_names(
                         call,
                         &mut scan.prop_names,
@@ -131,7 +109,7 @@ fn scan_define_props_statement(
             if let Expression::CallExpression(call) = &expr_stmt.expression {
                 inspect_macro_call(call, harvest);
                 if scan.prop_names.is_empty()
-                    && !harvest.has_unharvestable_props
+                    && !harvest.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS)
                     && let Some(inner) = unwrap_define_props_call(&expr_stmt.expression)
                 {
                     collect_define_props_names(
@@ -165,7 +143,7 @@ fn finalize_define_props(
     // `someFn(props)`, `return props`) consumes every prop opaquely, the
     // script-side analog of `v-bind="props"`. Abstain on the whole file.
     if props_used_whole {
-        harvest.has_props_attrs_fallthrough = true;
+        harvest.flags.insert(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
     }
 
     for (name, span_start) in scan.prop_names {
@@ -184,11 +162,11 @@ fn finalize_define_props(
             span_start,
             used_in_script,
             used_in_template: false,
-            // Vue: one component per `.vue` file; the detector derives the
-            // component name from the file stem, so this stays empty.
+            // One component per file: the detector takes its name from the file stem.
             component: String::new(),
             // React-only forward-vs-consume signal; Vue does not compute it.
             used_outside_forward: false,
+            source: ComponentPropSource::Binding,
         });
     }
 
@@ -267,12 +245,11 @@ pub fn harvest_svelte_props(program: &Program<'_>) -> DefinePropsHarvest {
             span_start,
             used_in_script,
             used_in_template: false,
-            // Svelte: one component per `.svelte` file; the detector (a future
-            // consumer) derives the component name from the file stem, so this
-            // stays empty, matching the Vue harvest.
+            // One component per file: the detector takes its name from the file stem.
             component: String::new(),
             // React-only forward-vs-consume signal; Svelte does not compute it.
             used_outside_forward: false,
+            source: ComponentPropSource::Binding,
         });
     }
 
@@ -301,37 +278,30 @@ fn bind_svelte_props_target(
     prop_names: &mut Vec<(String, u32)>,
     harvest: &mut DefinePropsHarvest,
 ) {
-    match id {
-        // `let p = $props()`: every prop reached opaquely through `p.x`. Abstain.
-        BindingPattern::BindingIdentifier(_) => {
-            harvest.has_unharvestable_props = true;
-        }
-        BindingPattern::ObjectPattern(pattern) => {
-            for prop in &pattern.properties {
-                if let Some(local) = binding_local_name(&prop.value) {
-                    destructured_locals.insert(local.to_string());
-                    if let Some(prop_name) = property_key_name(&prop.key) {
-                        prop_names.push((prop_name.clone(), prop.span.start));
-                        prop_aliases.insert(prop_name, local.to_string());
-                    } else {
-                        // A computed key (`{ [k]: v }`) hides the declared name.
-                        harvest.has_unharvestable_props = true;
-                    }
+    if let BindingPattern::ObjectPattern(pattern) = id {
+        for prop in &pattern.properties {
+            if let Some(local) = binding_local_name(&prop.value) {
+                destructured_locals.insert(local.to_string());
+                if let Some(prop_name) = property_key_name(&prop.key) {
+                    prop_names.push((prop_name.clone(), prop.span.start));
+                    prop_aliases.insert(prop_name, local.to_string());
                 } else {
-                    // A nested object/array destructure (`{ a: { x } }`):
-                    // `binding_local_name` is `None` for non-flat patterns. The
-                    // declared prop name is unenumerable in flat form. Abstain.
-                    harvest.has_unharvestable_props = true;
+                    // A computed key (`{ [k]: v }`) hides the declared name.
+                    harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                 }
-            }
-            // A rest element (`{ a, ...rest }`) carries arbitrary props opaquely.
-            if pattern.rest.is_some() {
-                harvest.has_props_attrs_fallthrough = true;
+            } else {
+                // A nested object/array destructure (`{ a: { x } }`):
+                // `binding_local_name` is `None` for non-flat patterns. The
+                // declared prop name is unenumerable in flat form. Abstain.
+                harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
             }
         }
-        // Any other binding shape (an array pattern, an assignment pattern at the
-        // top level): unenumerable. Abstain.
-        _ => harvest.has_unharvestable_props = true,
+        // A rest element (`{ a, ...rest }`) carries arbitrary props opaquely.
+        if pattern.rest.is_some() {
+            harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
+        }
+    } else {
+        harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
     }
 }
 
@@ -364,8 +334,12 @@ fn simple_callee_name<'a>(callee: &Expression<'a>) -> Option<&'a str> {
 fn inspect_macro_call(call: &CallExpression<'_>, harvest: &mut DefinePropsHarvest) {
     if let Some(name) = simple_callee_name(&call.callee) {
         match name {
-            "defineExpose" => harvest.has_define_expose = true,
-            "defineModel" => harvest.has_define_model = true,
+            "defineExpose" => {
+                harvest.flags = harvest.flags.with(PropFlags::HAS_DEFINE_EXPOSE);
+            }
+            "defineModel" => {
+                harvest.flags = harvest.flags.with(PropFlags::HAS_DEFINE_MODEL);
+            }
             _ => {}
         }
     }
@@ -396,7 +370,7 @@ fn collect_define_props_names(
                             // yields None and simply records nothing.
                             if let Some(element_type) =
                                 sig.type_annotation.as_deref().and_then(|annotation| {
-                                    crate::visitor::infer_props_field_array_element_type(
+                                    crate::visitor::array_element_type_from_type(
                                         &annotation.type_annotation,
                                     )
                                 })
@@ -409,7 +383,9 @@ fn collect_define_props_names(
                 }
                 // A type reference (`defineProps<Props>()`) or any non-literal
                 // type argument: names require cross-file resolution. Abstain.
-                _ => harvest.has_unharvestable_props = true,
+                _ => {
+                    harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
+                }
             }
         }
         return;
@@ -420,17 +396,14 @@ fn collect_define_props_names(
         match first {
             Expression::ObjectExpression(obj) => {
                 for prop in &obj.properties {
-                    match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            if let Some(name) = property_key_name(&p.key) {
-                                prop_names.push((name, p.span.start));
-                            }
+                    if let Some(key) = prop.key() {
+                        if let Some(name) = property_key_name(key) {
+                            prop_names.push((name, prop.span().start));
                         }
+                    } else {
                         // Spread inside the props object (`{ ...base }`) hides
                         // names: abstain on the whole file.
-                        ObjectPropertyKind::SpreadProperty(_) => {
-                            harvest.has_unharvestable_props = true;
-                        }
+                        harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                     }
                 }
             }
@@ -441,12 +414,14 @@ fn collect_define_props_names(
                         prop_names.push((lit.value.text().into_owned(), lit.span.start));
                     } else if !matches!(element, ArrayExpressionElement::Elision(_)) {
                         // A non-literal array element (spread / computed): abstain.
-                        harvest.has_unharvestable_props = true;
+                        harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                     }
                 }
             }
             // A non-object, non-array argument (an identifier / call): abstain.
-            _ => harvest.has_unharvestable_props = true,
+            _ => {
+                harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
+            }
         }
     }
 }
@@ -499,7 +474,7 @@ fn bind_define_props_target(
             // A rest element (`const { ...rest } = defineProps()`) can carry any
             // prop indirectly: set the fallthrough abstain.
             if pattern.rest.is_some() {
-                harvest.has_props_attrs_fallthrough = true;
+                harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
             }
         }
         _ => {}
@@ -640,7 +615,7 @@ pub fn harvest_astro_props(program: &Program<'_>) -> DefinePropsHarvest {
         (visitor.member_used, visitor.whole_object_use)
     };
     if whole_object_use {
-        harvest.has_props_attrs_fallthrough = true;
+        harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
     }
 
     // Script usage: resolved references for destructured locals, member access on
@@ -652,7 +627,7 @@ pub fn harvest_astro_props(program: &Program<'_>) -> DefinePropsHarvest {
         |binding| collect_prop_binding_usage(program, binding),
     );
     if binding_whole {
-        harvest.has_props_attrs_fallthrough = true;
+        harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
     }
 
     for (name, span_start) in scan.prop_names {
@@ -671,10 +646,10 @@ pub fn harvest_astro_props(program: &Program<'_>) -> DefinePropsHarvest {
             span_start,
             used_in_script,
             used_in_template: false,
-            // One component per `.astro` file; the detector derives the name from
-            // the file stem, so this stays empty (as for Vue/Svelte).
+            // One component per file: the detector takes its name from the file stem.
             component: String::new(),
             used_outside_forward: false,
+            source: ComponentPropSource::Binding,
         });
     }
     harvest
@@ -694,7 +669,7 @@ fn scan_astro_props_statement(
         } else {
             // `interface Props extends ImportedBase`: the inherited names require
             // cross-file resolution. Abstain.
-            harvest.has_unharvestable_props = true;
+            harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
         }
         return;
     }
@@ -704,7 +679,9 @@ fn scan_astro_props_statement(
                 collect_ts_signature_props(&lit.members, &mut scan.prop_names);
             }
             // `type Props = ImportedType` / union / intersection: unresolvable.
-            _ => harvest.has_unharvestable_props = true,
+            _ => {
+                harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
+            }
         }
         return;
     }
@@ -820,11 +797,11 @@ fn bind_astro_props_target(
                 } else {
                     // A computed key over a nested pattern (`{ [k]: { x } }`):
                     // the declared prop name is unknowable. Abstain.
-                    harvest.has_unharvestable_props = true;
+                    harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                 }
             }
             if pattern.rest.is_some() {
-                harvest.has_props_attrs_fallthrough = true;
+                harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
             }
         }
         // An array destructure of `Astro.props` (`const [a, b] = Astro.props`):
@@ -837,7 +814,7 @@ fn bind_astro_props_target(
         // abstain rather than risk a false flag, mirroring the Svelte harvest's
         // conservative catch-all.
         BindingPattern::ArrayPattern(_) | BindingPattern::AssignmentPattern(_) => {
-            harvest.has_unharvestable_props = true;
+            harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
         }
     }
 }
@@ -895,6 +872,8 @@ pub struct DefineEmitsHarvest {
     /// used by the template scanner to credit `<emit>('<name>')` calls in the
     /// template. `None` when no harvestable bound emit exists.
     pub emit_binding: Option<String>,
+    /// VueUse model refs with the `update:` events of their setters.
+    pub model_refs: Vec<(String, Vec<String>)>,
 }
 
 /// Harvest `defineEmits` declared event names, abstain flags, and per-event
@@ -999,15 +978,17 @@ fn finalize_define_emits(
         used_whole: false,
     };
     oxc_ast_visit::Visit::visit_program(&mut visitor, program);
-    if visitor.has_dynamic_emit {
-        harvest.has_dynamic_emit = true;
-    }
-    if visitor.used_whole {
-        harvest.has_emit_whole_object_use = true;
-    }
+    harvest.has_dynamic_emit |= visitor.has_dynamic_emit;
+    harvest.has_emit_whole_object_use |= visitor.used_whole;
+    let model_refs = crate::sfc_use_vmodel::harvest_model_refs(
+        program,
+        emit_names.iter().map(|(name, _)| name.as_str()),
+    );
+    harvest.has_dynamic_emit |= model_refs.dynamic;
+    harvest.model_refs = model_refs.refs;
 
     for (name, span_start) in emit_names {
-        let used = visitor.emitted.contains(&name);
+        let used = visitor.emitted.contains(&name) || model_refs.written.contains(&name);
         harvest.emits.push(ComponentEmit {
             name,
             span_start,
@@ -1259,12 +1240,9 @@ fn options_has_mixin_or_extends(obj: &ObjectExpression<'_>) -> bool {
 /// property). A `setup` receives the props object as its first parameter and can
 /// read any prop opaquely, so the caller credits a whole-object props use.
 fn options_has_setup_method(obj: &ObjectExpression<'_>) -> bool {
-    obj.properties.iter().any(|prop| match prop {
-        ObjectPropertyKind::ObjectProperty(p) => {
-            property_key_name(&p.key).as_deref() == Some("setup")
-        }
-        ObjectPropertyKind::SpreadProperty(_) => false,
-    })
+    obj.properties
+        .iter()
+        .any(|prop| prop.key().and_then(property_key_name).as_deref() == Some("setup"))
 }
 
 /// Harvest Options-API declared props and abstain flags from a non-setup
@@ -1278,14 +1256,14 @@ pub fn harvest_options_api_props(program: &Program<'_>) -> DefinePropsHarvest {
     let mut has_type_generic = false;
     let Some(obj) = find_options_object(program, &mut has_type_generic) else {
         if has_type_generic {
-            harvest.has_unharvestable_props = true;
+            harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
         }
         return harvest;
     };
 
     // A mixin / base component is an opaque additional source of prop reads.
     if options_has_mixin_or_extends(obj) {
-        harvest.has_unharvestable_props = true;
+        harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
     }
 
     // A `setup(props)` method receives the whole props object as its first
@@ -1293,7 +1271,7 @@ pub fn harvest_options_api_props(program: &Program<'_>) -> DefinePropsHarvest {
     // whole-object props use (the script-side analog of `v-bind="props"`) rather
     // than risk a false positive. Reuses the existing fallthrough abstain.
     if options_has_setup_method(obj) {
-        harvest.has_props_attrs_fallthrough = true;
+        harvest.flags = harvest.flags.with(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
     }
 
     let mut prop_names: Vec<(String, u32)> = Vec::new();
@@ -1311,7 +1289,7 @@ pub fn harvest_options_api_props(program: &Program<'_>) -> DefinePropsHarvest {
     // caller (whole-object props use).
     let usage = collect_this_member_usage(program);
     if usage.has_dynamic_this {
-        harvest.has_props_attrs_fallthrough = true;
+        harvest.flags.insert(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
     }
 
     for (name, span_start) in prop_names {
@@ -1325,11 +1303,11 @@ pub fn harvest_options_api_props(program: &Program<'_>) -> DefinePropsHarvest {
             span_start,
             used_in_script,
             used_in_template: false,
-            // Vue: one component per `.vue` file; the detector derives the name
-            // from the file stem, so this stays empty.
+            // One component per file: the detector takes its name from the file stem.
             component: String::new(),
             // React-only forward-vs-consume signal; Vue does not compute it.
             used_outside_forward: false,
+            source: ComponentPropSource::Binding,
         });
     }
 
@@ -1350,21 +1328,10 @@ fn collect_options_prop_names(
         // `props: { foo: { type: String }, bar: Number }`.
         Expression::ObjectExpression(obj) => {
             for prop in &obj.properties {
-                match prop {
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        if let Some(name) = property_key_name(&p.key) {
-                            // Anchor on the property span, matching the setup
-                            // object form (`p.span.start`).
-                            prop_names.push((name, p.span.start));
-                        } else {
-                            // A computed key (`[dynamic]: {...}`) hides the name.
-                            harvest.has_unharvestable_props = true;
-                        }
-                    }
-                    // `{ ...sharedProps }` hides names: abstain.
-                    ObjectPropertyKind::SpreadProperty(_) => {
-                        harvest.has_unharvestable_props = true;
-                    }
+                if let Some(name) = prop.key().and_then(property_key_name) {
+                    prop_names.push((name, prop.span().start));
+                } else {
+                    harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                 }
             }
         }
@@ -1374,12 +1341,14 @@ fn collect_options_prop_names(
                 if let ArrayExpressionElement::StringLiteral(lit) = element {
                     prop_names.push((lit.value.text().into_owned(), lit.span.start));
                 } else if !matches!(element, ArrayExpressionElement::Elision(_)) {
-                    harvest.has_unharvestable_props = true;
+                    harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
                 }
             }
         }
         // `props: sharedProps` (an identifier) or any other shape: unharvestable.
-        _ => harvest.has_unharvestable_props = true,
+        _ => {
+            harvest.flags = harvest.flags.with(PropFlags::HAS_UNHARVESTABLE_PROPS);
+        }
     }
 }
 
@@ -1422,9 +1391,7 @@ pub fn harvest_options_api_emits(program: &Program<'_>) -> DefineEmitsHarvest {
     }
 
     let usage = collect_this_member_usage(program);
-    if usage.has_dynamic_emit {
-        harvest.has_dynamic_emit = true;
-    }
+    harvest.has_dynamic_emit |= usage.has_dynamic_emit;
 
     for (name, span_start) in emit_names {
         let used = usage.emitted.contains(&name);
@@ -1451,17 +1418,10 @@ fn collect_options_emit_names(
     match value {
         Expression::ObjectExpression(obj) => {
             for prop in &obj.properties {
-                match prop {
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        if let Some(name) = property_key_name(&p.key) {
-                            emit_names.push((name, p.span.start));
-                        } else {
-                            harvest.has_unharvestable_emits = true;
-                        }
-                    }
-                    ObjectPropertyKind::SpreadProperty(_) => {
-                        harvest.has_unharvestable_emits = true;
-                    }
+                if let Some(name) = prop.key().and_then(property_key_name) {
+                    emit_names.push((name, prop.span().start));
+                } else {
+                    harvest.has_unharvestable_emits = true;
                 }
             }
         }
@@ -1593,7 +1553,7 @@ mod tests {
                     h.props.iter().any(|p| p.name == "bar"),
                     "expected bar in props"
                 );
-                assert!(!h.has_unharvestable_props);
+                assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -1604,7 +1564,7 @@ mod tests {
             let h = harvest_define_props(prog);
             assert!(h.props.iter().any(|p| p.name == "title"));
             assert!(h.props.iter().any(|p| p.name == "count"));
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1616,7 +1576,7 @@ mod tests {
                 let h = harvest_define_props(prog);
                 assert!(h.props.iter().any(|p| p.name == "foo"));
                 assert!(h.props.iter().any(|p| p.name == "bar"));
-                assert!(!h.has_unharvestable_props);
+                assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -1626,7 +1586,7 @@ mod tests {
         with_ts_program("const props = defineProps<MyProps>()", |prog| {
             let h = harvest_define_props(prog);
             assert!(h.props.is_empty());
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1634,7 +1594,7 @@ mod tests {
     fn define_props_runtime_object_spread_sets_unharvestable() {
         with_ts_program("const props = defineProps({ ...baseProps })", |prog| {
             let h = harvest_define_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1642,7 +1602,7 @@ mod tests {
     fn define_props_runtime_non_object_arg_sets_unharvestable() {
         with_ts_program("const props = defineProps(sharedProps)", |prog| {
             let h = harvest_define_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1650,7 +1610,7 @@ mod tests {
     fn define_props_array_non_literal_element_sets_unharvestable() {
         with_ts_program("const props = defineProps([computedName])", |prog| {
             let h = harvest_define_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1665,7 +1625,7 @@ mod tests {
             |prog| {
                 let h = harvest_define_props(prog);
                 assert!(h.props.iter().any(|p| p.name == "size"));
-                assert!(!h.has_unharvestable_props);
+                assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -1680,7 +1640,7 @@ mod tests {
             "const props = defineProps(['x']); const m = defineModel()",
             |prog| {
                 let h = harvest_define_props(prog);
-                assert!(h.has_define_model);
+                assert!(h.flags.contains(PropFlags::HAS_DEFINE_MODEL));
             },
         );
     }
@@ -1691,7 +1651,7 @@ mod tests {
             "const props = defineProps(['x']); const e = defineExpose({ count: 1 })",
             |prog| {
                 let h = harvest_define_props(prog);
-                assert!(h.has_define_expose);
+                assert!(h.flags.contains(PropFlags::HAS_DEFINE_EXPOSE));
             },
         );
     }
@@ -1702,8 +1662,8 @@ mod tests {
             "const props = defineProps(['x']); const x = someFn()",
             |prog| {
                 let h = harvest_define_props(prog);
-                assert!(!h.has_define_model);
-                assert!(!h.has_define_expose);
+                assert!(!h.flags.contains(PropFlags::HAS_DEFINE_MODEL));
+                assert!(!h.flags.contains(PropFlags::HAS_DEFINE_EXPOSE));
             },
         );
     }
@@ -1726,7 +1686,7 @@ mod tests {
         with_ts_program("console.log('hello')", |prog| {
             let h = harvest_define_props(prog);
             assert!(h.props.is_empty());
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1738,7 +1698,7 @@ mod tests {
     fn destructure_rest_element_sets_fallthrough() {
         with_ts_program("const { foo, ...rest } = defineProps(['foo'])", |prog| {
             let h = harvest_define_props(prog);
-            assert!(h.has_props_attrs_fallthrough);
+            assert!(h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
         });
     }
 
@@ -1746,7 +1706,7 @@ mod tests {
     fn destructure_plain_props_no_fallthrough() {
         with_ts_program("const { foo } = defineProps(['foo'])", |prog| {
             let h = harvest_define_props(prog);
-            assert!(!h.has_props_attrs_fallthrough);
+            assert!(!h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
         });
     }
 
@@ -1786,7 +1746,7 @@ mod tests {
             ",
             |prog| {
                 let h = harvest_define_props(prog);
-                assert!(h.has_props_attrs_fallthrough);
+                assert!(h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
             },
         );
     }
@@ -1805,7 +1765,7 @@ mod tests {
             |prog| {
                 let h = harvest_define_props(prog);
                 assert!(
-                    h.has_props_attrs_fallthrough,
+                    h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH),
                     "toRefs(props) is a whole-object use"
                 );
             },
@@ -1972,7 +1932,7 @@ mod tests {
                 let h = harvest_options_api_props(prog);
                 assert!(h.props.iter().any(|p| p.name == "title"));
                 assert!(h.props.iter().any(|p| p.name == "count"));
-                assert!(!h.has_unharvestable_props);
+                assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -1983,7 +1943,7 @@ mod tests {
             let h = harvest_options_api_props(prog);
             assert!(h.props.iter().any(|p| p.name == "label"));
             assert!(h.props.iter().any(|p| p.name == "disabled"));
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1991,7 +1951,7 @@ mod tests {
     fn options_api_props_identifier_sets_unharvestable() {
         with_ts_program("export default { props: sharedProps }", |prog| {
             let h = harvest_options_api_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -1999,7 +1959,7 @@ mod tests {
     fn options_api_props_spread_in_object_sets_unharvestable() {
         with_ts_program("export default { props: { ...base } }", |prog| {
             let h = harvest_options_api_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2043,7 +2003,7 @@ mod tests {
     fn options_api_define_component_type_generic_sets_unharvestable() {
         with_ts_program("export default defineComponent<MyProps>()", |prog| {
             let h = harvest_options_api_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2053,7 +2013,7 @@ mod tests {
             "export default { mixins: [BaseMixin], props: ['x'] }",
             |prog| {
                 let h = harvest_options_api_props(prog);
-                assert!(h.has_unharvestable_props);
+                assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -2064,7 +2024,7 @@ mod tests {
             "export default { extends: BaseComponent, props: ['x'] }",
             |prog| {
                 let h = harvest_options_api_props(prog);
-                assert!(h.has_unharvestable_props);
+                assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
             },
         );
     }
@@ -2075,7 +2035,7 @@ mod tests {
             "export default { props: ['x'], setup(props) { return {} } }",
             |prog| {
                 let h = harvest_options_api_props(prog);
-                assert!(h.has_props_attrs_fallthrough);
+                assert!(h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
             },
         );
     }
@@ -2091,7 +2051,7 @@ mod tests {
             ",
             |prog| {
                 let h = harvest_options_api_props(prog);
-                assert!(h.has_props_attrs_fallthrough);
+                assert!(h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
             },
         );
     }
@@ -2222,7 +2182,7 @@ mod tests {
             let h = harvest_svelte_props(prog);
             assert!(h.props.iter().any(|p| p.name == "label"));
             assert!(h.props.iter().any(|p| p.name == "count"));
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2230,7 +2190,7 @@ mod tests {
     fn svelte_props_bare_identifier_sets_unharvestable() {
         with_ts_program("let p = $props()", |prog| {
             let h = harvest_svelte_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2238,7 +2198,7 @@ mod tests {
     fn svelte_props_rest_element_sets_fallthrough() {
         with_ts_program("let { label, ...rest } = $props()", |prog| {
             let h = harvest_svelte_props(prog);
-            assert!(h.has_props_attrs_fallthrough);
+            assert!(h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
         });
     }
 
@@ -2283,7 +2243,7 @@ mod tests {
         with_ts_program("let x = someOtherFn()", |prog| {
             let h = harvest_svelte_props(prog);
             assert!(h.props.is_empty());
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2292,7 +2252,7 @@ mod tests {
         // An array destructure at the top level is an unrecognized shape.
         with_ts_program("let [a, b] = $props()", |prog| {
             let h = harvest_svelte_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2301,7 +2261,7 @@ mod tests {
         // `{ a: { x } }` is a nested pattern: binding_local_name returns None.
         with_ts_program("let { a: { x } } = $props()", |prog| {
             let h = harvest_svelte_props(prog);
-            assert!(h.has_unharvestable_props);
+            assert!(h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 
@@ -2313,7 +2273,7 @@ mod tests {
     fn options_without_setup_no_fallthrough() {
         with_ts_program("export default { props: ['x'], mounted() {} }", |prog| {
             let h = harvest_options_api_props(prog);
-            assert!(!h.has_props_attrs_fallthrough);
+            assert!(!h.flags.contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH));
         });
     }
 
@@ -2326,7 +2286,7 @@ mod tests {
         with_ts_program("const x = 1", |prog| {
             let h = harvest_options_api_props(prog);
             assert!(h.props.is_empty());
-            assert!(!h.has_unharvestable_props);
+            assert!(!h.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS));
         });
     }
 

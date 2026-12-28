@@ -7,7 +7,6 @@
 // `compiles`. The project files on disk never change.
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -19,6 +18,8 @@ import {
 } from "./backend.mjs";
 
 import { canonicalFileIdentity } from "./file-identity.mjs";
+import { NON_NULLISH_HINT, nonNullishMutants } from "./optional-chain-proof.mjs";
+import { readRegularFile } from "./regular-file.mjs";
 
 const { DiagnosticCategory } = sync;
 
@@ -69,19 +70,30 @@ const newErrorCodes = (baseline, diagnostics) => {
   return [...codes].toSorted((left, right) => left - right).slice(0, MAX_CODES);
 };
 
-const mutatedText = (original, mutant) =>
-  Buffer.concat([
-    original.subarray(0, mutant.start),
+const hasUtf8Bom = (bytes) =>
+  bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+const withoutUtf8Bom = (bytes) => (hasUtf8Bom(bytes) ? bytes.subarray(3) : bytes);
+
+// Spans count bytes after a leading UTF-8 BOM, matching the mutation planner,
+// while `source_sha256` hashes the raw file bytes.
+const mutatedText = (original, mutant) => {
+  const bom = hasUtf8Bom(original) ? 3 : 0;
+  const body = bom === 0 ? original : original.subarray(bom);
+  return Buffer.concat([
+    original.subarray(0, bom),
+    body.subarray(0, mutant.start),
     Buffer.from(mutant.replacement, "utf8"),
-    original.subarray(mutant.end),
+    body.subarray(mutant.end),
   ]).toString("utf8");
+};
 
 const unchecked = (file, reason) =>
   file.mutants.map((mutant) => ({ id: mutant.id, outcome: "unchecked", reason }));
 
 const readOriginal = (file) => {
   try {
-    return readFileSync(file.absolutePath);
+    return readRegularFile(file.absolutePath);
   } catch {
     return null;
   }
@@ -131,8 +143,9 @@ const checkMutant = (context, check, mutant) => {
   check.snapshot = next;
   const errors = fileErrors(next.getProject(check.config), check.file.absolutePath);
   const codes = newErrorCodes(check.baseline, errors);
-  return codes.length > 0
-    ? { id: mutant.id, outcome: "compile-error", codes }
+  if (codes.length > 0) return { id: mutant.id, outcome: "compile-error", codes };
+  return check.hinted.has(mutant.id)
+    ? { id: mutant.id, outcome: "compiles", hint: NON_NULLISH_HINT }
     : { id: mutant.id, outcome: "compiles" };
 };
 
@@ -145,12 +158,14 @@ const checkInProject = (context, file, original, config) => {
     changes: { fileChanges: { changed: [file.absolutePath] } },
     snapshot: context.api.updateSnapshot({ openProjects: [config] }),
     baseline: null,
+    hinted: new Set(),
   };
   try {
     const project = check.snapshot.getProject(config);
     const reason = projectSkipReason(project, file, original);
     if (reason !== null) return unchecked(file, reason);
     check.baseline = countKeys(fileErrors(project, file.absolutePath));
+    check.hinted = nonNullishMutants(project, file, withoutUtf8Bom(original));
     return file.mutants.map((mutant) => checkMutant(context, check, mutant));
   } finally {
     context.overlay.delete(check.identity);

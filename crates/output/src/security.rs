@@ -12,38 +12,9 @@ use fallow_types::workspace::WorkspaceDiagnostic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Current `fallow security --format json` schema version.
-pub const SECURITY_SCHEMA_VERSION: u32 = 8;
+pub const SECURITY_SCHEMA_VERSION: u32 = 1;
 
-/// The `fallow security --format json` schema version. Independently versioned
-/// from the main contract, mirroring `ImpactReportSchemaVersion`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SecuritySchemaVersion {
-    /// First release of the `fallow security --format json` shape.
-    #[serde(rename = "1")]
-    V1,
-    /// Adds per-finding `severity` for verification-priority tiering.
-    #[serde(rename = "2")]
-    V2,
-    /// Adds version, elapsed time, explain metadata, and safe config metadata.
-    #[serde(rename = "3")]
-    V3,
-    /// Adds bounded diagnostics for unresolved callee blind spots.
-    #[serde(rename = "4")]
-    V4,
-    /// Adds summary metadata to security summary JSON.
-    #[serde(rename = "5")]
-    V5,
-    /// Adds `candidate.sink.url_shape` for URL-shaped security candidates.
-    #[serde(rename = "6")]
-    V6,
-    /// Adds the server-only-import category on client-server-leak findings.
-    #[serde(rename = "7")]
-    V7,
-    /// Expands the required semantic omission reason-code enum.
-    #[serde(rename = "8")]
-    V8,
-}
+crate::wire::report_version!(SecuritySchemaVersion);
 
 /// Gate verdict on the wire. `fail` is the CI-state token; human output renders
 /// it as "REVIEW REQUIRED" because these stay unverified candidates, never
@@ -59,7 +30,8 @@ pub enum SecurityGateVerdict {
 }
 
 /// The `gate` block on `SecurityOutput`, present only when `--gate <mode>` ran.
-/// Invariant: `verdict == Fail  IFF  exit code 8  IFF  new_count > 0`.
+/// A positive `new_count` gives a `fail` verdict. An enforced failure
+/// exits 8. With `--report-only`, the verdict is advisory.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SecurityGate<Mode> {
@@ -76,7 +48,7 @@ pub struct SecurityGate<Mode> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema",
-    schemars(extend("required" = ["rules", "categories_include", "categories_exclude"]))
+    schemars(extend("required" = ["rules", "candidates"]))
 )]
 pub struct SecurityOutputConfig<Severity> {
     /// Relevant rule severities before and after this command applies its
@@ -85,23 +57,16 @@ pub struct SecurityOutputConfig<Severity> {
     /// severity for a path: `off` drops the candidates in that path, and
     /// `error` makes the run fail, also when the value here is `warn`.
     pub rules: SecurityOutputRulesConfig<Severity>,
-    /// `security.categories.include` from config. `null` means unset, `[]`
-    /// means explicitly empty.
-    pub categories_include: Option<Vec<String>>,
-    /// `security.categories.exclude` from config. `null` means unset, `[]`
-    /// means explicitly empty.
-    pub categories_exclude: Option<Vec<String>>,
+    /// Severity by finding ID when a path override changes the rule level.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub severity_overrides: std::collections::BTreeMap<String, Severity>,
+    /// Security rules or groups that report matches without source evidence.
+    pub candidates: Vec<String>,
 }
 
-/// Per-rule severity context inside [`SecurityOutputConfig::rules`].
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SecurityOutputRulesConfig<Severity> {
-    /// Severity context for the client-server-leak rule.
-    pub security_client_server_leak: SecurityRuleSeverityConfig<Severity>,
-    /// Severity context for the security-sink rule.
-    pub security_sink: SecurityRuleSeverityConfig<Severity>,
-}
+/// Severity and opt-in metadata keyed by security rule code.
+pub type SecurityOutputRulesConfig<Severity> =
+    std::collections::BTreeMap<String, SecurityRuleSeverityConfig<Severity>>;
 
 /// Configured-versus-effective severity for one security rule.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -110,7 +75,9 @@ pub struct SecurityRuleSeverityConfig<Severity> {
     /// Top-level severity read from resolved config before the security
     /// command applies its default-on behavior. Per-path `overrides` are not
     /// part of this value.
-    pub configured: Severity,
+    pub configured: Option<Severity>,
+    /// A positive group severity alone cannot enable this rule.
+    pub opt_in: bool,
     /// Top-level severity used for this command run. A matching `overrides`
     /// entry can drop a candidate (`off`) or fail the run (`error`) for its
     /// path, also when this value is `warn`.
@@ -135,21 +102,23 @@ pub struct SecurityOutput<Config, Gate> {
     /// always emits it, with the command's default exit rule in it also when
     /// no flag armed a gate, so a CI integration reads the verdict instead of
     /// guessing from a process status it usually cannot see. A gate fails the
-    /// build when `status` is `fail` AND `enforced` is true. The typed
+    /// build when `status` is `fail` and `enforced` is true. The typed
     /// programmatic API runs no CLI gate and leaves it absent. See
     /// [`crate::GateOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_outcomes: Option<crate::GateOutcomes>,
-    /// Every narrowing or shaping request this run RECEIVED, keyed by name,
+    /// Every narrowing or shaping request this run received, keyed by name,
     /// absent when it was asked for nothing. An entry whose `status` is not
     /// `applied` means the run could not do what it was asked and reported
-    /// something WIDER instead, so what follows is a valid report of a scope
+    /// something wider instead, so what follows is a valid report of a scope
     /// nobody requested. Honoured requests are published too, with
     /// `status: "applied"`, so an absent object means "nothing was asked for",
     /// never "nothing failed". See [`crate::RequestOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_outcomes: Option<crate::RequestOutcomes>,
-    /// Security-specific rule and field metadata, emitted with `--explain`.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the
+    /// security rule and field definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     /// Gate verdict, present only when `--gate <mode>` was set (issue #886).
@@ -251,21 +220,23 @@ pub struct SecuritySummaryOutput<Config, Gate> {
     /// always emits it, with the command's default exit rule in it also when
     /// no flag armed a gate, so a CI integration reads the verdict instead of
     /// guessing from a process status it usually cannot see. A gate fails the
-    /// build when `status` is `fail` AND `enforced` is true. The typed
+    /// build when `status` is `fail` and `enforced` is true. The typed
     /// programmatic API runs no CLI gate and leaves it absent. See
     /// [`crate::GateOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_outcomes: Option<crate::GateOutcomes>,
-    /// Every narrowing or shaping request this run RECEIVED, keyed by name,
+    /// Every narrowing or shaping request this run received, keyed by name,
     /// absent when it was asked for nothing. An entry whose `status` is not
     /// `applied` means the run could not do what it was asked and reported
-    /// something WIDER instead, so what follows is a valid report of a scope
+    /// something wider instead, so what follows is a valid report of a scope
     /// nobody requested. Honoured requests are published too, with
     /// `status: "applied"`, so an absent object means "nothing was asked for",
     /// never "nothing failed". See [`crate::RequestOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_outcomes: Option<crate::RequestOutcomes>,
-    /// Security-specific rule and field metadata, emitted with `--explain`.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the
+    /// security rule and field definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     /// Gate verdict, present only when `--gate <mode>` was set.
@@ -331,7 +302,7 @@ pub fn validate_saved_security_envelope(value: &serde_json::Value) -> Result<(),
     let version = raw_version.parse::<u32>().map_err(|_| {
         format!("saved security envelope has invalid schema version `{raw_version}`")
     })?;
-    let current = SECURITY_SCHEMA_VERSION;
+    let current = crate::wire::render_version("security");
     if version == 0 || version > current {
         return Err(format!(
             "unsupported saved security schema version {version}; this Fallow version supports versions 1 through {current}"
@@ -495,7 +466,7 @@ where
     Config: Serialize,
     Gate: Serialize,
 {
-    let mut value = serialize_named_json_output(output, "security")?;
+    let mut value = crate::root_envelopes::render_model(output, "security")?;
     attach_telemetry_meta(&mut value, analysis_run_id);
     Ok(value)
 }
@@ -625,14 +596,7 @@ pub struct SecurityRuntimeStateCounts {
     pub not_collected: usize,
 }
 
-/// The `fallow security survivors --format json` schema version.
-#[derive(Debug, Clone, Copy, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SecuritySurvivorsSchemaVersion {
-    /// Adds `summary.unverdicted` for incomplete verdict files.
-    #[serde(rename = "2")]
-    V2,
-}
+crate::wire::report_version!(SecuritySurvivorsSchemaVersion);
 
 /// Verifier verdict status accepted by `fallow security survivors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -653,7 +617,11 @@ pub enum SecurityVerifierVerdictStatus {
 pub struct SecurityVerifierVerdict {
     /// Must be `fallow-security-verdict/v1`.
     pub schema_version: String,
-    /// Stable candidate id from `security_findings[].finding_id`.
+    /// Candidate id: `security_findings[].finding_id` or
+    /// `security_findings[].stable_finding_id`. Use the stable id when the
+    /// verdict must survive edits that move the sink to another line. A
+    /// `security_findings[].stable_group_id` names each candidate of the group
+    /// that has no verdict of its own.
     pub finding_id: String,
     /// Verifier's verdict for the candidate.
     pub verdict: SecurityVerifierVerdictStatus,
@@ -689,7 +657,8 @@ pub struct SecuritySurvivorsOutput {
     pub workspace_diagnostics: Vec<WorkspaceDiagnostic>,
     /// Aggregate verdict counts.
     pub summary: SecuritySurvivorsSummary,
-    /// Verifier-retained candidates keyed by finding id.
+    /// Verifier-retained candidates keyed by the candidate `finding_id`, also
+    /// when the verdict names the candidate by its `stable_finding_id`.
     pub survivors: BTreeMap<String, SecuritySurvivor>,
     /// Ambiguous candidates keyed by finding id. These are not dismissed and are
     /// kept explicit so queues can decide whether to include them.
@@ -741,14 +710,7 @@ pub struct SecuritySurvivor {
     pub candidate: SecurityFinding,
 }
 
-/// The `fallow security blind-spots --format json` schema version.
-#[derive(Debug, Clone, Copy, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SecurityBlindSpotsSchemaVersion {
-    /// Initial blind-spot grouping output contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SecurityBlindSpotsSchemaVersion);
 
 /// The `fallow security blind-spots --format json` envelope.
 #[derive(Debug, Clone, Serialize)]
@@ -819,17 +781,18 @@ mod tests {
             "elapsed_ms": 1,
             "config": {
                 "rules": {
-                    "security_client_server_leak": {
+                    "client-server-leak": {
+                        "opt_in": false,
                         "configured": "warn",
                         "effective": "warn"
                     },
-                    "security_sink": {
+                    "sql-injection": {
+                        "opt_in": false,
                         "configured": "warn",
                         "effective": "warn"
                     }
                 },
-                "categories_include": null,
-                "categories_exclude": null
+                "candidates": []
             },
             "security_findings": [],
             "unresolved_edge_files": 0,
@@ -842,7 +805,7 @@ mod tests {
         let output = SecurityOutput {
             gate_outcomes: None,
             request_outcomes: None,
-            schema_version: SecuritySchemaVersion::V8,
+            schema_version: SecuritySchemaVersion::V1,
             version: ToolVersion("test".to_string()),
             elapsed_ms: ElapsedMs(12),
             config: json!({"rules": {}}),
@@ -864,7 +827,7 @@ mod tests {
             .expect("security summary should serialize");
 
         assert_eq!(value["kind"], "security");
-        assert_eq!(value["schema_version"], "8");
+        assert_eq!(value["schema_version"], 1);
         assert_eq!(value["summary"]["security_findings"], 0);
         assert_eq!(value["summary"]["unresolved_edge_files"], 2);
         assert_eq!(value["summary"]["unresolved_callee_sites"], 3);

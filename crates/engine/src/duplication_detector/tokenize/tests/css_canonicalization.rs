@@ -8,7 +8,9 @@ use super::*;
 use std::path::PathBuf;
 
 fn tokenize_css(code: &str) -> Vec<SourceToken> {
-    tokenize_file(&PathBuf::from("test.css"), code, false).tokens
+    tokenize_file(&PathBuf::from("test.css"), code, false)
+        .tokens
+        .to_tokens()
 }
 
 /// The token values of every `NumericLiteral` / `Identifier` token, in order.
@@ -16,7 +18,7 @@ fn value_tokens(tokens: &[SourceToken]) -> Vec<String> {
     tokens
         .iter()
         .filter_map(|t| match &t.kind {
-            TokenKind::NumericLiteral(v) | TokenKind::Identifier(v) => Some(v.clone()),
+            TokenKind::NumericLiteral(v) | TokenKind::Identifier(v, _) => Some(v.clone()),
             _ => None,
         })
         .collect()
@@ -71,8 +73,8 @@ fn css_hex_color_shorthand_expands_and_lowercases() {
 
 #[test]
 fn css_id_selector_is_not_treated_as_hex_color() {
-    // `#main` is an id selector, not a hex color: it keeps the existing behavior
-    // (the `#` is dropped, the identifier `main` remains), so no `#...` token.
+    // `#main` is an id selector, not a hex color: the `#` is dropped and the
+    // identifier `main` remains, so no `#...` token.
     let tokens = value_tokens(&tokenize_css("#main { color: red; }"));
     assert!(
         tokens.contains(&"main".to_string()),

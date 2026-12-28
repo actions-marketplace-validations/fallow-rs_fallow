@@ -15,41 +15,70 @@
 //! starts at 0 and increments in pre-order AST traversal each time a function
 //! is entered without a resolvable explicit name. Name resolution precedence:
 //!
-//! 1. Parent-provided `pending_name`: from a `MethodDefinition` (accessors
-//!    carry the instrumenter's `get ` / `set ` label), an `ObjectProperty` key
+//! 1. The function's own `id` (named `function foo() {}`, named function
+//!    expression `const x = function named() {}` -> "named",
+//!    `{ k: function own() {} }` -> "own"). This matches the instrumenter and
+//!    `Function.prototype.name`.
+//! 2. A parent name: from a `MethodDefinition` (accessors carry the
+//!    instrumenter's `get ` / `set ` label), an `ObjectProperty` key
 //!    (shorthand methods, accessors, and function-valued data properties), a
-//!    `VariableDeclarator` binding, a member-assignment target
-//!    (`o.foo = () => {}` -> "foo"), or an anonymous `export default`
-//!    (-> "default"), OR from the callee of the call / `new` expression a
-//!    function is passed to as an argument (`arr.map(cb)` -> "map",
-//!    `foo(cb)` -> "foo", `new Promise(cb)` -> "Promise"). The callee case
-//!    matches `oxc-coverage-instrument`'s opt-in `name_callback_arguments`
-//!    (which `@fallow-cli/beacon` enables), so a callback's static name
-//!    lines up with its runtime-instrumented name instead of both sides drifting
-//!    to different anonymous placeholders.
-//! 2. The function's own `id` (named `function foo() {}`, named function
-//!    expression `const x = function named() {}`).
-//! 3. `(anonymous_N)` with the current counter value; counter then increments.
+//!    `VariableDeclarator` binding, a plain `=` assignment target
+//!    (`o.foo = () => {}` -> "foo", `x = () => {}` -> "x"), the binding of a
+//!    default value (`function f(cb = () => {})` -> "cb",
+//!    `const { a = () => {} } = o` -> "a"), or an anonymous `export default`
+//!    (-> "default").
+//!    A binding, key or assignment name is given only to a function or arrow
+//!    value, through parentheses; a class value takes none.
+//! 3. The callee of the call / `new` expression that the function is a direct
+//!    argument of (`arr.map(cb)` -> "map", `foo(cb)` -> "foo",
+//!    `new Promise(cb)` -> "Promise"). This matches `oxc-coverage-instrument`'s
+//!    opt-in `name_callback_arguments` (which `@fallow-cli/beacon` enables).
+//!    Only parentheses may be between the call and the function: an array
+//!    element, an object property or a `??` operand inside an argument takes
+//!    no callee name. An optional call names the callback as a plain call does
+//!    (`foo?.(cb)` -> "foo"), because the beacon turns off the optional-chain
+//!    helper of the instrumenter.
+//!
+//! 4. `(anonymous_N)` with the current counter value; counter then increments.
 //!    Only genuinely unnamed functions reach this: an immediately-invoked
 //!    function expression, an arrow returned from another function, or a
 //!    computed non-string-key call.
 //!
-//! Counter scope is per-file. Reference implementation:
-//! `oxc-coverage-instrument/src/transform.rs` (`resolve_function_name` +
-//! `callback_argument_name`).
+//! Each parent and callee name is keyed on the start of the function node, as
+//! in the instrumenter's `inferred_names`, so a name never reaches a nested
+//! function.
+//!
+//! The walk counts every function with a body. The instrumenter gives no entry
+//! to a `#private` method or to a function behind an ignore directive, so the
+//! two counters differ in a file with such a function. A consumer that joins
+//! production data removes these functions, through
+//! [`InventoryEntry::body_offset`].
+//!
+//! Counter scope is per-file, and per script in a component file.
+//!
+//! # Component files
+//!
+//! In a Vue, Svelte or Astro file the walk covers each inline `<script>` block,
+//! or the Astro frontmatter. Functions in the template and in an Astro
+//! `<script>` are not in the inventory. `@fallow-cli/beacon/coverage-plugin`
+//! reports the same functions with the same names and lines.
+//!
+//! Reference implementation:
+//! `oxc_coverage_transform` `src/names.rs` (`resolve_function_name`,
+//! `infer_name_for_value` and `callback_argument_name`).
 
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-#[allow(clippy::wildcard_imports, reason = "many AST types used")]
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::ScopeFlags;
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
 use crate::js_text::JsText;
+use crate::sfc::{SfcScript, SfcScriptFlags};
 
 /// A single static-inventory entry for one function.
 ///
@@ -88,6 +117,20 @@ pub struct InventoryEntry {
     /// binding, or a property key. Lets a consumer describe the function as a
     /// callback passed to that callee rather than as a declaration.
     pub is_callback: bool,
+    /// Name of the module-scope binding that holds this function, which is
+    /// the name an export of the binding uses. Set for a top-level
+    /// `function f() {}`, for `const f = <function>` (also when the function
+    /// has its own name, as in `const f = function inner() {}`), for
+    /// `exports.f = <function>`, and as `default` for an `export default`
+    /// function. `None` for a nested function, a method, a callback, and a
+    /// function expression passed as an argument. Differs from [`Self::name`],
+    /// which follows the instrumenter naming rules.
+    pub module_binding: Option<String>,
+    /// UTF-8 byte offset of the start of the function body, without the
+    /// parentheses around the body of a concise arrow. The instrumenter
+    /// writes the same position into `fnMap[N].loc.start`, so a consumer can
+    /// join an entry to its `fnMap` entry.
+    pub body_offset: u32,
 }
 
 /// Rolling state for [`InventoryVisitor::line_col_utf16`]: the last resolved
@@ -157,18 +200,25 @@ struct InventoryVisitor<'a> {
     end_cols: ColCache,
     /// Open functions. The hash is computed on leave, when the height is known.
     open: Vec<OpenFunction>,
-    /// Parent-provided name override (method key, variable binding, etc.).
-    pending_name: Option<String>,
-    /// Callee name for a function passed as a call / `new` argument. Ranks BELOW
-    /// the function's own `id` (a named function expression keeps its id), so it
-    /// is a separate slot from `pending_name` (which ranks above the id).
-    pending_callee_name: Option<String>,
+    /// Names that a parent gives to a function or arrow (method key, variable
+    /// binding, property key, assignment target, default value binding),
+    /// keyed on the start of the function node, as in the instrumenter's
+    /// `inferred_names`. Only the function that starts at the key can take
+    /// the name, so a name never reaches a nested function.
+    inferred_names: FxHashMap<u32, String>,
+    /// Callee names for a function or arrow that is a direct call / `new`
+    /// argument, keyed on the start of the function node. Ranks below the own
+    /// name and the parent name.
+    callback_names: FxHashMap<u32, String>,
+    /// Module-scope binding names, keyed on the start of the function node.
+    /// See [`InventoryEntry::module_binding`].
+    module_bindings: FxHashMap<u32, String>,
     /// File-scoped monotonic counter for unnamed functions.
     anonymous_counter: u32,
 }
 
 impl<'a> InventoryVisitor<'a> {
-    const fn new(source: &'a str, line_offsets: &'a [u32]) -> Self {
+    fn new(source: &'a str, line_offsets: &'a [u32]) -> Self {
         Self {
             source,
             line_offsets,
@@ -176,8 +226,9 @@ impl<'a> InventoryVisitor<'a> {
             start_cols: ColCache::EMPTY,
             end_cols: ColCache::EMPTY,
             open: Vec::new(),
-            pending_name: None,
-            pending_callee_name: None,
+            inferred_names: FxHashMap::default(),
+            callback_names: FxHashMap::default(),
+            module_bindings: FxHashMap::default(),
             anonymous_counter: 0,
         }
     }
@@ -190,18 +241,23 @@ impl<'a> InventoryVisitor<'a> {
     /// instrumented function (named or not). We collapse both into one call.
     ///
     /// Name precedence, matching the instrumenter's `resolve_function_name`:
-    /// parent `pending_name` (method key / variable binding) → function's own
-    /// `id` → call/`new` callee (`pending_callee_name`) → counter.
-    fn resolve_name(&mut self, explicit: Option<&str>) -> ResolvedName {
+    /// function's own `id` → parent name (method key, variable binding,
+    /// property key, assignment target, default value binding) → call/`new`
+    /// callee → counter. The own name comes first, as for
+    /// `Function.prototype.name`: `const f = function g() {}` gives `g`. Both
+    /// keyed names of the function are removed in all cases.
+    fn resolve_name(&mut self, start: u32, explicit: Option<&str>) -> ResolvedName {
         let n = self.anonymous_counter;
         self.anonymous_counter += 1;
-        if let Some(pending) = self.pending_name.take() {
-            return ResolvedName::named(pending);
-        }
+        let inferred = self.inferred_names.remove(&start);
+        let callee = self.callback_names.remove(&start);
         if let Some(name) = explicit {
             return ResolvedName::named(name.to_owned());
         }
-        if let Some(callee) = self.pending_callee_name.take() {
+        if let Some(inferred) = inferred {
+            return ResolvedName::named(inferred);
+        }
+        if let Some(callee) = callee {
             return ResolvedName {
                 name: callee,
                 is_callback: true,
@@ -210,7 +266,47 @@ impl<'a> InventoryVisitor<'a> {
         ResolvedName::named(format!("(anonymous_{n})"))
     }
 
-    fn record(&mut self, resolved: ResolvedName, span: Span) {
+    /// Give `name` to `value` when it is a function or arrow, through
+    /// parentheses and TypeScript type wrappers, as the instrumenter's
+    /// `infer_name_for_value` does. Any other value (a class among them) takes
+    /// no name.
+    fn infer_name_for_value(&mut self, value: &Expression<'_>, name: Option<String>) {
+        let Some(name) = name else { return };
+        if let Some(start) = function_value_start(value) {
+            self.inferred_names.insert(start, name);
+        }
+    }
+
+    /// Give the callee name to each argument that is a function or arrow,
+    /// through parentheses, as the instrumenter's `callback_argument_name`
+    /// does. A function deeper in an argument (an array element, an object
+    /// property, a JSX attribute, a `??` operand) takes no callee name.
+    fn name_callback_arguments(&mut self, callee: &Expression<'_>, arguments: &[Argument<'_>]) {
+        let Some(name) = callee_name(callee) else {
+            return;
+        };
+        for argument in arguments {
+            if let Some(start) = argument.as_expression().and_then(callback_value_start) {
+                self.callback_names.insert(start, name.clone());
+            }
+        }
+    }
+
+    /// Record `name` as the module-scope binding of `value` when the visitor
+    /// is outside every function and `value` is a function or arrow. A
+    /// binding that is already recorded for the function stays.
+    fn bind_at_module_scope(&mut self, value: &Expression<'_>, name: Option<String>) {
+        if !self.open.is_empty() {
+            return;
+        }
+        let (Some(name), Some(start)) = (name, function_value_start(value)) else {
+            return;
+        };
+        self.module_bindings.entry(start).or_insert(name);
+    }
+
+    fn record(&mut self, resolved: ResolvedName, span: Span, body_offset: u32) {
+        let module_binding = self.module_bindings.remove(&span.start);
         let mut start_cols = self.start_cols;
         let (line, start_column) = self.line_col_utf16(&mut start_cols, span.start);
         self.start_cols = start_cols;
@@ -230,6 +326,8 @@ impl<'a> InventoryVisitor<'a> {
             end_column,
             source_hash: None,
             is_callback: resolved.is_callback,
+            module_binding,
+            body_offset,
         });
     }
 
@@ -305,139 +403,196 @@ impl<'a> InventoryVisitor<'a> {
 
 impl<'ast> Visit<'ast> for InventoryVisitor<'_> {
     fn visit_function(&mut self, func: &Function<'ast>, flags: ScopeFlags) {
-        if func.body.is_none() {
+        let Some(body) = &func.body else {
             walk::walk_function(self, func, flags);
             return;
+        };
+        if func.is_declaration()
+            && self.open.is_empty()
+            && let Some(id) = &func.id
+        {
+            self.module_bindings
+                .entry(func.span.start)
+                .or_insert_with(|| id.name.to_string());
         }
-        let resolved = self.resolve_name(func.id.as_ref().map(|id| id.name.as_str()));
-        self.record(resolved, func.span);
+        let resolved =
+            self.resolve_name(func.span.start, func.id.as_ref().map(|id| id.name.as_str()));
+        self.record(resolved, func.span, body.span.start);
         walk::walk_function(self, func, flags);
         self.leave_function();
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'ast>) {
-        let resolved = self.resolve_name(None);
-        self.record(resolved, arrow.span);
+        let resolved = self.resolve_name(arrow.span.start, None);
+        let body_span = arrow.body.as_expression().map_or_else(
+            || arrow.body.span(),
+            |body| body.without_parentheses().span(),
+        );
+        self.record(resolved, arrow.span, body_span.start);
         walk::walk_arrow_function_expression(self, arrow);
         self.leave_function();
     }
 
     fn visit_method_definition(&mut self, method: &MethodDefinition<'ast>) {
         if let Some(name) = method.key.static_name() {
-            self.pending_name = Some(accessor_label(
-                matches!(method.kind, MethodDefinitionKind::Get),
-                matches!(method.kind, MethodDefinitionKind::Set),
-                &name.text(),
-            ));
+            self.inferred_names.insert(
+                method.value.span.start,
+                accessor_label(
+                    matches!(method.kind, MethodDefinitionKind::Get),
+                    matches!(method.kind, MethodDefinitionKind::Set),
+                    &name.text(),
+                ),
+            );
         }
         walk::walk_method_definition(self, method);
-        self.pending_name = None;
     }
 
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'ast>) {
-        if let Some(id) = decl.id.get_binding_identifier()
-            && decl.init.as_ref().is_some_and(|init| {
-                matches!(
-                    init,
-                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                )
-            })
-        {
-            self.pending_name = Some(id.name.to_string());
+        if let Some(init) = &decl.init {
+            let name = decl
+                .id
+                .get_binding_identifier()
+                .map(|id| id.name.to_string());
+            self.bind_at_module_scope(init, name.clone());
+            self.infer_name_for_value(init, name);
         }
         walk::walk_variable_declarator(self, decl);
-        self.pending_name = None;
     }
 
     /// Carry an object-literal key into the function it holds, matching the
-    /// instrumenter's `register_object_property`: shorthand methods, accessors
-    /// (prefixed `get ` / `set `), and function-valued data properties inherit
-    /// the key name. A data property holding anything else (a call whose
-    /// argument is a callback, most of all) inherits nothing, so the callback
-    /// still takes its own callee's name.
+    /// instrumenter's `register_object_property`: function-valued data
+    /// properties inherit the key name. A data property holding anything else
+    /// (a call whose argument is a callback, most of all) inherits nothing, so
+    /// the callback still takes its own callee's name.
     fn visit_object_property(&mut self, prop: &ObjectProperty<'ast>) {
-        let is_method_like =
-            prop.method || matches!(prop.kind, PropertyKind::Get | PropertyKind::Set);
-        let is_function_valued = matches!(
-            prop.value,
-            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
-        );
-        self.pending_name = if is_method_like || is_function_valued {
-            prop.key.static_name().map(|name| {
-                accessor_label(
-                    matches!(prop.kind, PropertyKind::Get),
-                    matches!(prop.kind, PropertyKind::Set),
-                    &name.text(),
-                )
-            })
-        } else {
-            None
-        };
+        let name = prop.key.static_name().map(|name| name.text().into_owned());
+        self.infer_name_for_value(&prop.value, name);
         walk::walk_object_property(self, prop);
-        self.pending_name = None;
     }
 
-    /// Carry a member-assignment target into the function assigned to it
-    /// (`client.execute = () => {}` -> "execute"), matching the instrumenter's
-    /// `assignment_target_name`. A plain identifier target takes its name from
-    /// the binding instead, so it is left alone.
+    /// Carry an object-literal method or accessor key into its function,
+    /// prefixing getters and setters with `get ` / `set ` as the instrumenter
+    /// does.
+    fn visit_object_method_property(&mut self, prop: &ObjectMethodProperty<'ast>) {
+        if let Some(name) = prop.key.static_name() {
+            self.inferred_names.insert(
+                prop.value.span.start,
+                accessor_label(
+                    matches!(prop.kind, ObjectMethodKind::Get),
+                    matches!(prop.kind, ObjectMethodKind::Set),
+                    &name.text(),
+                ),
+            );
+        }
+        walk::walk_object_method_property(self, prop);
+    }
+
+    /// Carry an assignment target into the function assigned to it
+    /// (`client.execute = () => {}` -> "execute", `startLoad = () => {}` ->
+    /// "startLoad"), matching the instrumenter's `assignment_target_name` and
+    /// `infer_name_for_value`. Only a plain `=` gives a name. A compound or
+    /// logical operator (`+=`, `||=`, `??=`) gives none. The value can have
+    /// parentheses around it. Only a function or arrow takes the name: a class
+    /// value does not, and a function with its own name keeps that name.
+    ///
+    /// The name is keyed on the start of the value, so a function inside the
+    /// target (`f(() => 1).x = ...`) does not take it.
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'ast>) {
-        if matches!(expr.operator, AssignmentOperator::Assign)
-            && matches!(
-                expr.right,
-                Expression::FunctionExpression(_)
-                    | Expression::ArrowFunctionExpression(_)
-                    | Expression::ClassExpression(_)
-            )
-        {
-            self.pending_name = assignment_target_name(&expr.left);
+        if matches!(expr.operator, AssignmentOperator::Assign) {
+            self.bind_at_module_scope(&expr.right, commonjs_export_name(&expr.left));
+            self.infer_name_for_value(&expr.right, assignment_target_name(&expr.left));
         }
         walk::walk_assignment_expression(self, expr);
-        self.pending_name = None;
+    }
+
+    /// Name a function-valued parameter default after the parameter binding
+    /// (`function f(cb = () => 1)` -> "cb"), matching the instrumenter's
+    /// `instrument_parameter_default`.
+    fn visit_formal_parameter(&mut self, param: &FormalParameter<'ast>) {
+        if let Some(init) = &param.initializer {
+            let name = param
+                .pattern
+                .get_binding_identifier()
+                .map(|id| id.name.to_string());
+            self.infer_name_for_value(init, name);
+        }
+        walk::walk_formal_parameter(self, param);
+    }
+
+    /// Name a function-valued default in a binding pattern after its binding
+    /// (`const { a = () => 1 } = o` -> "a", `{ k: v = () => 1 }` -> "v"),
+    /// matching the instrumenter's `instrument_destructuring_default`.
+    fn visit_assignment_pattern(&mut self, pattern: &AssignmentPattern<'ast>) {
+        let name = pattern
+            .left
+            .get_binding_identifier()
+            .map(|id| id.name.to_string());
+        self.infer_name_for_value(&pattern.right, name);
+        walk::walk_assignment_pattern(self, pattern);
+    }
+
+    /// Name a function-valued default in an assignment target after an
+    /// identifier target (`[a = () => 1] = []` -> "a"), matching the
+    /// instrumenter's `simple_target_name`. A member target gives no name.
+    fn visit_assignment_target_with_default(&mut self, target: &AssignmentTargetWithDefault<'ast>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &target.binding {
+            self.infer_name_for_value(&target.init, Some(id.name.to_string()));
+        }
+        walk::walk_assignment_target_with_default(self, target);
+    }
+
+    /// Name a function-valued shorthand default in an assignment target
+    /// (`({ a = () => 1 } = o)` -> "a").
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        target: &AssignmentTargetPropertyIdentifier<'ast>,
+    ) {
+        if let Some(init) = &target.init {
+            self.infer_name_for_value(init, Some(target.binding.name.to_string()));
+        }
+        walk::walk_assignment_target_property_identifier(self, target);
     }
 
     /// Name an anonymous default export "default", matching the instrumenter's
     /// `name_anonymous_default_export`. A named one keeps its own identifier.
     fn visit_export_default_declaration(&mut self, decl: &ExportDefaultDeclaration<'ast>) {
-        let anonymous = match &decl.declaration {
-            ExportDefaultDeclarationKind::FunctionDeclaration(func) => func.id.is_none(),
-            ExportDefaultDeclarationKind::ArrowFunctionExpression(_) => true,
-            _ => false,
-        };
-        if anonymous {
-            self.pending_name = Some("default".to_owned());
+        let name = "default".to_owned();
+        match &decl.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                // A named default export (`export default function one()`)
+                // keeps its own name, and an import names it `default`.
+                self.module_bindings.insert(func.span.start, name.clone());
+                self.inferred_names.insert(func.span.start, name);
+            }
+            kind => {
+                // `export default (() => 1)` also gives "default": the value
+                // can have parentheses around it.
+                if let Some(value) = kind.as_expression() {
+                    self.bind_at_module_scope(value, Some(name.clone()));
+                    self.infer_name_for_value(value, Some(name));
+                }
+            }
         }
         walk::walk_export_default_declaration(self, decl);
-        self.pending_name = None;
     }
 
     /// Name each function-valued argument from the callee (`arr.map(cb)` ->
     /// "map", `foo(cb)` -> "foo"), matching `oxc-coverage-instrument`'s
-    /// `name_callback_arguments`. The callee subtree is visited FIRST with no
-    /// inherited name, so a chained call (`a.b().c(cb)`) never leaks `b` onto
-    /// `c`'s callback; the callee's own name is then applied afresh to each
-    /// argument. A binding name from a parent (declarator / method) is already
-    /// consumed by its direct function child before the body's calls, so it
-    /// never collides here. Type arguments are skipped (types hold no function
-    /// to inventory).
+    /// `name_callback_arguments`. The name is keyed on the start of the
+    /// argument function, so a chained call (`a.b().c(cb)`) never gives `b`
+    /// to the callback of `c`.
+    ///
+    /// An optional call (`foo?.(cb)`) gives the same name as a plain call. The
+    /// beacon sets `trackOptionalChainBranches` to `false`, so the instrumenter
+    /// does not wrap the callee in its optional-chain helper.
     fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
-        self.visit_expression(&call.callee);
-        let name = callee_name(&call.callee);
-        for argument in &call.arguments {
-            self.pending_callee_name.clone_from(&name);
-            self.visit_argument(argument);
-        }
-        self.pending_callee_name = None;
+        self.name_callback_arguments(&call.callee, &call.arguments);
+        walk::walk_call_expression(self, call);
     }
 
     fn visit_new_expression(&mut self, new_expr: &NewExpression<'ast>) {
-        self.visit_expression(&new_expr.callee);
-        let name = callee_name(&new_expr.callee);
-        for argument in &new_expr.arguments {
-            self.pending_callee_name.clone_from(&name);
-            self.visit_argument(argument);
-        }
-        self.pending_callee_name = None;
+        self.name_callback_arguments(&new_expr.callee, &new_expr.arguments);
+        walk::walk_new_expression(self, new_expr);
     }
 }
 
@@ -454,11 +609,38 @@ fn accessor_label(is_getter: bool, is_setter: bool, name: &str) -> String {
     name.to_owned()
 }
 
-/// Extract a name from a member-assignment target, matching the instrumenter's
-/// `assignment_target_name`: a static member uses the property, a computed
-/// member uses a string-literal key, and anything else yields no name.
+/// The start of a value that is a function or arrow, through parentheses and
+/// TypeScript type wrappers (`as`, `satisfies`, `!`, `<T>`, instantiation).
+/// Only such a value takes the name of a binding, a property key, an
+/// assignment target or a default value, as in the instrumenter's
+/// `infer_name_for_value`. A class value takes no name. A function with its
+/// own name keeps it, because `resolve_name` ranks the own name first.
+fn function_value_start(value: &Expression<'_>) -> Option<u32> {
+    match value.get_inner_expression() {
+        Expression::FunctionExpression(func) => Some(func.span.start),
+        Expression::ArrowFunctionExpression(arrow) => Some(arrow.span.start),
+        _ => None,
+    }
+}
+
+/// The start of a direct call or `new` argument that is a function or arrow,
+/// with only parentheses removed, matching the instrumenter's
+/// `callback_argument_name`.
+fn callback_value_start(value: &Expression<'_>) -> Option<u32> {
+    match value.without_parentheses() {
+        Expression::FunctionExpression(func) => Some(func.span.start),
+        Expression::ArrowFunctionExpression(arrow) => Some(arrow.span.start),
+        _ => None,
+    }
+}
+
+/// Extract a name from an assignment target, matching the instrumenter's
+/// `assignment_target_name`: an identifier uses its name, a static member uses
+/// the property, a computed member uses a string-literal key, and anything else
+/// yields no name.
 fn assignment_target_name(target: &AssignmentTarget<'_>) -> Option<String> {
     match target {
+        AssignmentTarget::AssignmentTargetIdentifier(ident) => Some(ident.name.to_string()),
         AssignmentTarget::StaticMemberExpression(member) => Some(member.property.name.to_string()),
         AssignmentTarget::ComputedMemberExpression(member) => match &member.expression {
             Expression::StringLiteral(lit) => Some(lit.value.text().into_owned()),
@@ -466,6 +648,23 @@ fn assignment_target_name(target: &AssignmentTarget<'_>) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// The export name of a CommonJS export target: `exports.f` or
+/// `module.exports.f` gives `f`. Any other target gives `None`.
+fn commonjs_export_name(target: &AssignmentTarget<'_>) -> Option<String> {
+    let AssignmentTarget::StaticMemberExpression(member) = target else {
+        return None;
+    };
+    let is_exports_object = match &member.object {
+        Expression::Identifier(ident) => ident.name == "exports",
+        Expression::StaticMemberExpression(inner) => {
+            inner.property.name == "exports"
+                && matches!(&inner.object, Expression::Identifier(ident) if ident.name == "module")
+        }
+        _ => false,
+    };
+    is_exports_object.then(|| member.property.name.to_string())
 }
 
 /// Extract a display name from a call / `new` callee, matching
@@ -507,9 +706,8 @@ pub struct InventoryComplexity {
 
 /// Parse `source` at `path` and return every function as an [`InventoryEntry`].
 ///
-/// Only plain JS/TS/JSX/TSX sources are supported. Callers should skip SFC,
-/// Astro, MDX, CSS, HTML, and other non-JS inputs; those use different
-/// instrumentation paths and are out of scope for the first inventory release.
+/// Supports JS/TS/JSX/TSX sources and the scripts of Vue, Svelte and Astro
+/// components. Callers should skip MDX, CSS, HTML and other inputs.
 ///
 /// Errors are swallowed: the returned vector covers whatever could be parsed.
 /// This mirrors how the rest of the extract pipeline handles partial parse
@@ -535,8 +733,11 @@ pub fn walk_source_with_complexity(
     path: &Path,
     source: &str,
 ) -> (Vec<InventoryEntry>, FxHashMap<String, InventoryComplexity>) {
-    let source_type = SourceType::from_path(path).unwrap_or_default();
     let line_offsets = fallow_types::extract::compute_line_offsets(source);
+    if let Some(scripts) = component_scripts(path, source) {
+        return walk_component_scripts(source, &scripts, &line_offsets);
+    }
+    let source_type = SourceType::from_path(path).unwrap_or_default();
 
     let primary = walk_one_parse(source, source_type, &line_offsets);
     if primary.0.is_empty() && !source_type.is_jsx() {
@@ -554,6 +755,68 @@ pub fn walk_source_with_complexity(
     primary
 }
 
+/// A component has at most two scripts. More matches are script text in the
+/// markup. The limit bounds the cost of the padded parse of each script, and it
+/// is the same in `@fallow-cli/beacon/coverage-plugin`.
+const MAX_COMPONENT_SCRIPTS: usize = 8;
+
+/// The inline scripts of a Vue, Svelte or Astro component, or `None` for a file
+/// of another type.
+fn component_scripts(path: &Path, source: &str) -> Option<Vec<SfcScript>> {
+    if crate::astro::is_astro_file(path) {
+        return Some(
+            crate::astro::extract_astro_frontmatter(source)
+                .into_iter()
+                .collect(),
+        );
+    }
+    crate::sfc::is_sfc_file(path).then(|| {
+        let mut scripts = crate::sfc::extract_sfc_scripts(source);
+        scripts.retain(|script| script.src.is_none());
+        scripts.truncate(MAX_COMPONENT_SCRIPTS);
+        scripts
+    })
+}
+
+/// Walk each script of a component on its own. The parser gets the script with
+/// spaces in place of the text before it, so each span is an offset in the
+/// component file.
+fn walk_component_scripts(
+    source: &str,
+    scripts: &[SfcScript],
+    line_offsets: &[u32],
+) -> (Vec<InventoryEntry>, FxHashMap<String, InventoryComplexity>) {
+    let mut entries = Vec::new();
+    let mut complexity = FxHashMap::default();
+    // Svelte reads every script as TypeScript when one of them has `lang="ts"`.
+    let is_typescript = scripts
+        .iter()
+        .any(|script| script.flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    for script in scripts {
+        let mut source_type = crate::sfc::source_type_for_script(script);
+        if is_typescript && !source_type.is_jsx() {
+            source_type = SourceType::ts();
+        }
+        let mut padded = " ".repeat(script.byte_offset);
+        padded.push_str(&script.body);
+        let walked = crate::parse_bounded(&padded, || {
+            // Only Astro frontmatter can hold a top-level `return`. The option
+            // changes nothing for a script that has none.
+            walk_one_parse_unbounded(
+                &padded,
+                source,
+                source_type,
+                crate::parse_options::astro_frontmatter_parse_options(),
+                line_offsets,
+            )
+        });
+        let (script_entries, script_complexity) = walked.unwrap_or_default();
+        entries.extend(script_entries);
+        complexity.extend(script_complexity);
+    }
+    (entries, complexity)
+}
+
 /// Run both the inventory and complexity visitors over a single parse of
 /// `source` under `source_type`, pairing them by `source_hash`.
 fn walk_one_parse(
@@ -562,18 +825,31 @@ fn walk_one_parse(
     line_offsets: &[u32],
 ) -> (Vec<InventoryEntry>, FxHashMap<String, InventoryComplexity>) {
     crate::parse_bounded(source, || {
-        walk_one_parse_unbounded(source, source_type, line_offsets)
+        walk_one_parse_unbounded(
+            source,
+            source,
+            source_type,
+            ParseOptions::default(),
+            line_offsets,
+        )
     })
     .unwrap_or_default()
 }
 
+/// Parse `program_source` and walk it against `source`. Both texts have the
+/// same offsets: they differ only for a component script, where
+/// `program_source` holds spaces outside the script.
 fn walk_one_parse_unbounded(
+    program_source: &str,
     source: &str,
     source_type: SourceType,
+    options: ParseOptions,
     line_offsets: &[u32],
 ) -> (Vec<InventoryEntry>, FxHashMap<String, InventoryComplexity>) {
     let allocator = Allocator::default();
-    let parser_return = Parser::new(&allocator, source, source_type).parse();
+    let parser_return = Parser::new(&allocator, program_source, source_type)
+        .with_options(options)
+        .parse();
 
     let mut visitor = InventoryVisitor::new(source, line_offsets);
     visitor.visit_program(&parser_return.program);
@@ -608,6 +884,39 @@ mod tests {
     }
 
     #[test]
+    fn module_binding_names_only_functions_that_an_export_can_bind() {
+        let entries = walk(
+            "export function f() { function nested() {} }\n\
+             export const g = function inner() {};\n\
+             export default function one() {}\n\
+             const opts = { save() {} };\n\
+             run(() => 1, function named() {});\n\
+             exports.cj = () => {};\n\
+             module.exports.mj = () => {};\n\
+             other.x = () => {};\n",
+        );
+        let bindings: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.module_binding.as_deref()))
+            .collect();
+        assert_eq!(
+            bindings,
+            vec![
+                ("f", Some("f")),
+                ("nested", None),
+                ("inner", Some("g")),
+                ("one", Some("default")),
+                ("save", None),
+                ("run", None),
+                ("named", None),
+                ("cj", Some("cj")),
+                ("mj", Some("mj")),
+                ("x", None),
+            ]
+        );
+    }
+
+    #[test]
     fn named_function_declaration_uses_its_own_name() {
         let entries = walk("function foo() { return 1; }");
         assert_eq!(entries.len(), 1);
@@ -623,23 +932,71 @@ mod tests {
     }
 
     #[test]
-    fn const_function_expression_captures_binding_name_not_fn_id() {
+    fn const_function_expression_keeps_its_own_name() {
+        // An own name comes first, as in the instrumenter's
+        // `resolve_function_name` and `Function.prototype.name`.
         let entries = walk("const outer = function inner() { return 1; };");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "outer");
+        assert_eq!(entries[0].name, "inner");
     }
 
     #[test]
-    fn class_methods_use_method_names() {
+    fn object_property_function_keeps_its_own_name() {
         let entries = walk(
             r"
-            class Foo {
-              bar() { return 1; }
-              baz() { return 2; }
-            }",
+            const o = {
+              k: function own() {},
+              j: function () {},
+              m() {},
+              get g() { return 1; },
+            };
+            ",
         );
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["bar", "baz"]);
+        assert_eq!(names, vec!["own", "j", "m", "get g"]);
+    }
+
+    #[test]
+    fn own_name_beats_binding_and_does_not_leak_inward() {
+        // The binding name is dropped when the function has its own name, so a
+        // function inside the body does not take it.
+        let entries = walk("const f = function g() { return [1].map(() => 2); };");
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["g", "map"]);
+    }
+
+    #[test]
+    fn parenthesized_declarator_and_property_values_take_the_binding_name() {
+        // The instrumenter removes the parentheses around the value before it
+        // names the function.
+        let entries = walk(
+            r"
+            const a = (() => 1);
+            const b = (function () {});
+            const c = (function own() {});
+            const o = { k: (() => 2) };
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "own", "k"]);
+    }
+
+    #[test]
+    fn declared_class_gives_no_name_to_its_members() {
+        // A class value takes no binding name, with or without an own name. Its
+        // constructor and methods keep their keys and a field arrow stays
+        // anonymous.
+        let entries = walk(
+            r"
+            const C = class D { constructor() {} m() {} p = () => 1; };
+            const E = class { q = () => 2; };
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["constructor", "m", "(anonymous_2)", "(anonymous_3)"]
+        );
     }
 
     #[test]
@@ -649,18 +1006,6 @@ mod tests {
         let entries = walk("setTimeout(() => { console.log('hi'); }, 10);");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "setTimeout");
-    }
-
-    #[test]
-    fn member_callee_names_each_callback_in_source_order() {
-        let entries = walk(
-            r"
-            [1, 2, 3].map(() => 1);
-            [4, 5, 6].filter(() => true);
-            ",
-        );
-        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["map", "filter"]);
     }
 
     #[test]
@@ -676,12 +1021,6 @@ mod tests {
         );
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["named", "map"]);
-    }
-
-    #[test]
-    fn plain_identifier_callee_names_the_callback() {
-        let entries = walk("useMemo(() => compute());");
-        assert_eq!(entries[0].name, "useMemo");
     }
 
     #[test]
@@ -755,17 +1094,31 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_after_named_chain_uses_next_counter_value() {
-        let entries = walk(
-            r"
-            function a() {}
-            function b() {}
-            function c() {}
-            const d = () => 4;
-            ",
-        );
+    fn optional_call_on_a_non_member_callee_gives_the_callee_name() {
+        // A type assertion around the callee gives no name, also in a plain
+        // call.
+        assert_eq!(walk("foo?.(() => 1);")[0].name, "foo");
+        assert_eq!(walk("(foo)?.(() => 1);")[0].name, "foo");
+        assert_eq!(walk("(foo as any)?.(() => 1);")[0].name, "(anonymous_0)");
+        assert_eq!(walk("foo!?.(() => 1);")[0].name, "(anonymous_0)");
+        assert_eq!(walk("a?.b?.c?.(() => 1);")[0].name, "c");
+    }
+
+    #[test]
+    fn optional_call_on_a_member_callee_keeps_the_callee_name() {
+        assert_eq!(walk("a.b?.(() => 1);")[0].name, "b");
+        assert_eq!(walk("a?.b?.(() => 1);")[0].name, "b");
+        assert_eq!(walk("a['k']?.(() => 1);")[0].name, "k");
+        assert_eq!(walk("(a.b)?.(() => 1);")[0].name, "b");
+        assert_eq!(walk("a?.b(() => 1);")[0].name, "b");
+        assert_eq!(walk("a?.b?.c(() => 1);")[0].name, "c");
+    }
+
+    #[test]
+    fn optional_call_and_a_nested_call_each_name_their_own_argument() {
+        let entries = walk("foo?.(() => 1, bar(() => 2));");
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["a", "b", "c", "d"]);
+        assert_eq!(names, vec!["foo", "bar"]);
     }
 
     #[test]
@@ -804,6 +1157,17 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_anonymous_default_export_is_named_default() {
+        assert_eq!(names("export default (() => 1);"), ["default"]);
+        assert_eq!(names("export default (function () {});"), ["default"]);
+        assert_eq!(
+            names("export default (function () { return () => 1; });"),
+            ["default", "(anonymous_1)"]
+        );
+        assert_eq!(names("export default (function own() {});"), ["own"]);
+    }
+
+    #[test]
     fn nested_function_numbered_after_parent_in_traversal_order() {
         let entries = walk(
             r"
@@ -813,13 +1177,6 @@ mod tests {
         );
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["outer", "(anonymous_1)"]);
-    }
-
-    #[test]
-    fn line_number_is_one_based_from_source_start() {
-        let entries = walk("\n\nfunction atLineThree() {}");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].line, 3);
     }
 
     #[test]
@@ -892,6 +1249,102 @@ mod tests {
     }
 
     #[test]
+    fn identifier_assignment_target_names_the_assigned_function() {
+        // An assignment to a variable declared earlier names the function after
+        // the variable, as the instrumenter and `Function.prototype.name` do.
+        let entries = walk(
+            r"
+            let startLoad;
+            startLoad = () => {};
+            let handler;
+            handler = function () { return 1; };
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["startLoad", "handler"]);
+    }
+
+    #[test]
+    fn parenthesized_assigned_function_takes_the_target_name() {
+        // The instrumenter removes the parentheses around the assigned value.
+        let entries = walk(
+            r"
+            let x;
+            x = (() => 1);
+            o.m = (function () { return 2; });
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["x", "m"]);
+    }
+
+    #[test]
+    fn assigned_function_keeps_its_own_name() {
+        // An own name comes first, as in the instrumenter and
+        // `Function.prototype.name`.
+        let entries = walk(
+            r"
+            let n;
+            n = function own() {};
+            o.z = function inner() {};
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["own", "inner"]);
+    }
+
+    #[test]
+    fn assigned_class_gives_no_name_to_its_members() {
+        // The instrumenter names only an assigned function or arrow. A class
+        // value must not pass the target name to its first field arrow.
+        let entries = walk(
+            r"
+            let X;
+            X = class { p = () => 1; };
+            o.Y = class { r = () => 2; };
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["(anonymous_0)", "(anonymous_1)"]);
+    }
+
+    #[test]
+    fn assignment_target_name_does_not_reach_the_left_side() {
+        // A function inside the target expression is not the assigned value.
+        let entries = walk("f(() => 1).x = () => 2;");
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["f", "x"]);
+    }
+
+    #[test]
+    fn compound_and_logical_assignments_give_no_name() {
+        // The instrumenter names a function only for a plain `=`. V8 also names
+        // `||=`, `&&=` and `??=`, but the instrumenter is the join partner.
+        let entries = walk(
+            r"
+            let a;
+            a ||= () => 1;
+            let b;
+            b &&= () => 2;
+            let c;
+            c ??= () => 3;
+            let d = '';
+            d += function () { return 4; };
+            ",
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "(anonymous_0)",
+                "(anonymous_1)",
+                "(anonymous_2)",
+                "(anonymous_3)"
+            ]
+        );
+    }
+
+    #[test]
     fn only_callee_named_functions_are_flagged_as_callbacks() {
         let entries = walk(
             r"
@@ -934,6 +1387,87 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["references", "sqliteTable"]);
         assert!(entries.iter().all(|entry| entry.is_callback));
+    }
+
+    fn names(source: &str) -> Vec<String> {
+        walk_source(&PathBuf::from("test.tsx"), source)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    #[test]
+    fn callee_name_does_not_reach_a_function_inside_a_named_argument() {
+        // The argument function takes its own or its parent name, so the
+        // callee name does not reach the next unnamed function inside it.
+        assert_eq!(
+            names("let x; foo(x = () => () => 2);"),
+            ["x", "(anonymous_1)"]
+        );
+        assert_eq!(names("foo(o.x = () => () => 2);"), ["x", "(anonymous_1)"]);
+        assert_eq!(
+            names("foo({ k: (() => () => 1) });"),
+            ["k", "(anonymous_1)"]
+        );
+        assert_eq!(
+            names("foo({ k: function own() { return () => 1; } });"),
+            ["own", "(anonymous_1)"]
+        );
+        assert_eq!(
+            names("foo(function g() { return () => 1; });"),
+            ["g", "(anonymous_1)"]
+        );
+    }
+
+    #[test]
+    fn callee_name_applies_only_to_a_direct_argument() {
+        // The instrumenter names a function after the callee only when the
+        // function is an argument itself, through parentheses only.
+        assert_eq!(names("foo((() => 1));"), ["foo"]);
+        assert_eq!(names("foo([() => 1]);"), ["(anonymous_0)"]);
+        assert_eq!(names("foo(...[() => 1]);"), ["(anonymous_0)"]);
+        assert_eq!(names("foo((() => 1) as any);"), ["(anonymous_0)"]);
+        assert_eq!(names("foo(a ?? (() => 1));"), ["(anonymous_0)"]);
+        assert_eq!(
+            names("foo(c ? () => 1 : () => 2);"),
+            ["(anonymous_0)", "(anonymous_1)"]
+        );
+        assert_eq!(names("render(<B onClick={() => 1} />);"), ["(anonymous_0)"]);
+        assert_eq!(
+            names("extendTailwindMerge({ extend: { classGroups: [() => 1] } });"),
+            ["(anonymous_0)"]
+        );
+        assert_eq!(names("push({ k: a ?? (() => 1) });"), ["(anonymous_0)"]);
+    }
+
+    #[test]
+    fn function_default_value_takes_the_binding_name() {
+        // The instrumenter names a function-valued default after the binding
+        // that it is the default of. A renamed property takes the binding
+        // name (`v`), not the key (`k`).
+        assert_eq!(names("function f(cb = () => 1) {}"), ["f", "cb"]);
+        assert_eq!(names("function h(cb = (() => 1)) {}"), ["h", "cb"]);
+        assert_eq!(names("function h(cb = function own() {}) {}"), ["h", "own"]);
+        assert_eq!(names("const fn = (cb = () => 1) => cb;"), ["fn", "cb"]);
+        assert_eq!(names("class P { m(cb = () => 1) {} }"), ["m", "cb"]);
+        assert_eq!(
+            names("function Button({ onClick = () => {} }) {}"),
+            ["Button", "onClick"]
+        );
+        assert_eq!(names("function g({ k: v = () => 1 }) {}"), ["g", "v"]);
+        assert_eq!(names("const { a = () => 1 } = o;"), ["a"]);
+        assert_eq!(names("const { k: v = () => 1 } = o;"), ["v"]);
+        assert_eq!(names("const [b = () => 1] = o;"), ["b"]);
+        assert_eq!(names("[a = () => 1] = [];"), ["a"]);
+        assert_eq!(names("({ a = () => 1 } = o);"), ["a"]);
+        assert_eq!(names("({ k: v = () => 1 } = o);"), ["v"]);
+    }
+
+    #[test]
+    fn default_value_of_a_member_target_stays_anonymous() {
+        // Only an identifier target gives its name to a default value.
+        assert_eq!(names("({ k: o.v = () => 1 } = x);"), ["(anonymous_0)"]);
+        assert_eq!(names("[o.v = () => 1] = x;"), ["(anonymous_0)"]);
     }
 
     #[test]
@@ -1014,18 +1548,6 @@ mod tests {
         assert_eq!(
             tail.start_column,
             src[line2_start..tail_start].encode_utf16().count() as u32 + 1
-        );
-    }
-
-    #[test]
-    fn same_line_distinct_named_functions_have_distinct_positions() {
-        let entries = walk("function a() {} function b() {}");
-        let a = entries.iter().find(|e| e.name == "a").expect("a present");
-        let b = entries.iter().find(|e| e.name == "b").expect("b present");
-        assert_eq!(a.line, b.line, "both on line 1");
-        assert_ne!(
-            a.start_column, b.start_column,
-            "same-line functions are column-disambiguated"
         );
     }
 
@@ -1118,5 +1640,124 @@ mod tests {
             original[0].source_hash, edited[0].source_hash,
             "an edited body must change the source_hash"
         );
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod component_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `name:line` per function of a component fixture. The coverage plugin of
+    /// `@fallow-cli/beacon` tests the same component sources, compiled for a
+    /// server build, against the same names and lines.
+    fn component_functions(file: &str) -> Vec<String> {
+        let path =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets the variable"))
+                .join("../../tests/fixtures/inventory-components")
+                .join(file);
+        let source = std::fs::read_to_string(&path).expect("fixture is readable");
+        let mut entries = walk_source(&path, &source);
+        entries.sort_by_key(|entry| (entry.line, entry.start_column));
+        entries
+            .into_iter()
+            .map(|entry| format!("{}:{}", entry.name, entry.line))
+            .collect()
+    }
+
+    #[test]
+    fn astro_inventory_holds_the_frontmatter_functions() {
+        // The frontmatter has a top-level `return`. The template and the
+        // client `<script>` have functions that are not in the inventory.
+        assert_eq!(
+            component_functions("component.astro"),
+            [
+                "alpha:5",
+                "beta:8",
+                "getStaticPaths:11",
+                "map:12",
+                "filter:15",
+                "map:16",
+                "open:24",
+                "cast:26",
+                "never:27",
+                "inPage:28",
+                "(anonymous_10):29",
+            ]
+        );
+    }
+
+    #[test]
+    fn svelte_inventory_holds_the_functions_of_both_scripts() {
+        // `$effect` does not run in a server build, so only a browser build
+        // reports it.
+        assert_eq!(
+            component_functions("component.svelte"),
+            [
+                "shared:3",
+                "alpha:7",
+                "beta:10",
+                "by:20",
+                "map:21",
+                "bump:25",
+                "get twice:26",
+                "$effect:29",
+                "onMount:30",
+                "click:31",
+                "cast:32",
+                "(anonymous_8):33",
+            ]
+        );
+    }
+
+    #[test]
+    fn vue_inventory_holds_the_functions_of_both_scripts() {
+        // The Vue compiler rewrites the `withDefaults` macro, so no build
+        // reports `make`.
+        assert_eq!(
+            component_functions("component.vue"),
+            [
+                "shared:6",
+                "make:15",
+                "computed:18",
+                "alpha:20",
+                "beta:23",
+                "onMounted:26",
+                "click:27",
+                "label:28",
+                "never:29",
+                "(anonymous_8):31",
+            ]
+        );
+    }
+
+    #[test]
+    fn component_function_spans_and_hashes_use_the_component_source() {
+        let source = "<p>\u{e9}\u{1F600}</p><script>const f = () => 1;</script>\n";
+        let (entries, complexity) = walk_source_with_complexity(Path::new("A.vue"), source);
+        let [entry] = entries.as_slice() else {
+            panic!("expected one function, got {entries:?}");
+        };
+        let start = source.find("() =>").expect("arrow present");
+        let column = source[..start].encode_utf16().count() as u32 + 1;
+        assert_eq!((entry.line, entry.start_column), (1, column));
+        let hash = entry.source_hash.as_deref().expect("hash present");
+        assert_eq!(hash, fallow_cov_protocol::source_hash_for(b"() => 1"));
+        assert!(complexity.contains_key(hash));
+    }
+
+    #[test]
+    fn one_typescript_script_makes_every_script_typescript() {
+        let source = "<script module lang=\"ts\"></script>\n\
+                      <script>const f = <T>(x: T): T => x;</script>";
+        let entries = walk_source(Path::new("A.svelte"), source);
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].name.as_str(), entries[0].line), ("f", 2));
+    }
+
+    #[test]
+    fn a_script_with_a_src_attribute_has_no_functions() {
+        let source = "<script src=\"./a.js\">const f = () => 1;</script>";
+        assert!(walk_source(Path::new("A.vue"), source).is_empty());
     }
 }

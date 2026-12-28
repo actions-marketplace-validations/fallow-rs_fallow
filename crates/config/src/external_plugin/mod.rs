@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
 
-use schemars::JsonSchema;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::config::UsedClassMemberRule;
@@ -13,7 +14,8 @@ use crate::config::UsedClassMemberRule;
 pub const PLUGIN_EXTENSIONS: &[&str] = &["toml", "json", "jsonc"];
 
 /// How a plugin's discovered entry points contribute to coverage reachability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum EntryPointRole {
     /// Runtime/application roots that should count toward runtime reachability.
@@ -106,7 +108,8 @@ pub struct JsxImportSourceRule {
 ///
 /// When set on an `ExternalPluginDef`, this takes priority over `enablers`.
 /// Supports dependency checks, file existence checks, and boolean combinators.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum PluginDetection {
     /// Plugin detected if this package is in dependencies.
@@ -160,13 +163,21 @@ pub enum PluginDetection {
 ///   ]
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalPluginDef {
     /// JSON Schema reference (ignored during deserialization).
     #[serde(rename = "$schema", default, skip_serializing)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     pub schema: Option<String>,
+
+    /// Whether this is a second copy of the plugin before it. A run with a
+    /// config above its root has a copy of an inline plugin for each place
+    /// that can activate it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub is_copy: bool,
 
     /// Unique name for this plugin.
     pub name: String,
@@ -178,7 +189,8 @@ pub struct ExternalPluginDef {
 
     /// Package names that activate this plugin when found in package.json.
     /// Supports exact matches and prefix patterns (ending with `/`).
-    /// Only used when `detection` is not set.
+    /// Only used when `detection` is not set. A plugin with neither `detection`
+    /// nor `enablers` never activates, and config load warns.
     #[serde(default)]
     pub enablers: Vec<String>,
 
@@ -189,11 +201,17 @@ pub struct ExternalPluginDef {
     /// Coverage role for `entryPoints`.
     ///
     /// Defaults to `support`. Set to `runtime` for application entry points
-    /// or `test` for test framework entry points.
-    #[serde(default = "default_external_entry_point_role")]
-    pub entry_point_role: EntryPointRole,
+    /// or `test` for test framework entry points. In production mode, a file
+    /// that only entries with an explicit `support` role match takes no part
+    /// in dead-code analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "EntryPointRole", default = "schema_default_entry_point_role")
+    )]
+    pub entry_point_role: Option<EntryPointRole>,
 
-    /// Entry points DERIVED from framework manifest files.
+    /// Entry points derived from framework manifest files.
     ///
     /// Unlike `entryPoints` (static globs), each rule finds manifest files by a
     /// recursive glob, parses them, and seeds sibling entries resolved relative
@@ -218,8 +236,14 @@ pub struct ExternalPluginDef {
     #[serde(default)]
     pub always_used: Vec<String>,
 
-    /// Dependencies that are tooling (used via CLI/config, not source imports).
-    /// These should not be flagged as unused devDependencies.
+    /// Packages that the project uses through CLI commands or config files
+    /// instead of source imports. Fallow marks these packages as used only
+    /// when the project shows evidence of use: a file that matches
+    /// `configPatterns` or `alwaysUsed`, a top-level package.json key named
+    /// after the plugin, or a package.json script, CI workflow or git hook
+    /// that runs one of these packages or one of the exact `enablers`. Plugin
+    /// activation alone is not enough, because a declared package activates
+    /// the plugin.
     #[serde(default)]
     pub tooling_dependencies: Vec<String>,
 
@@ -236,7 +260,8 @@ pub struct ExternalPluginDef {
 }
 
 /// Exports considered used for files matching a pattern.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExternalUsedExport {
     /// Glob pattern for files.
     /// A single `*` stays within one path segment; use `**` to match across directories.
@@ -248,7 +273,8 @@ pub struct ExternalUsedExport {
 /// Format of the manifest files a [`ManifestEntryRule`] reads.
 ///
 /// `jsonc` (the default) also parses plain JSON, so it is the tolerant choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestFormat {
     /// JSONC (comments + trailing commas). Also accepts plain JSON.
@@ -358,7 +384,7 @@ impl<'de> Deserialize<'de> for ManifestFieldPath {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        Self::parse(raw).map_err(D::Error::custom)
+        Self::parse(raw).map_err(|e| D::Error::custom(crate::parse_error::own_message(e)))
     }
 }
 
@@ -464,7 +490,7 @@ impl<'de> Deserialize<'de> for ManifestPathTemplate {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        Self::parse(raw).map_err(D::Error::custom)
+        Self::parse(raw).map_err(|e| D::Error::custom(crate::parse_error::own_message(e)))
     }
 }
 
@@ -472,7 +498,8 @@ impl<'de> Deserialize<'de> for ManifestPathTemplate {
 ///
 /// Plain JSON values retain strict equality semantics. The reserved
 /// `{ "exists": bool }` object tests field presence without truthiness.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum ManifestCondition {
     /// Require the field path to resolve (`true`) or not resolve (`false`).
@@ -482,14 +509,15 @@ pub enum ManifestCondition {
 }
 
 /// The explicit field-presence predicate accepted by [`ManifestCondition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ManifestExistsPredicate {
     /// Whether the field path must resolve to at least one value.
     pub exists: bool,
 }
 
-/// A rule that seeds entry points DERIVED from framework manifest files.
+/// A rule that seeds entry points derived from framework manifest files.
 ///
 /// For every file matching `manifests` (a recursive glob) that passes the
 /// manifest-level `when` gate, each rule in `entries` is resolved relative to
@@ -507,7 +535,8 @@ pub struct ManifestExistsPredicate {
 ///   ]
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestEntryRule {
     /// Recursive glob selecting the manifest files to read (e.g. `**/kibana.jsonc`).
@@ -524,7 +553,10 @@ pub struct ManifestEntryRule {
     /// matches when any yielded value equals the expectation. An empty map
     /// matches every manifest.
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, ManifestCondition>")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "BTreeMap<String, ManifestCondition>")
+    )]
     pub when: BTreeMap<ManifestFieldPath, ManifestCondition>,
 
     /// Entry rules seeded per matching manifest.
@@ -533,7 +565,8 @@ pub struct ManifestEntryRule {
 
 /// A single entry seeded by a [`ManifestEntryRule`], resolved relative to the
 /// manifest's directory.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestSeedRule {
     /// Entry glob relative to the manifest directory. May contain
@@ -543,13 +576,16 @@ pub struct ManifestSeedRule {
     /// `public/index.{ts,tsx}`. Glob entry patterns are matched literally
     /// against discovered files without
     /// source-extension probing.
-    #[schemars(with = "String")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub path: ManifestPathTemplate,
 
     /// Per-entry gate, using the same strict equality and `[*]` traversal as the
     /// manifest-level gate. An empty map always passes.
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, ManifestCondition>")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "BTreeMap<String, ManifestCondition>")
+    )]
     pub when: BTreeMap<ManifestFieldPath, ManifestCondition>,
 }
 
@@ -557,11 +593,48 @@ fn default_external_entry_point_role() -> EntryPointRole {
     EntryPointRole::Support
 }
 
+#[cfg(feature = "schema")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the schema default must have the field type"
+)]
+fn schema_default_entry_point_role() -> Option<EntryPointRole> {
+    Some(default_external_entry_point_role())
+}
+
+/// The plugins with the copies of one plugin as one group, so a report can
+/// show each plugin one time.
+pub fn plugin_groups(plugins: &[ExternalPluginDef]) -> impl Iterator<Item = &[ExternalPluginDef]> {
+    // The load drops a plugin with an invalid glob, so the entry before a
+    // copy can be another plugin.
+    plugins.chunk_by(|first, next| next.is_copy && first.name == next.name)
+}
+
 impl ExternalPluginDef {
-    /// Generate JSON Schema for the external plugin format.
+    /// The role of `entryPoints`: the configured role, else `support`.
     #[must_use]
-    pub fn json_schema() -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(ExternalPluginDef)).unwrap_or_default()
+    pub fn effective_entry_point_role(&self) -> EntryPointRole {
+        self.entry_point_role
+            .unwrap_or_else(default_external_entry_point_role)
+    }
+
+    /// Whether the config sets `"entryPointRole": "support"` explicitly.
+    /// Production mode leaves out only these support entries.
+    #[must_use]
+    pub fn has_explicit_support_role(&self) -> bool {
+        self.entry_point_role == Some(EntryPointRole::Support)
+    }
+
+    /// The reason for a plugin with no activation condition. Config load and
+    /// `fallow config plugins` both use it, so one state has one phrase.
+    pub const NEVER_ACTIVATES_REASON: &str =
+        "no detection or enablers declared, so the plugin can never activate";
+
+    /// Whether the plugin declares something that can activate it. An empty
+    /// `enablers` list counts as no condition.
+    #[must_use]
+    pub fn has_activation_condition(&self) -> bool {
+        self.detection.is_some() || !self.enablers.is_empty()
     }
 
     /// Validate all user-supplied glob patterns on this plugin definition,
@@ -711,28 +784,24 @@ fn is_plugin_file(path: &Path) -> bool {
 
 /// Parse a plugin definition from file content based on format.
 fn parse_plugin(content: &str, format: &PluginFormat, path: &Path) -> Option<ExternalPluginDef> {
+    match plugin_parse_error(content, format) {
+        Ok(plugin) => Some(plugin),
+        Err(e) => {
+            tracing::warn!("failed to parse external plugin {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// The plugin definition in `content`, or the text of the parse error.
+fn plugin_parse_error(content: &str, format: &PluginFormat) -> Result<ExternalPluginDef, String> {
     match format {
-        PluginFormat::Toml => match toml::from_str::<ExternalPluginDef>(content) {
-            Ok(plugin) => Some(plugin),
-            Err(e) => {
-                tracing::warn!("failed to parse external plugin {}: {e}", path.display());
-                None
-            }
-        },
-        PluginFormat::Json => match serde_json::from_str::<ExternalPluginDef>(content) {
-            Ok(plugin) => Some(plugin),
-            Err(e) => {
-                tracing::warn!("failed to parse external plugin {}: {e}", path.display());
-                None
-            }
-        },
-        PluginFormat::Jsonc => match crate::jsonc::parse_to_value::<ExternalPluginDef>(content) {
-            Ok(plugin) => Some(plugin),
-            Err(e) => {
-                tracing::warn!("failed to parse external plugin {}: {e}", path.display());
-                None
-            }
-        },
+        PluginFormat::Toml => crate::toml_input::from_str::<ExternalPluginDef>(content)
+            .map_err(|e| crate::parse_error::describe_toml(&e, content)),
+        PluginFormat::Json => serde_json::from_str::<ExternalPluginDef>(content)
+            .map_err(|e| crate::parse_error::describe_json(&e)),
+        PluginFormat::Jsonc => crate::jsonc::parse_to_value::<ExternalPluginDef>(content)
+            .map_err(|e| crate::parse_error::describe_jsonc(&e)),
     }
 }
 
@@ -780,6 +849,13 @@ pub fn diagnose_configured_external_plugins(
 
     for path_str in config_plugin_paths {
         let path = root.join(path_str);
+        if !plugin_path_text_allowed(root, &canonical_root, &path) {
+            diagnostics.push(ConfiguredPluginDiagnostic {
+                kind: ConfiguredPluginDiagnosticKind::OutsideProjectRoot,
+                path,
+            });
+            continue;
+        }
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -870,7 +946,11 @@ fn diagnose_configured_plugin_file(
     let kind = if !is_within_root(path, canonical_root) {
         Some(ConfiguredPluginDiagnosticKind::OutsideProjectRoot)
     } else if let Some(format) = PluginFormat::from_path(path) {
-        match std::fs::read_to_string(path) {
+        match fallow_io::read_guard::read_to_string_inside(
+            canonical_root,
+            path,
+            fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+        ) {
             Ok(content) => match parse_plugin(&content, &format, path) {
                 Some(plugin) if !plugin.name.is_empty() => None,
                 Some(_) | None => Some(ConfiguredPluginDiagnosticKind::InvalidDefinition),
@@ -888,6 +968,53 @@ fn diagnose_configured_plugin_file(
     }
 }
 
+/// Merge the discovered plugins with the inline `framework` entries, and warn
+/// about each plugin that can never activate.
+pub fn resolve_external_plugins(
+    root: &Path,
+    config_plugin_paths: &[String],
+    framework: Vec<ExternalPluginDef>,
+) -> Vec<ExternalPluginDef> {
+    let mut plugins = discover_external_plugins(root, config_plugin_paths);
+    plugins.extend(framework);
+    // A caller that skipped the validation of the config load still never
+    // gets a plugin whose globs are absolute or have a `..` segment.
+    plugins.retain(|plugin| match plugin.validate_user_globs() {
+        Ok(()) => true,
+        Err(errors) => {
+            for error in errors {
+                tracing::warn!("skipping external plugin '{}': {error}", plugin.name);
+            }
+            false
+        }
+    });
+    warn_on_plugins_that_never_activate(&plugins);
+    plugins
+}
+
+/// Warn once per process for each plugin name with no activation condition.
+/// Bare `fallow`, watch and the LSP resolve the config more than once.
+fn warn_on_plugins_that_never_activate(plugins: &[ExternalPluginDef]) {
+    static WARNED: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(FxHashSet::default()));
+
+    for plugin in plugins {
+        if plugin.has_activation_condition() {
+            continue;
+        }
+        if let Ok(mut set) = warned.lock()
+            && !set.insert(plugin.name.clone())
+        {
+            continue;
+        }
+        tracing::warn!(
+            "plugin '{}': {}. Add one of them, then run `fallow config plugins`.",
+            plugin.name,
+            ExternalPluginDef::NEVER_ACTIVATES_REASON,
+        );
+    }
+}
+
 /// Discover and load external plugin definitions for a project.
 ///
 /// Discovery order (first occurrence of a plugin name wins):
@@ -899,7 +1026,7 @@ pub fn discover_external_plugins(
     config_plugin_paths: &[String],
 ) -> Vec<ExternalPluginDef> {
     let mut plugins = Vec::new();
-    let mut seen_names = rustc_hash::FxHashSet::default();
+    let mut seen_names = PluginSeen::default();
 
     let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
@@ -921,13 +1048,17 @@ fn load_configured_plugin_paths(
     config_plugin_paths: &[String],
     canonical_root: &Path,
     plugins: &mut Vec<ExternalPluginDef>,
-    seen_names: &mut rustc_hash::FxHashSet<String>,
+    seen_names: &mut PluginSeen,
 ) {
     for path_str in config_plugin_paths {
         let path = root.join(path_str);
-        if !is_within_root(&path, canonical_root) {
-            tracing::warn!("plugin path '{path_str}' resolves outside project root, skipping");
-            continue;
+        match crate::project_read::project_entry(canonical_root, Path::new(path_str)) {
+            crate::project_read::ProjectEntry::Missing => continue,
+            crate::project_read::ProjectEntry::Outside => {
+                tracing::warn!("plugin path '{path_str}' resolves outside project root, skipping");
+                continue;
+            }
+            crate::project_read::ProjectEntry::Inside => {}
         }
         if path.is_dir() {
             load_plugins_from_dir(&path, canonical_root, plugins, seen_names);
@@ -941,7 +1072,7 @@ fn load_default_plugins_dir(
     root: &Path,
     canonical_root: &Path,
     plugins: &mut Vec<ExternalPluginDef>,
-    seen_names: &mut rustc_hash::FxHashSet<String>,
+    seen_names: &mut PluginSeen,
 ) {
     let plugins_dir = root.join(".fallow").join(DEFAULT_PLUGINS_DIR_NAME);
     if plugins_dir.is_dir() && is_within_root(&plugins_dir, canonical_root) {
@@ -953,7 +1084,7 @@ fn load_root_plugin_files(
     root: &Path,
     canonical_root: &Path,
     plugins: &mut Vec<ExternalPluginDef>,
-    seen_names: &mut rustc_hash::FxHashSet<String>,
+    seen_names: &mut PluginSeen,
 ) {
     for path in root_plugin_files(root) {
         load_plugin_file(&path, canonical_root, plugins, seen_names);
@@ -969,7 +1100,7 @@ fn root_plugin_files(root: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            is_file_or_link(p)
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                     n.starts_with(ROOT_PLUGIN_FILE_PREFIX) && is_plugin_file(Path::new(n))
                 })
@@ -987,10 +1118,41 @@ fn plugin_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut plugin_files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_file() && is_plugin_file(p))
+        .filter(|p| is_file_or_link(p) && is_plugin_file(p))
         .collect();
     plugin_files.sort();
     plugin_files
+}
+
+/// Files that v3 found under `root` but the config in `base` does not load.
+/// Return config-relative names so the user can add them to `plugins`.
+/// Only inspect the file names. Migration can use this without loading plugins.
+#[must_use]
+pub fn unlisted_package_plugins(root: &Path, base: &Path, configured: &[String]) -> Vec<String> {
+    if root == base || !root.starts_with(base) || !is_within_root(root, base) {
+        return Vec::new();
+    }
+    let dir = root.join(".fallow").join(DEFAULT_PLUGINS_DIR_NAME);
+    let mut files = root_plugin_files(root);
+    if is_within_root(&dir, root) {
+        files.extend(plugin_files_in_dir(&dir));
+    }
+    files.sort();
+    files
+        .into_iter()
+        .filter(|file| is_within_root(file, root))
+        .filter(|file| {
+            !configured.iter().any(|entry| {
+                let path = fallow_io::path_guard::lexically_normalized(&base.join(entry));
+                path == *file || Some(path.as_path()) == file.parent()
+            })
+        })
+        .filter_map(|file| {
+            file.strip_prefix(base)
+                .ok()
+                .map(|s| s.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
 }
 
 /// Whether the loader reads `path` from one of its default plugin
@@ -1024,8 +1186,12 @@ pub fn is_default_external_plugin_file(path: &Path) -> bool {
 #[must_use]
 pub fn external_plugin_source_files(root: &Path, config_plugin_paths: &[String]) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for path_str in config_plugin_paths {
         let path = root.join(path_str);
+        if !plugin_path_text_allowed(root, &canonical_root, &path) {
+            continue;
+        }
         if path.is_dir() {
             files.extend(plugin_files_in_dir(&path));
         } else {
@@ -1039,32 +1205,120 @@ pub fn external_plugin_source_files(root: &Path, config_plugin_paths: &[String])
     files
 }
 
+/// Whether the configured plugin path `path`, joined to `root`, may reach a
+/// file system call. An absolute path must name a place below the root by
+/// its text, see [`crate::project_read::absolute_path_text_inside`].
+fn plugin_path_text_allowed(root: &Path, canonical_root: &Path, path: &Path) -> bool {
+    // A Windows prefix without a root, such as `Z:x`, names a place relative
+    // to the current directory of that drive: refuse it.
+    let has_prefix = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if has_prefix && !path.is_absolute() {
+        return false;
+    }
+    !path.is_absolute()
+        || crate::project_read::absolute_path_text_inside(path, canonical_root, root)
+}
+
+/// True when `path` is a regular file, or a link that does not resolve to
+/// something other than a regular file. A dangling link and a link to a
+/// file outside the root both reach the root check of the loader and get
+/// the same warning. A link to a directory, a pipe or a device is not a
+/// plugin file.
+fn is_file_or_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| {
+        meta.is_file()
+            || (meta.file_type().is_symlink()
+                && std::fs::metadata(path).map_or(true, |target| target.is_file()))
+    })
+}
+
 /// Check if a path resolves within the canonical root (follows symlinks).
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "this module is glob re-exported from lib.rs, so `pub` would leak this helper into the public API; pub(crate) is the minimal widening for the rule-pack loader"
-)]
-pub(crate) fn is_within_root(path: &Path, canonical_root: &Path) -> bool {
-    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical.starts_with(canonical_root)
+/// A path that does not resolve counts as outside.
+fn is_within_root(path: &Path, canonical_root: &Path) -> bool {
+    dunce::canonicalize(path).is_ok_and(|canonical| canonical.starts_with(canonical_root))
 }
 
 fn load_plugins_from_dir(
     dir: &Path,
     canonical_root: &Path,
     plugins: &mut Vec<ExternalPluginDef>,
-    seen: &mut rustc_hash::FxHashSet<String>,
+    seen: &mut PluginSeen,
 ) {
+    let Ok(real_dir) = dunce::canonicalize(dir) else {
+        return;
+    };
+    if !seen.dirs.insert(real_dir) {
+        return;
+    }
     for path in plugin_files_in_dir(dir) {
         load_plugin_file(&path, canonical_root, plugins, seen);
     }
+}
+
+/// The most distinct plugin files that one discovery reads. Real projects
+/// have a few.
+const MAX_EXTERNAL_PLUGIN_FILES: usize = 256;
+
+/// The plugin names, plugin files and plugin folders that one discovery
+/// has seen.
+#[derive(Default)]
+struct PluginSeen {
+    names: rustc_hash::FxHashSet<String>,
+    /// The real paths of the plugin files that the discovery read.
+    files: rustc_hash::FxHashSet<PathBuf>,
+    /// The real paths of the plugin folders that the discovery listed.
+    dirs: rustc_hash::FxHashSet<PathBuf>,
+    warned_file_limit: bool,
+}
+
+impl PluginSeen {
+    /// Whether the discovery reads `path`: a file that a config entry, a
+    /// folder or a link already named is read once, and the discovery reads
+    /// at most [`MAX_EXTERNAL_PLUGIN_FILES`] files.
+    fn claim_file(&mut self, path: &Path) -> bool {
+        let Ok(real) = dunce::canonicalize(path) else {
+            tracing::warn!("cannot resolve plugin file {}, skipping", path.display());
+            return false;
+        };
+        if self.files.contains(&real) {
+            return false;
+        }
+        if self.files.len() >= MAX_EXTERNAL_PLUGIN_FILES {
+            if !self.warned_file_limit {
+                warn_plugin_file_limit(path);
+                self.warned_file_limit = true;
+            }
+            return false;
+        }
+        self.files.insert(real)
+    }
+}
+
+/// Warn once per process for each first skipped plugin file. Bare `fallow`,
+/// watch and the LSP discover the plugins more than once.
+fn warn_plugin_file_limit(first_skipped: &Path) {
+    static WARNED: OnceLock<Mutex<FxHashSet<PathBuf>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(FxHashSet::default()));
+    if let Ok(mut set) = warned.lock()
+        && !set.insert(first_skipped.to_path_buf())
+    {
+        return;
+    }
+    tracing::warn!(
+        "more than {MAX_EXTERNAL_PLUGIN_FILES} external plugin files: skipped {} and the plugin \
+         files after it",
+        first_skipped.display()
+    );
 }
 
 fn load_plugin_file(
     path: &Path,
     canonical_root: &Path,
     plugins: &mut Vec<ExternalPluginDef>,
-    seen: &mut rustc_hash::FxHashSet<String>,
+    seen: &mut PluginSeen,
 ) {
     if !is_within_root(path, canonical_root) {
         tracing::warn!(
@@ -1082,23 +1336,28 @@ fn load_plugin_file(
         return;
     };
 
-    let Some(content) = read_plugin_file(path) else {
+    if !seen.claim_file(path) {
+        return;
+    }
+
+    let Some(content) = read_plugin_file(path, canonical_root) else {
         return;
     };
 
     if let Some(plugin) = parse_plugin(&content, &format, path) {
-        push_plugin_if_unique(plugin, path, plugins, seen);
+        push_plugin_if_unique(plugin, path, plugins, &mut seen.names);
     }
 }
 
-fn read_plugin_file(path: &Path) -> Option<String> {
-    match std::fs::read_to_string(path) {
+fn read_plugin_file(path: &Path, canonical_root: &Path) -> Option<String> {
+    match fallow_io::read_guard::read_to_string_inside(
+        canonical_root,
+        path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) {
         Ok(content) => Some(content),
         Err(e) => {
-            tracing::warn!(
-                "failed to read external plugin file {}: {e}",
-                path.display()
-            );
+            tracing::warn!("failed to read external plugin file: {e}");
             None
         }
     }
@@ -1131,3 +1390,6 @@ fn push_plugin_if_unique(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod budget_tests;

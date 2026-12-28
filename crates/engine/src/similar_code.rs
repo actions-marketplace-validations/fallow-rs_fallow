@@ -4,6 +4,7 @@
 //! or public output behavior. Orchestration validates provider consent and then
 //! passes vectors into this deterministic layer.
 
+use fallow_types::sort_rows;
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem::size_of;
@@ -372,12 +373,6 @@ impl SimilarCodeVectorCache {
         true
     }
 
-    /// Bytes represented by cached vector payloads.
-    #[must_use]
-    pub const fn used_payload_bytes(&self) -> usize {
-        self.used_payload_bytes
-    }
-
     /// Number of cached vectors.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -691,7 +686,7 @@ fn validated_occurrence_identities(
         .map(|function| occurrence_identity_for_location(function.location))
         .collect::<Vec<_>>();
     let mut identity_order = (0..functions.len()).collect::<Vec<_>>();
-    identity_order.sort_by(|&left, &right| {
+    sort_rows(&mut identity_order, |&left, &right| {
         occurrence_identities[left]
             .cmp(&occurrence_identities[right])
             .then_with(|| {
@@ -732,12 +727,12 @@ fn selected_corpus_order(
     let mut background = (0..functions.len())
         .filter(|&index| !functions[index].in_scope)
         .collect::<Vec<_>>();
-    scoped.sort_by(compare_selection);
-    background.sort_by(compare_selection);
+    sort_rows(&mut scoped, compare_selection);
+    sort_rows(&mut background, compare_selection);
     scoped.truncate(considered);
     background.truncate(considered.saturating_sub(scoped.len()));
     scoped.extend(background);
-    scoped.sort_by(|&left, &right| {
+    sort_rows(&mut scoped, |&left, &right| {
         occurrence_identities[left]
             .cmp(&occurrence_identities[right])
             .then_with(|| {
@@ -821,7 +816,7 @@ fn score_pairs(
         }
     }
 
-    ranked.sort_by(|left, right| {
+    sort_rows(&mut ranked, |left, right| {
         right
             .similarity
             .total_cmp(&left.similarity)
@@ -1651,6 +1646,6 @@ mod tests {
         assert_eq!(cache.get(&key(2, "model@a")), Some([0.0, 1.0].as_slice()));
         assert_eq!(cache.get(&key(3, "model@b")), Some([0.5, 0.5].as_slice()));
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.used_payload_bytes(), 4 * size_of::<f32>());
+        assert_eq!(cache.used_payload_bytes, 4 * size_of::<f32>());
     }
 }

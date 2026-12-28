@@ -1,6 +1,5 @@
 //! Shared object and callee helpers for visitor extraction.
 
-#[allow(clippy::wildcard_imports, reason = "many AST node variants used")]
 use oxc_ast::ast::*;
 
 pub(super) fn callee_leaf_name(callee: &Expression<'_>) -> Option<String> {
@@ -49,11 +48,8 @@ pub(super) fn expression_has_fastify_schema(expr: &Expression<'_>) -> bool {
 
 pub(super) fn object_has_any_key(obj: &ObjectExpression<'_>, keys: &[&str]) -> bool {
     obj.properties.iter().any(|prop| {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-            return false;
-        };
-        prop.key
-            .static_name()
+        prop.key()
+            .and_then(PropertyKey::static_name)
             .is_some_and(|name| keys.iter().any(|key| name == *key))
     })
 }

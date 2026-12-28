@@ -3,30 +3,45 @@
 use std::path::Path;
 
 use crate::{
-    SarifDocumentInput, SarifFindingFields as SarifFields,
-    SarifSourceSnippetCache as SourceSnippetCache, append_sarif_findings as push_sarif_results,
-    build_sarif_document, build_sarif_result_with_snippet as sarif_result_with_snippet,
-    issue_output_contracts, normalize_uri,
+    SarifDocument, SarifDocumentInput, SarifFindingFields as SarifFields, SarifFindingInput,
+    SarifRelatedLocation, SarifResultSink, SarifSourceSnippetCache as SourceSnippetCache,
+    append_sarif_findings as push_sarif_results, build_sarif_document, finding_output_contracts,
+    json_paths::encode_sarif_uri, sarif::sarif_utf16_column,
 };
 use fallow_config::{RulesConfig, Severity};
+#[path = "dead_code_sarif_members.rs"]
+mod members;
+#[path = "dead_code_sarif_type_only.rs"]
+mod type_only;
 use fallow_types::{
-    issue_meta::issue_sarif_rule_description,
+    finding_meta::finding_sarif_rule_description,
     output_dead_code::*,
     results::{
         AnalysisResults, BoundaryCallViolation, BoundaryCoverageViolation, BoundaryViolation,
-        CircularDependency, DeprecatedExportInUse, DevDependencyInProduction, DuplicatePropShape,
-        DynamicSegmentNameConflict, InvalidClientExport, MisplacedDirective,
+        CircularDependency, DeprecatedExportInUse, DevDependencyInProduction, DuplicateExportAlias,
+        DuplicatePropShape, DynamicSegmentNameConflict, InvalidClientExport, MisplacedDirective,
         MixedClientServerBarrel, PolicyViolation, PolicyViolationSeverity, PrivateTypeLeak,
         PropDrillingChain, RouteCollision, StaleSuppression, TestOnlyDependency, ThinWrapper,
-        TypeOnlyDependency, UnproducedCatchTag, UnprovidedInject, UnrenderedComponent,
-        UnresolvedImport, UnusedComponentEmit, UnusedComponentInput, UnusedComponentOutput,
-        UnusedComponentProp, UnusedDependency, UnusedEffectLayer, UnusedExport, UnusedFile,
-        UnusedMember, UnusedServerAction, UnusedSvelteEvent, UnusedTaggedError,
+        UnproducedCatchTag, UnprovidedInject, UnrenderedComponent, UnresolvedImport,
+        UnusedComponentEmit, UnusedComponentInput, UnusedComponentOutput, UnusedComponentProp,
+        UnusedDependency, UnusedEffectLayer, UnusedExport, UnusedFile, UnusedMember,
+        UnusedServerAction, UnusedSvelteEvent, UnusedTaggedError,
     },
+};
+use members::push_member_sarif_results;
+use type_only::sarif_type_only_dep_fields;
+
+#[path = "dead_code_sarif_component_framework.rs"]
+mod component_framework;
+use component_framework::push_component_framework_sarif_results;
+#[path = "dead_code_sarif_caller_review.rs"]
+mod caller_review;
+use caller_review::{
+    push_absent_component_prop_sarif_results, push_constant_parameter_sarif_results,
 };
 
 fn relative_uri(path: &Path, root: &Path) -> String {
-    normalize_uri(
+    encode_sarif_uri(
         &path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -45,27 +60,6 @@ struct SarifCtx<'a> {
     rules: &'a RulesConfig,
 }
 
-fn severity_to_sarif_level(s: Severity) -> &'static str {
-    match s {
-        Severity::Error => "error",
-        Severity::Warn => "warning",
-        Severity::Off => unreachable!(),
-    }
-}
-
-/// The CI severity of a type that never gates the exit code.
-///
-/// Thin-wrapper and duplicate-prop-shape findings are health
-/// signals: they never fail the run. An `error` rule is capped at `warn`, so
-/// a CI system that reads the level never shows an error for a run that
-/// passed. `off` stays `off`.
-const fn non_gating_severity(rule: Severity) -> Severity {
-    match rule {
-        Severity::Error => Severity::Warn,
-        other => other,
-    }
-}
-
 /// The SARIF level for one finding: its saved severity when the finding
 /// carries one, otherwise the configured rule severity (a saved report from an
 /// older version has no saved severity).
@@ -77,28 +71,17 @@ fn finding_level(finding: &impl GatedFinding, rule: Severity) -> &'static str {
         Some(EffectiveSeverity::Error) => "error",
         Some(EffectiveSeverity::Warn) => "warning",
         None => match rule {
-            Severity::Off => "warning",
-            Severity::Error | Severity::Warn => severity_to_sarif_level(rule),
+            Severity::Error => "error",
+            Severity::Warn | Severity::Off => "warning",
         },
     }
 }
 
 fn configured_sarif_level(s: Severity) -> &'static str {
     match s {
-        Severity::Error | Severity::Warn => severity_to_sarif_level(s),
+        Severity::Error => "error",
+        Severity::Warn => "warning",
         Severity::Off => "none",
-    }
-}
-
-/// The SARIF level of a finding type that never gates the exit code: its
-/// saved level, capped at `warning` (see [`non_gating_severity`]).
-///
-/// The cap applies to the saved severity too, because a saved `error` of
-/// these types still never failed the run.
-fn non_gating_level(finding: &impl GatedFinding, rule: Severity) -> &'static str {
-    match finding_level(finding, non_gating_severity(rule)) {
-        "error" => "warning",
-        level => level,
     }
 }
 
@@ -303,30 +286,6 @@ fn sarif_unused_file_fields(file: &UnusedFile, root: &Path, level: &'static str)
     }
 }
 
-fn sarif_type_only_dep_fields(
-    dep: &TypeOnlyDependency,
-    root: &Path,
-    level: &'static str,
-    col: u32,
-) -> SarifFields {
-    SarifFields {
-        rule_id: "fallow/type-only-dependency",
-        level,
-        message: format!(
-            "Package '{}' is only imported via type-only imports (consider moving to devDependencies)",
-            dep.package_name
-        ),
-        uri: relative_uri(&dep.path, root),
-        region: if dep.line > 0 {
-            Some((dep.line, col))
-        } else {
-            None
-        },
-        source_path: (dep.line > 0).then(|| dep.path.clone()),
-        properties: None,
-    }
-}
-
 fn sarif_test_only_dep_fields(
     dep: &TestOnlyDependency,
     root: &Path,
@@ -443,7 +402,7 @@ fn sarif_re_export_cycle_fields(
         level,
         message: format!("Re-export cycle{}: {}", kind_tag, chain.join(" <-> ")),
         uri: first_uri,
-        region: None,
+        region: (cycle.line > 0).then_some((cycle.line, cycle.col + 1)),
         source_path: first_path,
         properties: None,
     }
@@ -480,34 +439,6 @@ fn sarif_package_cycle_fields(
             "package_roots": package_roots,
             "group_truncated": cycle.group_truncated,
         })),
-    }
-}
-
-fn sarif_boundary_violation_fields(
-    violation: &BoundaryViolation,
-    root: &Path,
-    level: &'static str,
-) -> SarifFields {
-    let from_uri = relative_uri(&violation.from_path, root);
-    let to_uri = relative_uri(&violation.to_path, root);
-    let via = violation.via_path.as_ref().map_or_else(String::new, |via| {
-        format!(", via {}", relative_uri(via, root))
-    });
-    SarifFields {
-        rule_id: "fallow/boundary-violation",
-        level,
-        message: format!(
-            "Import from zone '{}' to zone '{}' is not allowed ({}{})",
-            violation.from_zone, violation.to_zone, to_uri, via,
-        ),
-        uri: from_uri,
-        region: if violation.line > 0 {
-            Some((violation.line, violation.col + 1))
-        } else {
-            None
-        },
-        source_path: (violation.line > 0).then(|| violation.from_path.clone()),
-        properties: None,
     }
 }
 
@@ -734,6 +665,30 @@ fn sarif_unused_effect_layer_fields(
     }
 }
 
+fn sarif_duplicate_export_alias_fields(
+    alias: &DuplicateExportAlias,
+    root: &Path,
+    level: &'static str,
+) -> SarifFields {
+    SarifFields {
+        rule_id: "fallow/duplicate-export-alias",
+        level,
+        message: format!(
+            "\"{}\" is exported under {} names ({}); keep one name or add the names to ignoreExports",
+            alias.local_name,
+            alias.export_names.len(),
+            alias.export_names.join(", ")
+        ),
+        uri: relative_uri(&alias.path, root),
+        region: Some((alias.line, alias.col + 1)),
+        source_path: Some(alias.path.clone()),
+        properties: Some(serde_json::json!({
+            "local_name": alias.local_name,
+            "export_names": alias.export_names,
+        })),
+    }
+}
+
 fn sarif_unused_tagged_error_fields(
     error: &UnusedTaggedError,
     root: &Path,
@@ -874,7 +829,7 @@ fn sarif_unused_load_data_key_fields(
         rule_id: "fallow/unused-load-data-key",
         level,
         message: format!(
-            "load() return key \"{}\" is read by no consumer (sibling +page.svelte data.<key> or project-wide page.data.<key>); delete the key or wire a consumer",
+            "Route data return key \"{}\" is read by no consumer (no data.<key>, page.data.<key> or useLoaderData() read); delete the key or wire a consumer",
             key.key_name
         ),
         uri: relative_uri(&key.path, root),
@@ -1152,7 +1107,7 @@ fn sarif_empty_catalog_group_fields(
 /// Unlisted deps fan out to one SARIF result per import site, so they do not
 /// fit `push_sarif_results`. Keep the nested-loop shape in its own helper.
 fn push_sarif_unlisted_deps(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     deps: &[UnlistedDependencyFinding],
     root: &Path,
     rule: Severity,
@@ -1163,8 +1118,7 @@ fn push_sarif_unlisted_deps(
         let dep = &entry.dep;
         for site in &dep.imported_from {
             let uri = relative_uri(&site.path, root);
-            let source_snippet = snippets.line(&site.path, site.line);
-            sarif_results.push(sarif_result_with_snippet(
+            sarif_results.push(SarifFindingInput::new(
                 "fallow/unlisted-dependency",
                 level,
                 &format!(
@@ -1173,7 +1127,36 @@ fn push_sarif_unlisted_deps(
                 ),
                 &uri,
                 Some((site.line, site.col + 1)),
-                source_snippet.as_deref(),
+                snippets.line_text(&site.path, site.line),
+            ));
+        }
+    }
+}
+
+/// Unlisted binaries fan out to one SARIF result per use site, like unlisted
+/// dependencies.
+fn push_sarif_unlisted_binaries(
+    sarif_results: &mut SarifResultSink<'_>,
+    binaries: &[UnlistedBinaryFinding],
+    root: &Path,
+    rule: Severity,
+    snippets: &mut SourceSnippetCache,
+) {
+    for entry in binaries {
+        let level = finding_level(entry, rule);
+        let binary = &entry.binary;
+        for site in &binary.used_in {
+            let uri = relative_uri(&site.path, root);
+            sarif_results.push(SarifFindingInput::new(
+                "fallow/unlisted-binary",
+                level,
+                &format!(
+                    "Binary '{}' is used but no installed or listed package provides it",
+                    binary.binary_name
+                ),
+                &uri,
+                Some((site.line, site.col + 1)),
+                snippets.line_text(&site.path, site.line),
             ));
         }
     }
@@ -1182,7 +1165,7 @@ fn push_sarif_unlisted_deps(
 /// Duplicate exports fan out to one SARIF result per location
 /// (SARIF 2.1.0 section 3.27.12), so they do not fit `push_sarif_results`.
 fn push_sarif_duplicate_exports(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     dups: &[DuplicateExportFinding],
     root: &Path,
     rule: Severity,
@@ -1193,14 +1176,13 @@ fn push_sarif_duplicate_exports(
         let dup = &dup.export;
         for loc in &dup.locations {
             let uri = relative_uri(&loc.path, root);
-            let source_snippet = snippets.line(&loc.path, loc.line);
-            sarif_results.push(sarif_result_with_snippet(
+            sarif_results.push(SarifFindingInput::new(
                 "fallow/duplicate-export",
                 level,
                 &format!("Export '{}' appears in multiple modules", dup.export_name),
                 &uri,
                 Some((loc.line, loc.col + 1)),
-                source_snippet.as_deref(),
+                snippets.line_text(&loc.path, loc.line),
             ));
         }
     }
@@ -1212,11 +1194,20 @@ fn build_sarif_rules(
     rule_builder: &dyn Fn(&str, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
     let mut sarif_rules = Vec::new();
-    for contract in issue_output_contracts() {
-        for rule_id in contract.sarif_rule_ids {
-            let severity = sarif_rule_severity(rules, contract.code, &rule_id);
-            let description = issue_sarif_rule_description(&rule_id).unwrap_or_else(|| {
-                panic!("dead-code SARIF rule {rule_id} is missing issue metadata")
+    for contract in finding_output_contracts() {
+        // The two suppression rules share one result array.
+        let missing_reason = (contract.code == "stale-suppression").then(|| {
+            fallow_types::rules::Rule::MissingSuppressionReason
+                .report_id()
+                .to_owned()
+        });
+        for rule_id in contract.sarif_rule_ids.into_iter().chain(missing_reason) {
+            let severity = dead_code_rule_severity(rules, rule_id.trim_start_matches("fallow/"))
+                .unwrap_or_else(|| {
+                    panic!("dead-code SARIF rule {rule_id} has no severity mapping")
+                });
+            let description = finding_sarif_rule_description(&rule_id).unwrap_or_else(|| {
+                panic!("dead-code SARIF rule {rule_id} is missing finding metadata")
             });
             sarif_rules.push(rule_builder(
                 &rule_id,
@@ -1228,78 +1219,7 @@ fn build_sarif_rules(
     sarif_rules
 }
 
-fn sarif_rule_severity(rules: &RulesConfig, issue_code: &str, rule_id: &str) -> Severity {
-    if rule_id == "fallow/missing-suppression-reason" {
-        return rules.require_suppression_reason;
-    }
-    dead_code_rule_severity(rules, issue_code)
-        .unwrap_or_else(|| panic!("dead-code SARIF rule {rule_id} has no severity mapping"))
-}
-
-fn dead_code_rule_severity(rules: &RulesConfig, issue_code: &str) -> Option<Severity> {
-    let severity = match issue_code {
-        "unused-file" => rules.unused_files,
-        "unused-export" => rules.unused_exports,
-        "unused-type" => rules.unused_types,
-        "private-type-leak" => rules.private_type_leaks,
-        "deprecated-export-in-use" => rules.deprecated_exports_in_use,
-        "unused-dependency" => rules.unused_dependencies,
-        "unused-dev-dependency" => rules.unused_dev_dependencies,
-        "unused-optional-dependency" => rules.unused_optional_dependencies,
-        "type-only-dependency" => rules.type_only_dependencies,
-        "test-only-dependency" => rules.test_only_dependencies,
-        "dev-dependency-in-production" => rules.dev_dependencies_in_production,
-        "unused-enum-member" => rules.unused_enum_members,
-        "unused-class-member" => rules.unused_class_members,
-        "unused-store-member" => rules.unused_store_members,
-        "unresolved-import" => rules.unresolved_imports,
-        "unlisted-dependency" => rules.unlisted_dependencies,
-        "duplicate-export" => rules.duplicate_exports,
-        "circular-dependency" => rules.circular_dependencies,
-        "re-export-cycle" => rules.re_export_cycle,
-        "package-cycle" => rules.package_cycle,
-        "boundary-violation" | "boundary-coverage" | "boundary-call-violation" => {
-            rules.boundary_violation
-        }
-        "policy-violation" => rules.policy_violation,
-        "invalid-client-export" => rules.invalid_client_export,
-        "mixed-client-server-barrel" => rules.mixed_client_server_barrel,
-        "misplaced-directive" => rules.misplaced_directive,
-        "unprovided-inject" => rules.unprovided_injects,
-        "unrendered-component" => rules.unrendered_components,
-        "unused-component-prop" => rules.unused_component_props,
-        "absent-component-prop" => rules.absent_component_props,
-        "unused-component-emit" => rules.unused_component_emits,
-        "unused-component-input" => rules.unused_component_inputs,
-        "unused-component-output" => rules.unused_component_outputs,
-        "unused-svelte-event" => rules.unused_svelte_events,
-        "unused-effect-layer" => rules.unused_effect_layers,
-        "unused-tagged-error" => rules.unused_tagged_errors,
-        "unproduced-catch-tag" => rules.unproduced_catch_tags,
-        "unused-server-action" => rules.unused_server_actions,
-        "unused-load-data-key" => rules.unused_load_data_keys,
-        "prop-drilling" => rules.prop_drilling,
-        "thin-wrapper" => non_gating_severity(rules.thin_wrapper),
-        "duplicate-prop-shape" => non_gating_severity(rules.duplicate_prop_shape),
-        "route-collision" => rules.route_collision,
-        "dynamic-segment-name-conflict" => rules.dynamic_segment_name_conflict,
-        "stale-suppression" => rules.stale_suppressions,
-        "unused-catalog-entry" => rules.unused_catalog_entries,
-        "empty-catalog-group" => rules.empty_catalog_groups,
-        "unresolved-catalog-reference" => rules.unresolved_catalog_references,
-        "unused-dependency-override" => rules.unused_dependency_overrides,
-        "misconfigured-dependency-override" => rules.misconfigured_dependency_overrides,
-        _ => return None,
-    };
-    Some(severity)
-}
-
-/// Builds the complete SARIF `run` value for a dead-code analysis.
-///
-/// Emits one SARIF result per finding across every dead-code issue kind,
-/// mapping each configured rule severity to a SARIF level. `rule_builder`
-/// constructs the tool-driver rule object for a `(rule id, name, help URI)`
-/// triple so the caller controls rule metadata.
+/// Build the SARIF tree of [`dead_code_sarif_document`].
 #[must_use]
 pub fn build_dead_code_sarif(
     results: &AnalysisResults,
@@ -1307,37 +1227,51 @@ pub fn build_dead_code_sarif(
     rules: &RulesConfig,
     rule_builder: &dyn Fn(&str, &str, &str) -> serde_json::Value,
 ) -> serde_json::Value {
-    let mut sarif_results = Vec::new();
-    let mut snippets = SourceSnippetCache::with_root(root);
+    dead_code_sarif_document(results, root, rules, rule_builder).to_value()
+}
+
+/// A SARIF document with one result per dead-code finding. The caller supplies
+/// the rule metadata and the configuration sets the default levels.
+#[must_use]
+pub fn dead_code_sarif_document<'a>(
+    results: &'a AnalysisResults,
+    root: &'a Path,
+    rules: &'a RulesConfig,
+    rule_builder: &dyn Fn(&str, &str, &str) -> serde_json::Value,
+) -> SarifDocument<'a> {
     let ctx = SarifCtx {
         results,
         root,
         rules,
     };
+    let input = SarifDocumentInput {
+        rules: build_sarif_rules(rules, rule_builder),
+        tool_version: env!("CARGO_PKG_VERSION"),
+    };
+    let mut document = build_sarif_document(input, move |sarif_results| {
+        push_dead_code_sarif_results(sarif_results, &ctx);
+    });
+    annotate_cascade_hidden(document.envelope_mut(), results.cascade_hidden);
+    document
+}
 
-    push_primary_dead_code_sarif_results(&mut sarif_results, &ctx, &mut snippets);
-    push_dependency_sarif_results(&mut sarif_results, &ctx, &mut snippets);
-    push_member_sarif_results(&mut sarif_results, &ctx, &mut snippets);
-    push_sarif_results(
-        &mut sarif_results,
-        &results.unresolved_imports,
-        &mut snippets,
-        |i| {
-            sarif_unresolved_import_fields(
-                &i.import,
-                root,
-                finding_level(i, rules.unresolved_imports),
-            )
-        },
-    );
-    push_misc_sarif_results(&mut sarif_results, &ctx, &mut snippets);
-    push_graph_sarif_results(&mut sarif_results, &ctx, &mut snippets);
-    push_catalog_sarif_results(&mut sarif_results, &ctx, &mut snippets);
+fn push_dead_code_sarif_results(sarif_results: &mut SarifResultSink<'_>, ctx: &SarifCtx<'_>) {
+    let SarifCtx {
+        results,
+        root,
+        rules,
+    } = *ctx;
+    let snippets = &mut SourceSnippetCache::with_root(root);
 
-    let sarif_rules = build_sarif_rules(rules, rule_builder);
-    let mut sarif = sarif_document(&sarif_results, &sarif_rules);
-    annotate_cascade_hidden(&mut sarif, results.cascade_hidden);
-    sarif
+    push_primary_dead_code_sarif_results(sarif_results, ctx, snippets);
+    push_dependency_sarif_results(sarif_results, ctx, snippets);
+    push_member_sarif_results(sarif_results, ctx, snippets);
+    push_sarif_results(sarif_results, &results.unresolved_imports, snippets, |i| {
+        sarif_unresolved_import_fields(&i.import, root, finding_level(i, rules.unresolved_imports))
+    });
+    push_misc_sarif_results(sarif_results, ctx, snippets);
+    push_graph_sarif_results(sarif_results, ctx, snippets);
+    push_catalog_sarif_results(sarif_results, ctx, snippets);
 }
 
 /// Record the number of findings that the cascade filter hid in the run
@@ -1364,7 +1298,7 @@ fn annotate_cascade_hidden(sarif: &mut serde_json::Value, hidden: usize) {
 }
 
 fn push_primary_dead_code_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1441,19 +1375,8 @@ fn push_primary_dead_code_sarif_results(
     );
 }
 
-fn sarif_document(
-    sarif_results: &[serde_json::Value],
-    sarif_rules: &[serde_json::Value],
-) -> serde_json::Value {
-    build_sarif_document(SarifDocumentInput {
-        results: sarif_results,
-        rules: sarif_rules,
-        tool_version: env!("CARGO_PKG_VERSION"),
-    })
-}
-
 fn push_dependency_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1463,7 +1386,7 @@ fn push_dependency_sarif_results(
 
 /// Push SARIF results for unused runtime, dev, and optional dependencies.
 fn push_unused_dependency_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1534,7 +1457,7 @@ fn push_unused_dependency_sarif_results(
 
 /// Push SARIF results for type-only and test-only dependency misclassifications.
 fn push_classified_dependency_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1607,67 +1530,8 @@ fn push_classified_dependency_sarif_results(
     );
 }
 
-fn push_member_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
-    ctx: &SarifCtx<'_>,
-    snippets: &mut SourceSnippetCache,
-) {
-    let SarifCtx {
-        results,
-        root,
-        rules,
-    } = *ctx;
-
-    push_sarif_results(sarif_results, &results.unused_enum_members, snippets, |m| {
-        with_caveats(
-            sarif_member_fields(
-                &m.member,
-                root,
-                "fallow/unused-enum-member",
-                finding_level(m, rules.unused_enum_members),
-                "Enum",
-            ),
-            &m.reachability_caveats,
-        )
-    });
-    push_sarif_results(
-        sarif_results,
-        &results.unused_class_members,
-        snippets,
-        |m| {
-            with_caveats(
-                sarif_member_fields(
-                    &m.member,
-                    root,
-                    "fallow/unused-class-member",
-                    finding_level(m, rules.unused_class_members),
-                    "Class",
-                ),
-                &m.reachability_caveats,
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unused_store_members,
-        snippets,
-        |m| {
-            with_caveats(
-                sarif_member_fields(
-                    &m.member,
-                    root,
-                    "fallow/unused-store-member",
-                    finding_level(m, rules.unused_store_members),
-                    "Store",
-                ),
-                &m.reachability_caveats,
-            )
-        },
-    );
-}
-
 fn push_misc_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1686,6 +1550,15 @@ fn push_misc_sarif_results(
             snippets,
         );
     }
+    if !results.unlisted_binaries.is_empty() {
+        push_sarif_unlisted_binaries(
+            sarif_results,
+            &results.unlisted_binaries,
+            root,
+            rules.unlisted_binaries,
+            snippets,
+        );
+    }
     if !results.duplicate_exports.is_empty() {
         push_sarif_duplicate_exports(
             sarif_results,
@@ -1701,80 +1574,19 @@ fn push_misc_sarif_results(
 /// `unused-component-emit`). Extracted from `push_graph_sarif_results` to keep
 /// that function under the unit-size lint.
 fn push_component_contract_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
     push_component_member_sarif_results(sarif_results, ctx, snippets);
     push_component_framework_sarif_results(sarif_results, ctx, snippets);
     push_component_shape_sarif_results(sarif_results, ctx, snippets);
+    push_constant_parameter_sarif_results(sarif_results, ctx, snippets);
 }
 
 /// Push SARIF results for unused component props, emits, inputs, and outputs.
-fn candidate_sarif_region(
-    snippets: &mut SourceSnippetCache,
-    path: &Path,
-    line: u32,
-    byte_col: u32,
-) -> serde_json::Value {
-    let mut region = serde_json::json!({"startLine":line});
-    if let Some(source) = snippets.line(path, line)
-        && let Some(prefix) = source.get(..byte_col as usize)
-    {
-        // SARIF defaults to UTF-16 code units when the run omits columnKind.
-        region["startColumn"] = serde_json::json!(prefix.encode_utf16().count() + 1);
-    }
-    region
-}
-
-fn push_absent_component_prop_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
-    ctx: &SarifCtx<'_>,
-    snippets: &mut SourceSnippetCache,
-) {
-    let start = sarif_results.len();
-    push_sarif_results(
-        sarif_results,
-        &ctx.results.absent_component_props,
-        snippets,
-        |finding| {
-            let prop = &finding.prop;
-            SarifFields {
-                rule_id: "fallow/absent-component-prop",
-                level: finding_level(finding, ctx.rules.absent_component_props),
-                message: format!(
-                    "Optional prop '{}.{}' is absent from inspected callers. {}",
-                    prop.component_name, prop.prop_name, prop.explanation
-                ),
-                uri: relative_uri(&prop.path, ctx.root),
-                region: Some((prop.line, prop.col + 1)),
-                source_path: Some(prop.path.clone()),
-                properties: Some(
-                    serde_json::json!({"framework":prop.framework,"hasDefault":prop.has_default}),
-                ),
-            }
-        },
-    );
-    for (result, finding) in sarif_results[start..]
-        .iter_mut()
-        .zip(&ctx.results.absent_component_props)
-    {
-        result["locations"][0]["physicalLocation"]["region"] = candidate_sarif_region(
-            snippets,
-            &finding.prop.path,
-            finding.prop.line,
-            finding.prop.col,
-        );
-        result["relatedLocations"] = serde_json::Value::Array(finding.prop.inspected_call_sites.iter().enumerate().map(|(index, site)| serde_json::json!({
-            "id": index + 1,
-            "message": {"text":"Inspected caller does not supply this optional prop"},
-            "physicalLocation": {"artifactLocation":{"uri":relative_uri(&site.path,ctx.root)},"region":candidate_sarif_region(snippets,&site.path,site.line,site.col)},
-        })).collect());
-    }
-}
-
 fn push_component_member_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1835,95 +1647,9 @@ fn push_component_member_sarif_results(
     );
 }
 
-/// Push SARIF results for Svelte events, server actions, and load-data keys.
-fn push_component_framework_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
-    ctx: &SarifCtx<'_>,
-    snippets: &mut SourceSnippetCache,
-) {
-    let SarifCtx {
-        results,
-        root,
-        rules,
-    } = *ctx;
-
-    push_sarif_results(
-        sarif_results,
-        &results.unused_svelte_events,
-        snippets,
-        |e| {
-            sarif_unused_svelte_event_fields(
-                &e.event,
-                root,
-                finding_level(e, rules.unused_svelte_events),
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unused_effect_layers,
-        snippets,
-        |e| {
-            sarif_unused_effect_layer_fields(
-                &e.layer,
-                root,
-                finding_level(e, rules.unused_effect_layers),
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unused_tagged_errors,
-        snippets,
-        |e| {
-            sarif_unused_tagged_error_fields(
-                &e.error,
-                root,
-                finding_level(e, rules.unused_tagged_errors),
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unproduced_catch_tags,
-        snippets,
-        |e| {
-            sarif_unproduced_catch_tag_fields(
-                &e.catch_tag,
-                root,
-                finding_level(e, rules.unproduced_catch_tags),
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unused_server_actions,
-        snippets,
-        |a| {
-            sarif_unused_server_action_fields(
-                &a.action,
-                root,
-                finding_level(a, rules.unused_server_actions),
-            )
-        },
-    );
-    push_sarif_results(
-        sarif_results,
-        &results.unused_load_data_keys,
-        snippets,
-        |k| {
-            sarif_unused_load_data_key_fields(
-                &k.key,
-                root,
-                finding_level(k, rules.unused_load_data_keys),
-            )
-        },
-    );
-}
-
 /// Push SARIF results for prop drilling, thin wrappers, and duplicate prop shapes.
 fn push_component_shape_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1940,7 +1666,7 @@ fn push_component_shape_sarif_results(
         |c| sarif_prop_drilling_fields(&c.chain, root, finding_level(c, rules.prop_drilling)),
     );
     push_sarif_results(sarif_results, &results.thin_wrappers, snippets, |w| {
-        sarif_thin_wrapper_fields(&w.wrapper, root, non_gating_level(w, rules.thin_wrapper))
+        sarif_thin_wrapper_fields(&w.wrapper, root, finding_level(w, rules.thin_wrapper))
     });
     push_sarif_results(
         sarif_results,
@@ -1950,14 +1676,14 @@ fn push_component_shape_sarif_results(
             sarif_duplicate_prop_shape_fields(
                 &d.shape,
                 root,
-                non_gating_level(d, rules.duplicate_prop_shape),
+                finding_level(d, rules.duplicate_prop_shape),
             )
         },
     );
 }
 
 fn push_graph_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1968,7 +1694,7 @@ fn push_graph_sarif_results(
 }
 
 fn push_structure_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -1979,7 +1705,7 @@ fn push_structure_sarif_results(
 /// Push SARIF results for circular dependencies, re-export cycles and
 /// package cycles.
 fn push_cycle_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2011,7 +1737,7 @@ fn push_cycle_sarif_results(
 
 /// Push SARIF results for boundary violations, coverage, calls, and policy violations.
 fn push_boundary_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2036,7 +1762,7 @@ fn push_boundary_sarif_results(
             sarif_boundary_coverage_fields(
                 &v.violation,
                 root,
-                finding_level(v, rules.boundary_violation),
+                finding_level(v, rules.boundary_coverage),
             )
         },
     );
@@ -2048,7 +1774,7 @@ fn push_boundary_sarif_results(
             sarif_boundary_call_fields(
                 &v.violation,
                 root,
-                finding_level(v, rules.boundary_violation),
+                finding_level(v, rules.boundary_call_violation),
             )
         },
     );
@@ -2058,7 +1784,7 @@ fn push_boundary_sarif_results(
 }
 
 fn push_framework_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2068,7 +1794,7 @@ fn push_framework_sarif_results(
 
 /// Push SARIF results for client exports, barrels, directives, injects, and unrendered components.
 fn push_framework_boundary_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2118,7 +1844,7 @@ fn push_framework_boundary_sarif_results(
 }
 
 fn push_framework_render_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2146,7 +1872,7 @@ fn push_framework_render_sarif_results(
 }
 
 fn push_route_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2174,7 +1900,7 @@ fn push_route_sarif_results(
 }
 
 fn push_suppression_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2194,7 +1920,7 @@ fn push_suppression_sarif_results(
 }
 
 fn push_catalog_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2204,7 +1930,7 @@ fn push_catalog_sarif_results(
 
 /// Push SARIF results for unused catalog entries, empty groups, and unresolved references.
 fn push_catalog_entry_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2248,7 +1974,7 @@ fn push_catalog_entry_sarif_results(
 
 /// Push SARIF results for unused and misconfigured dependency overrides.
 fn push_dependency_override_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     ctx: &SarifCtx<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
@@ -2284,549 +2010,14 @@ fn push_dependency_override_sarif_results(
     );
 }
 
+#[path = "dead_code_sarif_severity.rs"]
+mod dead_code_sarif_severity;
+use dead_code_sarif_severity::dead_code_rule_severity;
+
+#[path = "dead_code_sarif_boundary.rs"]
+mod boundary_render;
+use boundary_render::sarif_boundary_violation_fields;
+
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    use fallow_config::RulesConfig;
-    use fallow_types::results::AnalysisResults;
-
-    use super::*;
-
-    fn test_rule_builder(id: &str, description: &str, level: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": id,
-            "shortDescription": { "text": description },
-            "defaultConfiguration": { "level": level }
-        })
-    }
-
-    /// A SARIF consumer reads the message text, not the JSON envelope, so the
-    /// degraded-parse caveat has to travel in the message. A clean finding
-    /// keeps the previous text byte-for-byte.
-    #[test]
-    fn sarif_messages_name_the_degraded_parse_caveat() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: Path::new("/p/src/clean.ts").to_path_buf(),
-            }));
-        let mut flagged = UnusedFileFinding::with_actions(UnusedFile {
-            path: Path::new("/p/src/orphan.ts").to_path_buf(),
-        });
-        flagged.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_files.push(flagged);
-
-        // Every member array carries the same caveat off the same
-        // reachability-free access walk, so all three have to reach the
-        // message. Store members were rendered bare while the array itself was
-        // stamped.
-        let member = |parent: &str, name: &str, kind| UnusedMember {
-            path: Path::new("/p/src/lib.ts").to_path_buf(),
-            parent_name: parent.to_owned(),
-            member_name: name.to_owned(),
-            kind,
-            line: 7,
-            col: 2,
-        };
-        let mut enum_member = UnusedEnumMemberFinding::with_actions(member(
-            "Mode",
-            "Legacy",
-            fallow_types::extract::MemberKind::EnumMember,
-        ));
-        enum_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_enum_members.push(enum_member);
-        let mut class_member = UnusedClassMemberFinding::with_actions(member(
-            "Widget",
-            "render",
-            fallow_types::extract::MemberKind::ClassMethod,
-        ));
-        class_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_class_members.push(class_member);
-        let mut store_member = UnusedStoreMemberFinding::with_actions(member(
-            "useCart",
-            "subtotal",
-            fallow_types::extract::MemberKind::StoreMember,
-        ));
-        store_member.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-        results.unused_store_members.push(store_member);
-
-        let sarif = build_dead_code_sarif(
-            &results,
-            Path::new("/p"),
-            &RulesConfig::default(),
-            &test_rule_builder,
-        );
-        let messages: Vec<String> = sarif
-            .pointer("/runs/0/results")
-            .and_then(serde_json::Value::as_array)
-            .expect("SARIF results")
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .pointer("/message/text")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-
-        assert!(
-            messages.contains(&"File is not reachable from any entry point".to_owned()),
-            "a clean finding keeps its exact message: {messages:?}"
-        );
-        assert!(
-            messages.contains(
-                &"File is not reachable from any entry point (caveat: incomplete import graph)"
-                    .to_owned()
-            ),
-            "a caveated finding names it in the message: {messages:?}"
-        );
-        for expected in [
-            "Enum member 'Mode.Legacy' is never referenced (caveat: incomplete import graph)",
-            "Class member 'Widget.render' is never referenced (caveat: incomplete import graph)",
-            "Store member 'useCart.subtotal' is never referenced (caveat: incomplete import graph)",
-        ] {
-            assert!(
-                messages.contains(&expected.to_owned()),
-                "every member kind names the caveat: {messages:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn root_dependency_message_names_the_workspaces_that_declare_and_import_it() {
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "left-pad".to_owned(),
-                location: fallow_types::results::DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 0,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: vec![root.join("packages/app")],
-            }));
-
-        let sarif =
-            build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
-        let message = sarif
-            .pointer("/runs/0/results/0/message/text")
-            .and_then(serde_json::Value::as_str)
-            .expect("SARIF message");
-        assert_eq!(
-            message,
-            "Package 'left-pad' is in dependencies but never imported; declared and imported in other workspaces: packages/app"
-        );
-    }
-
-    /// The reported defect: `npm init -y` writes a `package.json` whose
-    /// dependency block can sit on one line, and `find_dep_line_in_json` also
-    /// falls back to line 1 for a key it cannot locate. Every unused dependency
-    /// then reported the same rule id, the same URI, and the same source
-    /// snippet, which is the whole of a SARIF fingerprint, so GitHub code
-    /// scanning showed one alert for all of them. CodeClimate never had the
-    /// defect: it keys on the package name.
-    #[test]
-    fn two_dependencies_on_one_manifest_line_are_two_alerts() {
-        let dir = tempfile::tempdir().expect("temporary project");
-        let root = dir.path();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"name":"compact","dependencies":{"lodash":"^4.17.21","chalk":"^5.3.0"}}"#,
-        )
-        .expect("write manifest");
-
-        let mut results = AnalysisResults::default();
-        for name in ["lodash", "chalk"] {
-            results
-                .unused_dependencies
-                .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                    package_name: name.to_owned(),
-                    location: fallow_types::results::DependencyLocation::Dependencies,
-                    path: root.join("package.json"),
-                    line: 1,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                }));
-        }
-
-        let sarif =
-            build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
-        let entries = sarif
-            .pointer("/runs/0/results")
-            .and_then(serde_json::Value::as_array)
-            .expect("SARIF results");
-
-        let fingerprints = entries
-            .iter()
-            .map(|entry| {
-                entry
-                    .pointer("/partialFingerprints/tools.fallow.fingerprint~1v1")
-                    .and_then(serde_json::Value::as_str)
-                    .expect("fingerprint")
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            fingerprints.len(),
-            entries.len(),
-            "two dependencies declared on one line are two alerts: {entries:#?}"
-        );
-
-        let columns = entries
-            .iter()
-            .map(|entry| {
-                entry
-                    .pointer("/locations/0/physicalLocation/region/startColumn")
-                    .and_then(serde_json::Value::as_u64)
-                    .expect("start column")
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            columns.len(),
-            entries.len(),
-            "each dependency points at its own key in the manifest line: {entries:#?}"
-        );
-    }
-
-    /// Why the column and not only the run-level uniqueness pass: that pass
-    /// separates repeats by occurrence index, so a dependency's identity would
-    /// depend on its siblings and fixing the first one would renumber, and
-    /// close, the alert on the second. The column is the dependency's own
-    /// position, so an unrelated dependency added above it moves neither.
-    #[test]
-    fn a_dependency_added_above_leaves_the_others_alert_alone() {
-        let dir = tempfile::tempdir().expect("temporary project");
-        let root = dir.path();
-        let manifest = root.join("package.json");
-
-        let chalk_fingerprint = |manifest_text: &str, chalk_line: u32| {
-            std::fs::write(&manifest, manifest_text).expect("write manifest");
-            let mut results = AnalysisResults::default();
-            results
-                .unused_dependencies
-                .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                    package_name: "chalk".to_owned(),
-                    location: fallow_types::results::DependencyLocation::Dependencies,
-                    path: manifest.clone(),
-                    line: chalk_line,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                }));
-            build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder)
-                .pointer("/runs/0/results/0/partialFingerprints/tools.fallow.fingerprint~1v1")
-                .and_then(serde_json::Value::as_str)
-                .expect("chalk fingerprint")
-                .to_owned()
-        };
-
-        let before = "{\n  \"dependencies\": {\n    \"chalk\": \"^5.3.0\"\n  }\n}\n";
-        let after = "{\n  \"dependencies\": {\n    \"lodash\": \"^4.17.21\",\n    \"chalk\": \"^5.3.0\"\n  }\n}\n";
-
-        assert_eq!(
-            chalk_fingerprint(before, 3),
-            chalk_fingerprint(after, 4),
-            "a dependency declared above it must not move chalk's alert"
-        );
-    }
-
-    /// `partialFingerprints` is the alert identity GitHub code scanning uses to
-    /// carry a finding across runs. It is built from rule id plus location (or a
-    /// normalized snippet), never from the message, so a finding that gains the
-    /// caveat must keep its fingerprint. If the caveat ever reached the
-    /// fingerprint inputs, every open alert on a degraded repository would close
-    /// and reopen as new on the next scan.
-    #[test]
-    fn the_caveat_does_not_move_the_sarif_fingerprint() {
-        let build = |caveated: bool| {
-            let mut results = AnalysisResults::default();
-            let mut finding = UnusedFileFinding::with_actions(UnusedFile {
-                path: Path::new("/p/src/orphan.ts").to_path_buf(),
-            });
-            if caveated {
-                finding.reachability_caveats = vec![ReachabilityCaveat::IncompleteImportGraph];
-            }
-            results.unused_files.push(finding);
-            build_dead_code_sarif(
-                &results,
-                Path::new("/p"),
-                &RulesConfig::default(),
-                &test_rule_builder,
-            )
-        };
-
-        let read = |sarif: &serde_json::Value, pointer: &str| {
-            sarif
-                .pointer("/runs/0/results")
-                .and_then(serde_json::Value::as_array)
-                .expect("SARIF results")
-                .iter()
-                .map(|entry| {
-                    entry
-                        .pointer(pointer)
-                        .and_then(serde_json::Value::as_str)
-                        .expect("SARIF field")
-                        .to_owned()
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let clean = build(false);
-        let caveated = build(true);
-
-        for key in [
-            "/partialFingerprints/tools.fallow.fingerprint~1v1",
-            "/partialFingerprints/primaryLocationLineHash~1v1",
-        ] {
-            assert_eq!(
-                read(&clean, key),
-                read(&caveated, key),
-                "the caveat must not move {key}"
-            );
-        }
-
-        assert_ne!(
-            read(&clean, "/message/text"),
-            read(&caveated, "/message/text"),
-            "the guard is only meaningful while the message actually changed"
-        );
-    }
-
-    #[test]
-    fn sarif_rule_list_is_backed_by_issue_contracts() {
-        let sarif = build_dead_code_sarif(
-            &AnalysisResults::default(),
-            Path::new("."),
-            &RulesConfig::default(),
-            &test_rule_builder,
-        );
-        let Some(rules) = sarif
-            .pointer("/runs/0/tool/driver/rules")
-            .and_then(serde_json::Value::as_array)
-        else {
-            panic!("SARIF document should contain driver rules");
-        };
-
-        let actual_ids = rules
-            .iter()
-            .filter_map(|rule| {
-                rule.get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect::<BTreeSet<_>>();
-        let expected_ids = issue_output_contracts()
-            .flat_map(|contract| contract.sarif_rule_ids)
-            .collect::<BTreeSet<_>>();
-
-        assert_eq!(actual_ids, expected_ids);
-
-        for rule in rules {
-            let id = rule
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .expect("SARIF rule should have id");
-            let description = rule
-                .pointer("/shortDescription/text")
-                .and_then(serde_json::Value::as_str)
-                .expect("SARIF rule should have short description");
-            assert_eq!(
-                description,
-                issue_sarif_rule_description(id).expect("SARIF rule description should resolve")
-            );
-        }
-    }
-
-    const FINDING_ID_POINTER: &str = "/partialFingerprints/fallowFinding~1v1";
-
-    /// One finding per single-result kind, plus the two kinds that fan out to
-    /// one SARIF result per location.
-    fn identity_results(root: &Path) -> AnalysisResults {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/orphan.ts"),
-            }));
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".to_owned(),
-                location: fallow_types::results::DependencyLocation::Dependencies,
-                path: root.join("package.json"),
-                line: 3,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                fallow_types::results::UnlistedDependency {
-                    package_name: "chalk".to_owned(),
-                    imported_from: vec![
-                        fallow_types::results::ImportSite {
-                            path: root.join("src/a.ts"),
-                            line: 1,
-                            col: 0,
-                        },
-                        fallow_types::results::ImportSite {
-                            path: root.join("src/b.ts"),
-                            line: 2,
-                            col: 0,
-                        },
-                    ],
-                },
-            ));
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(
-                fallow_types::results::DuplicateExport {
-                    export_name: "Button".to_owned(),
-                    locations: vec![
-                        fallow_types::results::DuplicateLocation {
-                            path: root.join("src/a.ts"),
-                            line: 4,
-                            col: 0,
-                        },
-                        fallow_types::results::DuplicateLocation {
-                            path: root.join("src/b.ts"),
-                            line: 5,
-                            col: 0,
-                        },
-                    ],
-                },
-            ));
-        results
-    }
-
-    fn sarif_entries(sarif: &serde_json::Value) -> Vec<serde_json::Value> {
-        sarif
-            .pointer("/runs/0/results")
-            .and_then(serde_json::Value::as_array)
-            .expect("SARIF results")
-            .clone()
-    }
-
-    /// A finding that maps to one SARIF result carries its `finding_id` under
-    /// `fallowFinding/v1`, next to the location-based keys.
-    #[test]
-    fn a_single_result_finding_carries_its_id_as_a_partial_fingerprint() {
-        let root = Path::new("/p");
-        let mut results = identity_results(root);
-        fallow_types::identity::stamp_dead_code_finding_ids(&mut results, root);
-        let sarif =
-            build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
-        let entries = sarif_entries(&sarif);
-
-        let id_of_rule = |rule: &str| {
-            entries
-                .iter()
-                .find(|entry| entry["ruleId"] == rule)
-                .and_then(|entry| entry.pointer(FINDING_ID_POINTER))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        };
-        assert_eq!(
-            id_of_rule("fallow/unused-file").as_deref(),
-            results.unused_files[0].finding_id.as_deref(),
-        );
-        assert_eq!(
-            id_of_rule("fallow/unused-dependency").as_deref(),
-            results.unused_dependencies[0].finding_id.as_deref(),
-        );
-        assert!(
-            id_of_rule("fallow/unused-file").is_some_and(|id| id.starts_with("dc1:unused-file:")),
-            "the key holds the finding id: {entries:#?}"
-        );
-    }
-
-    /// A partial fingerprint must identify one result. An unlisted dependency
-    /// and a duplicate export give one result per location, so one id would
-    /// name several results. These results do not carry the key.
-    #[test]
-    fn a_fanned_out_finding_does_not_carry_the_id() {
-        let root = Path::new("/p");
-        let mut results = identity_results(root);
-        fallow_types::identity::stamp_dead_code_finding_ids(&mut results, root);
-        let sarif =
-            build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
-
-        for entry in sarif_entries(&sarif) {
-            let rule = entry["ruleId"].as_str().expect("rule id");
-            if matches!(
-                rule,
-                "fallow/unlisted-dependency" | "fallow/duplicate-export"
-            ) {
-                assert!(
-                    entry.pointer(FINDING_ID_POINTER).is_none(),
-                    "{rule} fans out and must not carry the id: {entry:#?}"
-                );
-            }
-        }
-    }
-
-    /// GitHub code scanning matches alerts on the location-based keys. The new
-    /// key must not change any other byte of the document, or open alerts
-    /// close and reopen on the next upload.
-    #[test]
-    fn the_finding_id_key_leaves_every_other_sarif_byte_alone() {
-        let root = Path::new("/p");
-        let without_ids = identity_results(root);
-        let mut with_ids = without_ids.clone();
-        fallow_types::identity::stamp_dead_code_finding_ids(&mut with_ids, root);
-
-        let before = build_dead_code_sarif(
-            &without_ids,
-            root,
-            &RulesConfig::default(),
-            &test_rule_builder,
-        );
-        let mut after =
-            build_dead_code_sarif(&with_ids, root, &RulesConfig::default(), &test_rule_builder);
-
-        let mut removed = 0;
-        for entry in after
-            .pointer_mut("/runs/0/results")
-            .and_then(serde_json::Value::as_array_mut)
-            .expect("SARIF results")
-        {
-            let prints = entry["partialFingerprints"]
-                .as_object_mut()
-                .expect("partial fingerprints");
-            if prints.remove("fallowFinding/v1").is_some() {
-                removed += 1;
-            }
-        }
-        assert!(
-            removed > 0,
-            "the guard needs at least one result with the key"
-        );
-        assert_eq!(
-            serde_json::to_string(&before).expect("serialize"),
-            serde_json::to_string(&after).expect("serialize"),
-        );
-    }
-
-    /// A saved envelope from an older version has no ids. The key is then
-    /// absent, not empty and not null.
-    #[test]
-    fn a_finding_without_an_id_has_no_finding_id_key() {
-        let root = Path::new("/p");
-        let sarif = build_dead_code_sarif(
-            &identity_results(root),
-            root,
-            &RulesConfig::default(),
-            &test_rule_builder,
-        );
-        for entry in sarif_entries(&sarif) {
-            assert!(
-                entry["partialFingerprints"]
-                    .get("fallowFinding/v1")
-                    .is_none(),
-                "no id, no key: {entry:#?}"
-            );
-        }
-    }
-}
+#[path = "dead_code_sarif_tests.rs"]
+mod tests;

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_types::semantic::{
     SemanticCompleteness, SemanticNamespace, SemanticSymbolImpact, SemanticSymbolTrace,
 };
@@ -40,7 +40,7 @@ pub(in crate::report) fn print_dependency_usage_trace_human(trace: &DependencyTr
         lines.extend(build_dependency_usage_human_lines(usage, quiet));
     }
     for line in lines {
-        crate::report::sink::outln!("{line}");
+        crate::report::sink::outln!("{}", super::report_line(&line));
     }
 }
 
@@ -50,7 +50,7 @@ pub(in crate::report) fn print_clone_trace_human(trace: &CloneTrace, root: &Path
 
 fn print_lines(lines: &[String]) {
     for line in lines {
-        eprintln!("{line}");
+        errln!("{}", super::report_line(line));
     }
 }
 
@@ -165,7 +165,7 @@ fn push_direct_references(lines: &mut Vec<String>, refs: &[ExportReference]) {
 
 /// A short suffix that tells the reader a name search does not find the
 /// consumer, or finds it only under another name. Empty for `found`.
-pub(in crate::report) fn search_hint(
+fn search_hint(
     visibility: Option<fallow_types::trace::SearchVisibility>,
     search_as: Option<&str>,
 ) -> String {
@@ -403,10 +403,15 @@ fn build_file_trace_human_lines(trace: &FileTrace) -> Vec<String> {
     } else {
         "UNREACHABLE".red().bold()
     };
-    let entry = if trace.is_entry_point {
-        format!(" {}", "(entry point)".cyan())
-    } else {
-        String::new()
+    let entry = match (trace.is_entry_point, trace.entry_script.as_deref()) {
+        (true, Some(script)) => {
+            format!(
+                " {}",
+                format!("(entry point, package.json script `{script}`)").cyan()
+            )
+        }
+        (true, None) => format!(" {}", "(entry point)".cyan()),
+        (false, _) => String::new(),
     };
     lines.push(format!(
         "  {reachable} {}{entry}",
@@ -715,6 +720,16 @@ fn build_dependency_trace_human_lines(trace: &DependencyTrace) -> Vec<String> {
         lines.push(String::new());
         lines.push(format!("  {}", describe_tooling_credit(credit).dimmed()));
     }
+    for plugin in &trace.tooling_without_evidence {
+        lines.push(String::new());
+        lines.push(format!(
+            "  {}",
+            format!(
+                "Listed as tooling by the {plugin} plugin, but the project shows no use of the tool. Add a config file of the plugin, or a package.json script, CI workflow or git hook that runs one of its packages."
+            )
+            .dimmed()
+        ));
+    }
     if !trace.unused_in.is_empty() {
         lines.push(String::new());
         lines.push("  Reported unused in:".to_string());
@@ -724,6 +739,18 @@ fn build_dependency_trace_human_lines(trace: &DependencyTrace) -> Vec<String> {
         lines.push(format!(
             "  {}",
             "Each manifest is checked on its own. An import credits the nearest manifest that installs the package."
+                .dimmed()
+        ));
+    }
+    if !trace.type_only_in.is_empty() {
+        lines.push(String::new());
+        lines.push("  Reported type-only in:".to_string());
+        for path in &trace.type_only_in {
+            lines.push(format!("    {} {}", "->".dimmed(), path.display()));
+        }
+        lines.push(format!(
+            "  {}",
+            "Each manifest is checked on its own. A runtime import in a workspace that installs the package does not count for these manifests."
                 .dimmed()
         ));
     }
@@ -740,6 +767,14 @@ fn describe_tooling_credit(credit: &fallow_types::trace::ToolingCredit) -> Strin
         ),
         ("plugin-reference", _, Some(reference)) => format!(
             "Credited as tooling of the {plugin} plugin: a package.json script, CI config or git hook runs {reference}."
+        ),
+        ("plugin-dependency", Some(manifest), _) => format!(
+            "Credited as tooling of the {plugin} plugin: {} lists it in dependencies.",
+            manifest.display()
+        ),
+        ("implicit-dependency", Some(manifest), _) => format!(
+            "Credited as an implicit dependency: {} lists it, and the check never reports an implicit dependency in dependencies or optionalDependencies.",
+            manifest.display()
         ),
         ("ambient-types", _, _) => "Credited as a type package that declares globals.".to_string(),
         ("types-target", _, Some(target)) => {
@@ -761,7 +796,54 @@ fn describe_tooling_credit(credit: &fallow_types::trace::ToolingCredit) -> Strin
             "Credited as an own peer: {} lists it in peerDependencies and devDependencies.",
             manifest.display()
         ),
+        ("virtual-module-import", Some(file), Some(specifier)) => format!(
+            "Credited as the package behind the {plugin} virtual module {specifier}, which {} imports.",
+            file.display()
+        ),
+        ("jsx-runtime", Some(config), Some(file)) => format!(
+            "Credited as the automatic JSX runtime of {file}, selected by the {plugin} plugin in {}.",
+            config.display()
+        ),
+        ("component-runtime", _, Some(file)) => {
+            format!("Credited as the framework runtime that the compiled code of {file} imports.")
+        }
+        ("config-reference", config, reference) => describe_config_reference(
+            credit.plugin.as_deref(),
+            config.as_deref(),
+            reference.as_deref(),
+        ),
+        ("platform-binary", Some(manifest), _) => format!(
+            "Credited as a platform binary: {} lists it in optionalDependencies, and the package manager installs only the binary for the host.",
+            manifest.display()
+        ),
+        ("workspace-link", _, _) => {
+            "Credited as a workspace link: the root package.json link: or file: entry is the only declaration of the workspace.".to_string()
+        }
+        ("iconify-icons", _, _) => {
+            "Credited as an Iconify icon set that a source file uses by icon name.".to_string()
+        }
+        ("inline-loader", _, _) => {
+            "Credited as a loader that an inline loader request in an import names.".to_string()
+        }
         (reason, _, _) => format!("Credited as tooling ({reason})."),
+    }
+}
+
+fn describe_config_reference(
+    plugin: Option<&str>,
+    config: Option<&Path>,
+    reference: Option<&str>,
+) -> String {
+    let by = plugin.map_or_else(String::new, |plugin| format!(" of the {plugin} plugin"));
+    let source = config.map_or_else(
+        || format!("a config{by}"),
+        |config| format!("{}{by}", config.display()),
+    );
+    match reference {
+        Some(needed) => {
+            format!("Credited because {source} needs {needed}, and this package also provides it.")
+        }
+        None => format!("Credited because {source} names it."),
     }
 }
 
@@ -800,7 +882,7 @@ fn build_clone_trace_human_lines(trace: &CloneTrace, root: &Path) -> Vec<String>
     lines.push(format!(
         "  {} {}",
         "Docs:".dimmed(),
-        super::dupes::DOCS_DUPLICATION.dimmed()
+        super::duplication::DOCS_DUPLICATION.dimmed()
     ));
     lines.push(String::new());
     lines
@@ -817,8 +899,7 @@ fn push_clone_group_lines(
 ) {
     let similarity = group
         .similarity
-        .map(|value| format!(", {:.0}% similar", value * 100.0))
-        .unwrap_or_default();
+        .map_or_default(|value| format!(", {:.0}% similar", value * 100.0));
     lines.push(String::new());
     lines.push(format!(
         "  {}  {} ({} lines, {} tokens, {} instance{}, spread {}{})",
@@ -874,7 +955,7 @@ mod tests {
         ClassMemberTrace, CloneTrace, DependencyTrace, ExportReference, ExportTrace, FileTrace,
         ReExportChain, TracedCloneGroup, TracedExport, TracedReExport,
     };
-    use fallow_types::duplicates::{CloneInstance, RefactoringKind, RefactoringSuggestion};
+    use fallow_types::duplication::{CloneInstance, RefactoringKind, RefactoringSuggestion};
     use fallow_types::trace::NamespacedExportReferences;
 
     use super::*;
@@ -933,6 +1014,8 @@ mod tests {
             star_export_ambiguity: None,
             re_export_chains: Vec::new(),
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "Used by 1 file(s)".to_string(),
             semantic,
         }
@@ -1085,6 +1168,8 @@ mod tests {
                 reference_count: 2,
             }],
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "referenced from reachable code".to_string(),
             semantic: None,
         };
@@ -1136,6 +1221,8 @@ mod tests {
             star_export_ambiguity: None,
             re_export_chains: Vec::new(),
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "referenced from reachable code".to_string(),
             semantic: None,
         };
@@ -1228,6 +1315,7 @@ mod tests {
             imports_from: Vec::new(),
             imported_by: Vec::new(),
             re_exports: Vec::new(),
+            entry_script: None,
             sources: Vec::new(),
         };
 
@@ -1256,6 +1344,7 @@ mod tests {
                 imported_name: "Account".to_string(),
                 exported_name: "Account".to_string(),
             }],
+            entry_script: None,
             sources: Vec::new(),
         };
 
@@ -1284,7 +1373,9 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
 
@@ -1311,7 +1402,9 @@ mod tests {
             peer_of: vec!["host".to_string()],
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
 
@@ -1321,6 +1414,85 @@ mod tests {
         assert!(rendered.contains("Peer dependency of:"));
         assert!(rendered.contains("-> host"));
         assert!(!rendered.contains("Imported by:"));
+    }
+
+    #[test]
+    fn dependency_trace_explains_a_virtual_module_import_credit() {
+        let mut trace = DependencyTrace {
+            package_name: "@sveltejs/kit".to_string(),
+            imported_by: Vec::new(),
+            type_only_imported_by: Vec::new(),
+            used_in_scripts: false,
+            is_used: false,
+            import_count: 0,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: Vec::new(),
+            usage: None,
+        };
+        trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
+            reason: "virtual-module-import".to_string(),
+            plugin: Some("sveltekit".to_string()),
+            config: Some(PathBuf::from("src/routes/+page.svelte")),
+            reference: Some("$app/state".to_string()),
+        }));
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(rendered.contains(
+            "Credited as the package behind the sveltekit virtual module $app/state, which src/routes/+page.svelte imports."
+        ));
+    }
+
+    #[test]
+    fn dependency_trace_explains_an_automatic_jsx_runtime_credit() {
+        let mut trace = DependencyTrace {
+            package_name: "react".to_string(),
+            imported_by: Vec::new(),
+            type_only_imported_by: Vec::new(),
+            used_in_scripts: false,
+            is_used: false,
+            import_count: 0,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: Vec::new(),
+            usage: None,
+        };
+        trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
+            reason: "jsx-runtime".to_string(),
+            plugin: Some("typescript".to_string()),
+            config: Some(PathBuf::from("tsconfig.json")),
+            reference: Some("src/Button.tsx".to_string()),
+        }));
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(
+            rendered.contains(
+                "Credited as the automatic JSX runtime of src/Button.tsx, selected by the typescript plugin in tsconfig.json."
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_component_runtime_credit_names_the_component_file() {
+        let credit = fallow_types::trace::ToolingCredit {
+            reason: "component-runtime".to_string(),
+            plugin: None,
+            config: None,
+            reference: Some("src/App.vue".to_string()),
+        };
+        assert_eq!(
+            describe_tooling_credit(&credit),
+            "Credited as the framework runtime that the compiled code of src/App.vue imports."
+        );
     }
 
     #[test]
@@ -1335,7 +1507,9 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
         trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
@@ -1362,7 +1536,9 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
         config_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
@@ -1384,7 +1560,9 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
         types_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
@@ -1408,7 +1586,9 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
         cli_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
@@ -1441,7 +1621,9 @@ mod tests {
                 key: "remotes".to_string(),
             }],
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
+            type_only_in: Vec::new(),
             usage: None,
         };
 
@@ -1449,6 +1631,30 @@ mod tests {
 
         assert!(rendered.contains("Source: Module Federation `remotes` in webpack.config.js"));
         assert!(rendered.contains("A remote container provides this name at runtime"));
+    }
+
+    #[test]
+    fn a_type_only_trace_names_the_flagged_manifest() {
+        let trace = DependencyTrace {
+            package_name: "zod".to_string(),
+            imported_by: vec![PathBuf::from("packages/types/src/index.ts")],
+            type_only_imported_by: vec![PathBuf::from("packages/types/src/index.ts")],
+            used_in_scripts: false,
+            is_used: true,
+            import_count: 1,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: vec![PathBuf::from("package.json")],
+            usage: None,
+        };
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(rendered.contains("Reported type-only in:\n    -> package.json"));
+        assert!(rendered.contains("does not count for these manifests"));
     }
 
     #[test]
@@ -1507,6 +1713,8 @@ mod tests {
             start_col: 0,
             end_col: 10,
             fragment: fragment.to_string(),
+            added: None,
+            token_end: None,
         }
     }
 }

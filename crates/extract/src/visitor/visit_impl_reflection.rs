@@ -6,13 +6,16 @@
 //! builder exposes each value of an enum that `registerEnumType` receives.
 //! Project code does not name these members, so without this recognizer they
 //! are reported as unused.
+//!
+//! A runtime probe for a static member name (`"name" in value`,
+//! `Reflect.has(value, "name")`) is recorded as a member name probe.
 
-#[allow(clippy::wildcard_imports, reason = "many call AST types used")]
 use oxc_ast::ast::*;
 
-use fallow_types::extract::ImportedName;
+use fallow_types::extract::{ImportedName, MemberNameProbeFact, SemanticFact};
 
-use super::super::ModuleInfoExtractor;
+use super::super::{ImportPresenceFlags, ModuleInfoExtractor};
+use super::visit_security_classifiers::static_string_literal_value;
 
 /// Member callees whose first value argument is an ORM entity class. These
 /// names are specific to ORM code, so they need no import evidence. A project
@@ -49,12 +52,6 @@ const ENTITY_TYPE_ARGUMENT_METHODS: &[&str] = &[
     "getMongoRepository",
 ];
 
-/// Packages whose import makes the `find` family an ORM call.
-const ORM_PACKAGES: &[&str] = &["typeorm", "@nestjs/typeorm"];
-
-/// Scope whose packages make the `find` family an ORM call.
-const ORM_PACKAGE_SCOPE: &str = "@mikro-orm/";
-
 /// Packages whose `registerEnumType` exposes every value of the enum.
 const REGISTER_ENUM_TYPE_SOURCES: &[&str] = &["@nestjs/graphql", "type-graphql"];
 
@@ -63,6 +60,7 @@ const REGISTER_ENUM_TYPE: &str = "registerEnumType";
 impl ModuleInfoExtractor {
     /// Record the entity or enum that a reflective library call reads whole.
     pub(super) fn record_reflective_whole_object_use(&mut self, expr: &CallExpression<'_>) {
+        self.record_reflect_has_member_probe(expr);
         if let Some(name) = self.reflective_call_target(expr) {
             self.record_whole_object_identifier_use(name.as_str());
         }
@@ -81,13 +79,13 @@ impl ModuleInfoExtractor {
     /// Whether `local` is `registerEnumType` imported from a GraphQL schema
     /// package and not shadowed at the current position.
     fn is_register_enum_type(&self, local: &str) -> bool {
-        !self.nested_scope_shadows(local)
-            && self.imports.iter().any(|import| {
-                import.local_name == local
-                    && !import.is_type_only
+        self.has_import_flag(ImportPresenceFlags::HAS_GRAPHQL_REGISTER_ENUM)
+            && !self.nested_scope_shadows(local)
+            && self.imports_for_local(local).any(|import| {
+                !import.is_type_only
                     && REGISTER_ENUM_TYPE_SOURCES.contains(&import.source.as_str())
                     && matches!(
-                        &import.imported_name,
+                        import.imported_name(),
                         ImportedName::Named(name) if name == REGISTER_ENUM_TYPE
                     )
             })
@@ -112,12 +110,49 @@ impl ModuleInfoExtractor {
         None
     }
 
+    /// Record the member name of a `"name" in value` probe. A probe for a
+    /// static name is a runtime check for a member with that name, so a class
+    /// can supply the member only for the probe to read it.
+    pub(super) fn record_in_operator_member_probe(&mut self, expr: &BinaryExpression<'_>) {
+        if expr.operator == BinaryOperator::In
+            && let Some(name) = static_string_literal_value(&expr.left)
+        {
+            self.semantic_facts
+                .push(SemanticFact::MemberNameProbe(MemberNameProbeFact { name }));
+        }
+    }
+
+    /// Record the member name of a `Reflect.has(value, "name")` probe, which
+    /// has the semantics of the `in` operator. `Object.hasOwn` and
+    /// `hasOwnProperty` do not see a getter or a method on the class
+    /// prototype, so they are not probes for class members.
+    fn record_reflect_has_member_probe(&mut self, expr: &CallExpression<'_>) {
+        let Expression::StaticMemberExpression(member) = &expr.callee else {
+            return;
+        };
+        if member.property.name != "has" {
+            return;
+        }
+        let Expression::Identifier(object) = &member.object else {
+            return;
+        };
+        if object.name != "Reflect" || self.nested_scope_shadows("Reflect") {
+            return;
+        }
+        if let Some(name) = expr
+            .arguments
+            .get(1)
+            .and_then(Argument::as_expression)
+            .and_then(static_string_literal_value)
+        {
+            self.semantic_facts
+                .push(SemanticFact::MemberNameProbe(MemberNameProbeFact { name }));
+        }
+    }
+
     /// Whether the file imports from an ORM package before the current call.
     fn imports_orm_package(&self) -> bool {
-        self.imports.iter().any(|import| {
-            let source = import.source.as_str();
-            ORM_PACKAGES.contains(&source) || source.starts_with(ORM_PACKAGE_SCOPE)
-        })
+        self.has_import_flag(ImportPresenceFlags::HAS_ORM)
     }
 }
 

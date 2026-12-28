@@ -1,79 +1,31 @@
-#[allow(
-    clippy::wildcard_imports,
-    reason = "package-resolution helpers use many AST node shapes"
-)]
 use std::borrow::Cow;
 
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
+use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DynamicImportInfo;
 use crate::js_text::JsText;
-use fallow_types::extract::ImportLoadKind;
+use fallow_types::extract::{DeclarationScope, ImportInfo, ImportLoadKind, ImportedName};
 
 use super::super::ModuleInfoExtractor;
+use super::super::helpers::is_meta_url_arg;
+use super::visit_module_require::{REQUIRE, is_this_file_create_require_call};
 use super::{
     StaticPackageLoopBindings, for_of_binding_name, object_values_or_entries_argument_name,
 };
 
-/// The name of the CommonJS `require` function.
-const REQUIRE: &str = "require";
-
-/// Whether `expr` is `require.resolve`, by syntax only. The caller checks
-/// that no local binding shadows `require`.
-fn is_require_resolve_callee(expr: &Expression<'_>) -> bool {
+/// The object of a `<object>.resolve` callee.
+fn resolve_callee_object<'b, 'a>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
     let Expression::StaticMemberExpression(member) = expr else {
-        return false;
+        return None;
     };
-    let Expression::Identifier(object) = &member.object else {
-        return false;
-    };
-    object.name == REQUIRE && member.property.name == "resolve"
+    (member.property.name == "resolve").then_some(&member.object)
 }
 
-/// Whether `declarator` is `require = createRequire(import.meta.url)` or
-/// `require = createRequire(__filename)`, also through a member such as
-/// `module.createRequire`.
-///
-/// This `require` resolves from the file itself, the same as the module
-/// `require`, so a nested scope that declares it does not shadow the module
-/// `require`. Another base, such as `createRequire(join(dir, 'x.json'))`,
-/// resolves from another directory and stays a shadow.
-fn is_module_create_require_binding(declarator: &VariableDeclarator<'_>) -> bool {
-    let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-        return false;
-    };
-    let Some(Expression::CallExpression(call)) = &declarator.init else {
-        return false;
-    };
-    let callee_is_create_require = match &call.callee {
-        Expression::Identifier(callee) => callee.name == "createRequire",
-        Expression::StaticMemberExpression(member) => member.property.name == "createRequire",
-        _ => false,
-    };
-    let [argument] = call.arguments.as_slice() else {
-        return false;
-    };
-    let base_is_this_file = match argument {
-        Argument::StaticMemberExpression(member) => {
-            matches!(member.object, Expression::ImportMeta(_)) && member.property.name == "url"
-        }
-        Argument::Identifier(base) => base.name == "__filename",
-        _ => false,
-    };
-    id.name == REQUIRE && callee_is_create_require && base_is_this_file
-}
-
-/// The declarators of `var` that a nested scope records as bindings. The
-/// `require` bindings that `is_module_create_require_binding` accepts are not
-/// in this list.
-pub(super) fn nested_scope_declarators<'b, 'a>(
-    var: &'b VariableDeclaration<'a>,
-) -> impl Iterator<Item = &'b VariableDeclarator<'a>> {
-    var.declarations
-        .iter()
-        .filter(|declarator| !is_module_create_require_binding(declarator))
+fn is_require_identifier(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::Identifier(object) if object.name == REQUIRE)
 }
 
 /// Whether `expr` is `import.meta.resolve`. Code cannot rebind `import.meta`,
@@ -112,28 +64,155 @@ pub(super) fn program_has_module_syntax(program: &Program<'_>) -> bool {
     })
 }
 
-/// Whether TypeScript reads the program as adding to the global scope: a
-/// script file (no top-level import or export, see
-/// [`program_has_module_syntax`]), or a module file with a top-level
-/// `declare global` block or string-named `declare module` block (an ambient
-/// module declaration or a module augmentation).
-pub(super) fn program_has_global_declarations(program: &Program<'_>, is_module_file: bool) -> bool {
-    !is_module_file
-        || program.body.iter().any(|statement| {
+/// How TypeScript treats the program's top-level declarations in the global
+/// scope.
+///
+/// A module file (top-level import or export, see
+/// [`program_has_module_syntax`]) has [`DeclarationScope::Global`] when it
+/// carries a top-level `declare global` or string-named `declare module`
+/// block, and [`DeclarationScope::Module`] otherwise. A script file (no
+/// top-level import or export) has [`DeclarationScope::AmbientScript`] when it
+/// has no directives, no runtime statements, and at least one ambient or
+/// global type declaration; otherwise it has [`DeclarationScope::Global`].
+pub(super) fn program_declaration_scope(
+    program: &Program<'_>,
+    is_module_file: bool,
+) -> DeclarationScope {
+    if is_module_file {
+        let has_global_block = program.body.iter().any(|statement| {
             matches!(
                 statement,
                 Statement::TSGlobalDeclaration(_) | Statement::TSExternalModuleDeclaration(_)
             )
-        })
+        });
+        return if has_global_block {
+            DeclarationScope::Global
+        } else {
+            DeclarationScope::Module
+        };
+    }
+    if program_is_ambient_script(program) {
+        DeclarationScope::AmbientScript
+    } else {
+        DeclarationScope::Global
+    }
 }
 
-/// The `path` values of every `/// <reference path="..." />` directive in the
-/// program, in source order. `types`, `lib` and `no-default-lib` directives
-/// name packages or compiler settings, not files, and are skipped.
-pub(super) fn triple_slash_reference_paths(program: &Program<'_>) -> Vec<String> {
+fn program_is_ambient_script(program: &Program<'_>) -> bool {
+    if !program.directives.is_empty() {
+        return false;
+    }
+    let mut has_declaration = false;
+    for statement in &program.body {
+        if matches!(statement, Statement::EmptyStatement(_)) {
+            continue;
+        }
+        if !statement_is_ambient_declaration(statement) {
+            return false;
+        }
+        has_declaration = true;
+    }
+    has_declaration
+}
+
+fn statement_is_ambient_declaration(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::TSNamespaceExportDeclaration(_)
+        | Statement::TSGlobalDeclaration(_)
+        | Statement::TSTypeAliasDeclaration(_)
+        | Statement::TSInterfaceDeclaration(_) => true,
+        Statement::TSExternalModuleDeclaration(module) => module.declare,
+        Statement::VariableDeclaration(var) => var.declare,
+        Statement::FunctionDeclaration(func) => func.declare,
+        Statement::ClassDeclaration(class) => class.declare,
+        Statement::TSEnumDeclaration(enumd) => enumd.declare,
+        Statement::TSNamespaceDeclaration(namespace) => namespace_is_purely_ambient(namespace),
+        _ => false,
+    }
+}
+
+/// Whether a `namespace` declaration emits no JavaScript: either it carries
+/// `declare`, or every statement in its body is an interface, a type alias, or
+/// a nested non-instantiated namespace. TypeScript emits a runtime IIFE for a
+/// non-`declare` namespace that holds `declare` members or an empty `;`.
+fn namespace_is_purely_ambient(namespace: &TSNamespaceDeclaration<'_>) -> bool {
+    if namespace.declare {
+        return true;
+    }
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            namespace_is_purely_ambient(inner)
+        }
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.directives.is_empty() && block.body.iter().all(namespace_stmt_is_non_instantiated)
+        }
+    }
+}
+
+fn namespace_stmt_is_non_instantiated(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
+        Statement::TSNamespaceDeclaration(inner) => {
+            !inner.declare && namespace_is_purely_ambient(inner)
+        }
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => true,
+            Declaration::TSNamespaceDeclaration(inner) => {
+                !inner.declare && namespace_is_purely_ambient(inner)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+impl ModuleInfoExtractor {
+    /// Record the `path` and `types` triple-slash directives of the program.
+    ///
+    /// A `types` directive loads the type declarations of a package, like
+    /// `import type {} from "pkg"`. A type-only side-effect import credits the
+    /// package and keeps the `import type` rules for the dependency checks.
+    pub(super) fn record_triple_slash_references(&mut self, program: &Program<'_>) {
+        self.triple_slash_reference_paths = triple_slash_reference_paths(program);
+        for directive in triple_slash_type_references(program) {
+            self.push_import(
+                ImportInfo::new(directive.package, ImportedName::SideEffect, String::new())
+                    .with_spans(
+                        directive.span,
+                        directive.value_span,
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
+            );
+        }
+    }
+}
+
+/// End byte offset of the leading comment zone before the first directive or
+/// statement. TypeScript only honors triple-slash directives in this zone.
+fn leading_comment_end(program: &Program<'_>) -> u32 {
+    [
+        program
+            .directives
+            .first()
+            .map(|directive| directive.span.start),
+        program.body.first().map(|statement| statement.span().start),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(program.span.end)
+}
+
+/// The `path` values of every leading `/// <reference path="..." />` directive
+/// in the program, in source order. `types`, `lib` and `no-default-lib`
+/// directives name packages or compiler settings, not files, and are skipped.
+fn triple_slash_reference_paths(program: &Program<'_>) -> Vec<String> {
+    let leading_end = leading_comment_end(program);
     program
         .comments
         .iter()
+        .take_while(|comment| comment.span.end <= leading_end)
         .filter(|comment| comment.is_line())
         .filter_map(|comment| {
             reference_directive_path(comment.content_span().source_text(program.source_text))
@@ -141,28 +220,90 @@ pub(super) fn triple_slash_reference_paths(program: &Program<'_>) -> Vec<String>
         .collect()
 }
 
+/// The `types` value that names the Node.js type declarations.
+const NODE_TYPES_REFERENCE: &str = "node";
+
+/// A package named by a `/// <reference types="..." />` directive.
+struct TypeReferenceDirective {
+    package: String,
+    /// Span of the whole directive comment.
+    span: Span,
+    /// Span of the `types` value.
+    value_span: Span,
+}
+
+/// Every package that a `/// <reference types="..." />` directive at the top
+/// of the program names, in source order.
+///
+/// TypeScript reads a triple-slash directive only in the comments before the
+/// first statement or directive prologue, so a directive after code is an
+/// ordinary comment. A `types` value that starts with `.` or `/` names a
+/// file, not a package, and is skipped.
+///
+/// `types="node"` is skipped too. TypeScript resolves it to `@types/node`,
+/// which the dependency checks always credit as an ambient type package. No
+/// manifest lists a package named `node`, so an import of it would only add a
+/// false unlisted dependency when `@types/node` comes from a hoisted install.
+fn triple_slash_type_references(program: &Program<'_>) -> Vec<TypeReferenceDirective> {
+    let leading_end = leading_comment_end(program);
+    program
+        .comments
+        .iter()
+        .take_while(|comment| comment.span.end <= leading_end)
+        .filter(|comment| comment.is_line())
+        .filter_map(|comment| {
+            let content_span = comment.content_span();
+            let content = content_span.source_text(program.source_text);
+            let (value, offset) = reference_directive_attribute(content, "types")?;
+            if value.starts_with('.') || value.starts_with('/') || value == NODE_TYPES_REFERENCE {
+                return None;
+            }
+            let start = content_span.start + u32::try_from(offset).ok()?;
+            let end = start + u32::try_from(value.len()).ok()?;
+            Some(TypeReferenceDirective {
+                package: value.to_string(),
+                span: comment.span,
+                value_span: Span::new(start, end),
+            })
+        })
+        .collect()
+}
+
 /// Parse the content of a line comment (the text after `//`) as a
 /// `/ <reference path="..." />` directive and return its `path` value.
 fn reference_directive_path(content: &str) -> Option<String> {
+    reference_directive_attribute(content, "path").map(|(path, _)| path.to_string())
+}
+
+/// Parse the content of a line comment (the text after `//`) as a
+/// `/ <reference ... />` directive. Return the trimmed, non-empty value of
+/// the `name` attribute and its byte offset in `content`.
+fn reference_directive_attribute<'c>(content: &'c str, name: &str) -> Option<(&'c str, usize)> {
     let rest = content.strip_prefix('/')?.trim_start();
     let attributes = rest.strip_prefix("<reference")?;
     if !attributes.starts_with(char::is_whitespace) {
         return None;
     }
     let mut search = attributes;
-    while let Some(index) = search.find("path") {
+    while let Some(index) = search.find(name) {
         let preceded_by_space = search[..index]
             .chars()
             .next_back()
             .is_some_and(char::is_whitespace);
-        let after = &search[index + "path".len()..];
+        let after = &search[index + name.len()..];
         if preceded_by_space && let Some(value) = after.trim_start().strip_prefix('=') {
             let value = value.trim_start();
             let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
             let value = &value[quote.len_utf8()..];
             let end = value.find(quote)?;
-            let path = value[..end].trim();
-            return (!path.is_empty()).then(|| path.to_string());
+            let raw = &value[..end];
+            let leading = raw.len() - raw.trim_start().len();
+            let attribute = raw.trim();
+            if attribute.is_empty() {
+                return None;
+            }
+            let offset = content.len() - value.len() + leading;
+            return Some((attribute, offset));
         }
         search = after;
     }
@@ -172,7 +313,7 @@ fn reference_directive_path(content: &str) -> Option<String> {
 /// The package that a resolution specifier names: everything before the
 /// first `/`, or before the second `/` for a scoped package. A subpath, such
 /// as `pkg/lib/tsc`, resolves inside the package, so it names `pkg` too.
-fn package_from_resolution_specifier(specifier: &str) -> Option<String> {
+pub(super) fn package_from_resolution_specifier(specifier: &str) -> Option<String> {
     if !is_package_resolution_specifier(specifier) {
         return None;
     }
@@ -330,18 +471,94 @@ fn is_bin_name_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '@')
 }
 
+/// The directory name of installed packages.
+const NODE_MODULES: &str = "node_modules";
+
+/// A URL path that starts in the `node_modules` directory of the file.
+const NODE_MODULES_PREFIX: &str = "node_modules/";
+
+/// The static part of a `new URL()` path: the full text of a string literal,
+/// or the text of a template literal up to the last `/` before the first
+/// `${}`. A template such as `./node_modules/pkg/${name}.svg` gives
+/// `./node_modules/pkg/`, so only a complete package name is used.
+fn static_new_url_path<'a>(arg: &'a Argument<'_>) -> Option<Cow<'a, str>> {
+    match arg {
+        Argument::StringLiteral(path) => Some(path.value.text()),
+        Argument::TemplateLiteral(tpl) => {
+            let first = tpl.quasis.first()?.value.raw.as_str();
+            if tpl.expressions.is_empty() {
+                return Some(Cow::Borrowed(first));
+            }
+            let end = first.rfind('/')? + 1;
+            Some(Cow::Borrowed(&first[..end]))
+        }
+        _ => None,
+    }
+}
+
+/// The package that a relative path through `node_modules` locates, as in
+/// `./node_modules/icon-pack/svgs/`, `node_modules/icon-pack/a.svg` or
+/// `../node_modules/@scope/pkg/a.svg`.
+///
+/// The last `node_modules` segment gives the package, so a pnpm store path
+/// (`node_modules/.pnpm/x@1/node_modules/pkg`) gives `pkg`. A name that
+/// starts with `.`, such as `.bin` or `.pnpm`, is not a package. A query or a
+/// fragment (`?raw`, `#x`) is not part of the path.
+fn package_in_node_modules_path(path: &str) -> Option<String> {
+    if !(path.starts_with("./") || path.starts_with("../") || path.starts_with(NODE_MODULES_PREFIX))
+    {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').collect();
+    let index = segments
+        .iter()
+        .rposition(|segment| *segment == NODE_MODULES)?;
+    let name = *segments.get(index + 1)?;
+    if name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    if !name.starts_with('@') {
+        return Some(name.to_string());
+    }
+    let package = segments
+        .get(index + 2)
+        .filter(|package| !package.is_empty() && !package.starts_with('.'))?;
+    Some(format!("{name}/{package}"))
+}
+
 impl ModuleInfoExtractor {
+    /// Credit the package that `new URL("./node_modules/<pkg>/...", import.meta.url)`
+    /// locates. The path is a string literal or a template literal. The path names a file or a directory of the installed package,
+    /// so the code uses the package without an import.
+    pub(super) fn record_new_url_package_reference(&mut self, expr: &NewExpression<'_>) {
+        if let Expression::Identifier(callee) = &expr.callee
+            && callee.name == "URL"
+            && expr.arguments.len() == 2
+            && is_meta_url_arg(&expr.arguments[1])
+            && let Some(path) = expr.arguments.first().and_then(static_new_url_path)
+            && let Some(package_name) = package_in_node_modules_path(&path)
+        {
+            self.push_package_path_references(vec![package_name]);
+        }
+    }
+
     /// Whether `callee` is `require.resolve` on the `require` of the module.
     ///
     /// A parameter or a declaration named `require` in a nested scope, such
     /// as `function f(require) { require.resolve('./x') }`, is some other
     /// function, so its calls reference nothing. A module-level
     /// `const require = createRequire(...)` stays the module `require`: it
-    /// resolves relative to the same file. In a nested scope, only the
-    /// bindings that `is_module_create_require_binding` accepts stay the
-    /// module `require`; the scope does not record them as a shadow.
+    /// resolves relative to the same file. In a nested scope, only a binding
+    /// of `createRequire(<this file>)` stays the module `require`; the scope
+    /// does not record it as a shadow. The inline call and a binding with
+    /// another name are the same function, and a shadow of the name `require`
+    /// does not affect them.
     fn is_module_require_resolve(&self, callee: &Expression<'_>) -> bool {
-        is_require_resolve_callee(callee) && !self.nested_scope_shadows(REQUIRE)
+        resolve_callee_object(callee).is_some_and(|object| {
+            (is_require_identifier(object) && !self.nested_scope_shadows(REQUIRE))
+                || self.is_this_file_require(object)
+        })
     }
 
     pub(super) fn record_static_package_values(&mut self, name: &str, init: &Expression<'_>) {
@@ -384,6 +601,7 @@ impl ModuleInfoExtractor {
             let references = self.package_references_from_argument(arg);
             self.push_package_path_references(references);
             self.try_record_package_resolve_site(call);
+            self.try_record_package_resolve_specifier(arg, call.span);
         }
 
         if let Expression::Identifier(callee) = &call.callee
@@ -423,6 +641,27 @@ impl ModuleInfoExtractor {
         self.package_resolve_sites.push((package_name, call.span));
     }
 
+    /// Record the raw non-relative literal specifier of a direct
+    /// `require.resolve(...)` or `import.meta.resolve(...)` call, keeping
+    /// subpaths and options arguments for package-level policy checks.
+    fn try_record_package_resolve_specifier(&mut self, arg: &Argument<'_>, span: Span) {
+        let Some(specifier) = static_string_argument(arg) else {
+            return;
+        };
+        if specifier.is_empty()
+            || specifier == "."
+            || specifier == ".."
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/')
+            || specifier.starts_with('\\')
+        {
+            return;
+        }
+        self.package_resolve_specifiers
+            .push((specifier.into_owned(), span));
+    }
+
     /// Record `require.resolve('./file')` as a reference to a project file.
     ///
     /// The call returns a path, and code hands that path to a consumer that
@@ -450,6 +689,7 @@ impl ModuleInfoExtractor {
             source: source.to_string(),
             span: call.span,
             destructured_names: Vec::new(),
+            destructured_locals: Vec::new(),
             local_name: Some(String::new()),
             is_speculative: true,
             value_escapes: false,
@@ -465,7 +705,12 @@ impl ModuleInfoExtractor {
     /// declares an ambient module, which uses nothing. A wildcard pattern such
     /// as `'*.svg'` and a relative path name no package.
     pub(super) fn record_module_augmentation(&mut self, decl: &TSExternalModuleDeclaration<'_>) {
-        if !self.is_module_file || self.ambient_module_depth > 0 || decl.body.is_none() {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::IS_MODULE_FILE)
+            || self.ambient_module_depth > 0
+            || decl.body.is_none()
+        {
             return;
         }
         let specifier = &*decl.id.value.text();
@@ -486,6 +731,9 @@ impl ModuleInfoExtractor {
     /// follow, such as a child process. The analysis maps the name to the
     /// package that declares the binary and credits that package.
     pub(super) fn record_bin_path_references(&mut self, text: &str) {
+        if text.len() < NODE_MODULES_BIN.len() {
+            return;
+        }
         for name in bin_names_in_text(text) {
             if !self.bin_path_references.iter().any(|known| known == name) {
                 self.bin_path_references.push(name.to_string());
@@ -493,7 +741,7 @@ impl ModuleInfoExtractor {
         }
     }
 
-    fn push_package_path_references(&mut self, references: Vec<String>) {
+    pub(in crate::visitor) fn push_package_path_references(&mut self, references: Vec<String>) {
         for package_name in references {
             if !self.package_path_references.contains(&package_name) {
                 self.package_path_references.push(package_name);
@@ -619,6 +867,8 @@ pub(super) fn package_resolution_arg_index(
     params: &FormalParameters<'_>,
     body: &FunctionBody<'_>,
     known_helpers: &FxHashMap<String, usize>,
+    create_require_aliases: &FxHashSet<String>,
+    module_require_aliases: &FxHashSet<String>,
 ) -> Option<usize> {
     let param_names: Vec<String> = params
         .items
@@ -636,7 +886,10 @@ pub(super) fn package_resolution_arg_index(
         params: &param_set,
         known_helpers,
         matched: FxHashSet::default(),
-        require_shadow_depth: 0,
+        create_require_aliases,
+        module_require_aliases,
+        local_require_aliases: FxHashSet::default(),
+        enclosing_params: param_binding_names(params),
     };
     collector.visit_function_body(body);
 
@@ -645,45 +898,91 @@ pub(super) fn package_resolution_arg_index(
         .position(|name| collector.matched.contains(name))
 }
 
-/// Whether a parameter list binds the name `require`, also through a
-/// destructuring pattern.
+/// The names that a parameter list binds, also through a destructuring pattern.
+fn param_binding_names(params: &FormalParameters<'_>) -> Vec<String> {
+    params
+        .items
+        .iter()
+        .flat_map(|param| param.pattern.get_binding_identifiers())
+        .map(|id| id.name.to_string())
+        .collect()
+}
+
 fn params_bind_require(params: &FormalParameters<'_>) -> bool {
-    params.items.iter().any(|param| {
-        param
-            .pattern
-            .get_binding_identifiers()
-            .iter()
-            .any(|id| id.name == REQUIRE)
-    })
+    param_binding_names(params)
+        .iter()
+        .any(|name| name == REQUIRE)
 }
 
 struct PackageResolutionParamCollector<'p> {
     params: &'p FxHashSet<String>,
     known_helpers: &'p FxHashMap<String, usize>,
     matched: FxHashSet<String>,
-    /// How many enclosing nested functions bind a `require` parameter. Inside
-    /// such a function, `require.resolve` is not the module `require`.
-    require_shadow_depth: usize,
+    create_require_aliases: &'p FxHashSet<String>,
+    module_require_aliases: &'p FxHashSet<String>,
+    local_require_aliases: FxHashSet<String>,
+    /// The parameters of the helper and of the enclosing nested functions. A
+    /// parameter is not a `require` function of the file, whatever its name.
+    enclosing_params: Vec<String>,
+}
+
+impl PackageResolutionParamCollector<'_> {
+    fn is_enclosing_param(&self, name: &str) -> bool {
+        self.enclosing_params.iter().any(|param| param == name)
+    }
+
+    fn is_this_file_create_require_call(&self, expr: &Expression<'_>) -> bool {
+        is_this_file_create_require_call(expr, |name| {
+            self.create_require_aliases.contains(name) && !self.is_enclosing_param(name)
+        })
+    }
+
+    fn is_module_require_resolve(&self, callee: &Expression<'_>) -> bool {
+        let Some(object) = resolve_callee_object(callee) else {
+            return false;
+        };
+        match object.get_inner_expression() {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                !self.is_enclosing_param(name)
+                    && (name == REQUIRE
+                        || self.local_require_aliases.contains(name)
+                        || self.module_require_aliases.contains(name))
+            }
+            inner => self.is_this_file_create_require_call(inner),
+        }
+    }
 }
 
 impl<'a> Visit<'a> for PackageResolutionParamCollector<'_> {
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_semantic::ScopeFlags) {
-        let shadows = params_bind_require(&func.params);
-        self.require_shadow_depth += usize::from(shadows);
+        let outer_len = self.enclosing_params.len();
+        self.enclosing_params
+            .extend(param_binding_names(&func.params));
         walk::walk_function(self, func, flags);
-        self.require_shadow_depth -= usize::from(shadows);
+        self.enclosing_params.truncate(outer_len);
     }
 
     fn visit_arrow_function_expression(&mut self, expr: &ArrowFunctionExpression<'a>) {
-        let shadows = params_bind_require(&expr.params);
-        self.require_shadow_depth += usize::from(shadows);
+        let outer_len = self.enclosing_params.len();
+        self.enclosing_params
+            .extend(param_binding_names(&expr.params));
         walk::walk_arrow_function_expression(self, expr);
-        self.require_shadow_depth -= usize::from(shadows);
+        self.enclosing_params.truncate(outer_len);
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &declarator.id
+            && let Some(init) = &declarator.init
+            && self.is_this_file_create_require_call(init)
+        {
+            self.local_require_aliases.insert(id.name.to_string());
+        }
+        walk::walk_variable_declarator(self, declarator);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.require_shadow_depth == 0
-            && is_require_resolve_callee(&call.callee)
+        if self.is_module_require_resolve(&call.callee)
             && let Some(arg) = call.arguments.first()
             && let Some(param) = package_resolution_param_from_argument(arg, self.params)
         {

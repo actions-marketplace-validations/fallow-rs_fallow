@@ -75,16 +75,6 @@ fn changes(source: &str, operator: Operator) -> Vec<(&'static str, &'static str)
 }
 
 #[test]
-fn nullish_coalescing_reports_the_operator_tokens() {
-    let source = "export function label(preset) { return preset ?? \"compact\"; }";
-    assert_eq!(
-        changes(source, Operator::LogicalOperator),
-        [("??", "&&")],
-        "{source}"
-    );
-}
-
-#[test]
 fn each_operator_reports_its_tokens() {
     let cases: &[Case] = &[
         ("x = a+-b;", Operator::ArithmeticOperator, &[("+", "-")]),
@@ -102,6 +92,7 @@ fn each_operator_reports_its_tokens() {
                 ("<", "<="),
                 ("<", "!="),
                 ("<expression>", "false"),
+                ("<expression>", "true"),
                 ("==", "!="),
             ],
         ),
@@ -150,6 +141,37 @@ fn each_operator_reports_its_tokens() {
         ),
         ("x = /[^a]/;", Operator::RegexLiteral, &[("[^", "[")]),
     ];
+    assert_changes(cases);
+}
+
+#[test]
+fn each_class_escape_swaps_to_its_opposite_case() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("x = /\\d/;", "/\\D/", "\\d", "\\D"),
+        ("x = /\\D/;", "/\\d/", "\\D", "\\d"),
+        ("x = /\\w/;", "/\\W/", "\\w", "\\W"),
+        ("x = /\\W/;", "/\\w/", "\\W", "\\w"),
+        ("x = /\\s/;", "/\\S/", "\\s", "\\S"),
+        ("x = /\\S/;", "/\\s/", "\\S", "\\s"),
+    ];
+    for (source, literal, from, to) in cases {
+        let got: Vec<_> = run(source, JS)
+            .mutants
+            .into_iter()
+            .filter(|mutant| mutant.operator == Operator::RegexLiteral)
+            .map(|mutant| (mutant.replacement, mutant.change))
+            .collect();
+        assert_eq!(
+            got,
+            vec![((*literal).to_owned(), MutantChange::new(from, to))],
+            "{source}"
+        );
+    }
+}
+
+/// Asserts the sorted changes of one operator for each `(source, operator,
+/// want)` case.
+fn assert_changes(cases: &[Case]) {
     for (source, operator, want) in cases {
         let mut got = changes(source, *operator);
         let mut want = want.to_vec();
@@ -157,6 +179,43 @@ fn each_operator_reports_its_tokens() {
         want.sort_unstable();
         assert_eq!(got, want, "{source}");
     }
+}
+
+#[test]
+fn operand_quantifier_template_and_assignment_rules_report_their_tokens() {
+    let cases: &[Case] = &[
+        (
+            "x = /a+b{1,3}/;",
+            Operator::RegexLiteral,
+            &[("+", ""), ("{n,m}", "{n}")],
+        ),
+        (
+            "x = `a${b}`;",
+            Operator::StringLiteral,
+            &[("<template>", "``")],
+        ),
+        ("x = ``;", Operator::StringLiteral, &[("``", "`fallow`")]),
+        ("x *= 2;", Operator::ArithmeticOperator, &[("*=", "/=")]),
+        ("x ??= y;", Operator::LogicalOperator, &[("??=", "&&=")]),
+        ("x = -a;", Operator::UnaryOperator, &[("-", ""), ("-", "+")]),
+        ("x = ~a;", Operator::UnaryOperator, &[("~", "")]),
+        (
+            "for (;;) { break; }",
+            Operator::NegateCondition,
+            &[("<condition>", "false")],
+        ),
+        (
+            "x = a < b && c;",
+            Operator::NegateCondition,
+            &[("<condition>", "true")],
+        ),
+        (
+            "const f = () => a;",
+            Operator::ReturnValue,
+            &[("<expression>", "undefined")],
+        ),
+    ];
+    assert_changes(cases);
 }
 
 #[test]

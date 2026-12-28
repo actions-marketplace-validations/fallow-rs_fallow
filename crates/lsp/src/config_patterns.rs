@@ -1,6 +1,8 @@
 //! Config entries that had no effect, as diagnostics on the config file: the
-//! patterns that matched nothing (`ignoreFindings`, `ignoreDependencies`) and
-//! the redundant entries (`entry`, `ignoreDependencies`, `ignorePatterns`).
+//! patterns that matched nothing (`ignoreFindings`, `ignoreDependencies`), the
+//! redundant entries (`entry`, `ignoreDependencies`, `ignorePatterns`), the
+//! `overrides` rules that cannot change a result, and the `overrides[].files`
+//! globs that matched no file.
 //!
 //! The CLI reports these patterns in `workspace_diagnostics[]`. The editor
 //! marks the entry in the config file that declares it. A pattern whose entry
@@ -9,11 +11,13 @@
 
 use std::path::{Path, PathBuf};
 
-use fallow_config::{FallowConfig, WorkspaceDiagnostic};
+use fallow_config::{ConfigEntrySpan, FallowConfig, WorkspaceDiagnostic};
 use ls_types::{
     Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, Position, Range, Uri,
 };
 use rustc_hash::FxHashMap;
+
+use crate::position::byte_order_mark_len;
 
 /// One config entry that had no effect in the latest run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +49,17 @@ pub fn collect(
     diagnostics
         .into_iter()
         .filter_map(|diagnostic| {
-            let (setting, pattern) = diagnostic.kind.unmatched_config_pattern()?;
-            let location = config_path.and_then(|path| locate(path, setting, pattern));
+            let span = if let Some((setting, pattern)) = diagnostic.kind.unmatched_config_pattern()
+            {
+                config_path.and_then(|path| FallowConfig::locate_list_entry(path, setting, pattern))
+            } else if let Some((pattern, files, _, _)) = diagnostic.kind.unmatched_override_glob() {
+                config_path
+                    .and_then(|path| FallowConfig::locate_override_glob(path, files, pattern))
+            } else {
+                let (rule, files, _) = diagnostic.kind.ineffective_override()?;
+                config_path.and_then(|path| FallowConfig::locate_override_rule(path, rule, files))
+            };
+            let location = span.and_then(pattern_location);
             Some(UnmatchedConfigPattern {
                 code: diagnostic.kind.id(),
                 message: diagnostic.message,
@@ -57,13 +70,17 @@ pub fn collect(
         .collect()
 }
 
-fn locate(config_path: &Path, setting: &str, pattern: &str) -> Option<PatternLocation> {
-    let span = FallowConfig::locate_list_entry(config_path, setting, pattern)?;
-    let content = std::fs::read_to_string(&span.path).ok()?;
+/// A config span counts its byte offsets in the file on disk, with the byte
+/// order mark. The editor buffer does not hold the mark, so the position
+/// counts from the end of the mark.
+fn pattern_location(span: ConfigEntrySpan) -> Option<PatternLocation> {
+    let content = fallow_engine::project_text::read_regular_text(&span.path).ok()?;
+    let mark_len = byte_order_mark_len(&content);
+    let text = &content[mark_len..];
     Some(PatternLocation {
         range: Range {
-            start: position_at(&content, span.start),
-            end: position_at(&content, span.end),
+            start: position_at(text, span.start.saturating_sub(mark_len)),
+            end: position_at(text, span.end.saturating_sub(mark_len)),
         },
         path: span.path,
     })
@@ -99,13 +116,18 @@ pub fn push_diagnostics(
         let Some(uri) = Uri::from_file_path(&location.path) else {
             continue;
         };
+        let is_code_error = pattern.code.starts_with("FALLOW_CODE_");
         let diagnostic = Diagnostic {
             range: location.range,
-            severity: Some(DiagnosticSeverity::INFORMATION),
+            severity: Some(if is_code_error {
+                DiagnosticSeverity::ERROR
+            } else {
+                DiagnosticSeverity::INFORMATION
+            }),
             source: Some("fallow".to_string()),
             code: Some(NumberOrString::String(pattern.code.to_string())),
             message: pattern.message.clone(),
-            tags: Some(vec![DiagnosticTag::UNNECESSARY]),
+            tags: (!is_code_error).then(|| vec![DiagnosticTag::UNNECESSARY]),
             ..Default::default()
         };
         let diagnostics = map.entry(uri).or_default();
@@ -138,6 +160,25 @@ mod tests {
         assert_eq!(position.line, 1);
         let line = "  \"a\": \"\u{1F389}\", \"b\": [";
         assert_eq!(position.character as usize, line.encode_utf16().count());
+    }
+
+    #[test]
+    fn byte_order_mark_is_not_a_column_of_the_first_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".fallowrc.json");
+        let content = "\u{feff}{\"ignoreFindings\": [\"a/**\"]}";
+        std::fs::write(&path, content).expect("write config");
+        let start = content.find("\"a/**\"").expect("entry");
+        let span = ConfigEntrySpan {
+            path,
+            start,
+            end: start + "\"a/**\"".len(),
+        };
+
+        let location = pattern_location(span).expect("location");
+
+        assert_eq!(location.range.start, Position::new(0, 20));
+        assert_eq!(location.range.end, Position::new(0, 26));
     }
 
     #[test]

@@ -1,3 +1,6 @@
+import { appendFileSync } from "node:fs";
+
+import { tailProbesPath } from "./child.mjs";
 import { installFallowMutation } from "./global.mjs";
 
 /**
@@ -10,17 +13,37 @@ import { installFallowMutation } from "./global.mjs";
  * when tests ran at the same time (for example concurrent tests). The hits
  * then cannot name their test, so the adapter gives each test of the file
  * the hits of the file.
+ *
+ * `children` is the optional child coverage of the Node processes that a
+ * test starts: `startTest()` runs before each test, and the hits that
+ * `finishTest()` gives join the hits of the test.
  */
-export const installChildHooks = ({ active, beforeEach, afterEach, report }) => {
+export const installChildHooks = ({
+  active,
+  loopBudgetMs = null,
+  overlayPath,
+  beforeEach,
+  afterEach,
+  report,
+  children = null,
+}) => {
   const mutation = installFallowMutation();
   mutation.startFile();
   mutation.setActive(active);
+  mutation.setLoopBudget(loopBudgetMs);
+  const reported = new Set();
+  const reportLateProbe = (id) => {
+    if (reported.has(id)) return;
+    appendFileSync(tailProbesPath(overlayPath), `${id}\n`);
+    reported.add(id);
+  };
   let running = 0;
   let overlap = false;
 
   beforeEach(() => {
     running += 1;
     overlap ||= running > 1;
+    children?.startTest();
     mutation.startTest();
   });
 
@@ -28,7 +51,19 @@ export const installChildHooks = ({ active, beforeEach, afterEach, report }) => 
   // parameter as a hook that waits for a `done` callback.
   afterEach((...args) => {
     running = Math.max(0, running - 1);
-    const { hits, staticHits } = mutation.finishTest();
-    report({ hits, static_hits: staticHits, overlap }, args[0]);
+    // Setup is already in the first test report. After that report a probe
+    // can fire in teardown or a timer without another hook to flush it.
+    const { hits, staticHits } = mutation.finishTest(active === null ? reportLateProbe : null);
+    const childHits = children?.finishTest() ?? [];
+    report(
+      { hits: [...new Set([...hits, ...childHits])], static_hits: staticHits, overlap },
+      args[0],
+    );
   });
+
+  return {
+    startFile: () => {
+      if (running === 0) mutation.startFile();
+    },
+  };
 };

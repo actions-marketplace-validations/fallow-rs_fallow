@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::CategorizedEntryPoints;
 use super::entry_points::relative_paths_for;
+use super::non_manual_paths;
 use crate::results::EntryPointSummary;
 
 /// Summarize entry points by source category for user-facing output.
@@ -20,13 +21,18 @@ pub fn summarize_entry_points(entry_points: &[EntryPoint]) -> EntryPointSummary 
             | EntryPointSource::PackageJsonModule
             | EntryPointSource::PackageJsonExports
             | EntryPointSource::PackageJsonBin
-            | EntryPointSource::PackageJsonScript => "package.json",
+            | EntryPointSource::PackageJsonTypes
+            | EntryPointSource::PackageJsonTypings
+            | EntryPointSource::PackageJsonSource
+            | EntryPointSource::PackageJsonBrowser
+            | EntryPointSource::PackageJsonScript { .. } => "package.json",
             EntryPointSource::Plugin { .. } => "plugin",
             EntryPointSource::TestFile => "test file",
             EntryPointSource::DefaultIndex => "default index",
             EntryPointSource::ManualEntry => "manual entry",
             EntryPointSource::InfrastructureConfig => "config",
             EntryPointSource::DynamicallyLoaded => "dynamically loaded",
+            EntryPointSource::ContractConsumer => "contract consumer",
         };
         *counts.entry(category.to_string()).or_insert(0) += 1;
     }
@@ -38,20 +44,10 @@ pub fn summarize_entry_points(entry_points: &[EntryPoint]) -> EntryPointSummary 
     }
 }
 
-/// The paths of `entries` that a source other than the `entry` config
-/// declares. The root pass collects them before its dedup, which keeps the
-/// manual entry and drops the other source of the same path.
-pub(super) fn non_manual_paths(entries: &[EntryPoint]) -> FxHashSet<PathBuf> {
-    entries
-        .iter()
-        .filter(|entry| !matches!(entry.source, EntryPointSource::ManualEntry))
-        .map(|entry| entry.path.clone())
-        .collect()
-}
-
 /// Record which `entry` patterns matched a file that no other source made a
 /// runtime entry point. `other_sources` holds the non-manual paths of the
-/// root pass, collected before its dedup.
+/// root pass, collected before its dedup. Also warn for the `entry` and
+/// `dynamicallyLoaded` globs that lost files to the single-segment `*` rule.
 pub fn record_entry_pattern_effect(
     config: &ResolvedConfig,
     files: &[DiscoveredFile],
@@ -74,10 +70,6 @@ pub fn record_entry_pattern_effect(
 /// A pattern that matches no file gets `true`: it adds nothing either, but
 /// the hint is about entries that duplicate what fallow already detects, so a
 /// pattern that matches nothing is out of scope here.
-#[expect(
-    clippy::expect_used,
-    reason = "entry glob patterns are validated before entry point discovery"
-)]
 fn manual_entry_pattern_effect(
     config: &ResolvedConfig,
     files: &[DiscoveredFile],
@@ -88,9 +80,12 @@ fn manual_entry_pattern_effect(
         .entry_patterns
         .iter()
         .map(|pattern| {
-            let matcher = fallow_config::compile_path_glob(pattern)
-                .expect("entry pattern was validated at config load time")
-                .compile_matcher();
+            let compiled = fallow_config::compile_path_glob(pattern).ok();
+            let Some(matcher) =
+                compiled.and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
+            else {
+                return true;
+            };
             let mut matched = relative_paths
                 .iter()
                 .zip(files)

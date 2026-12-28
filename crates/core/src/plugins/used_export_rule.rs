@@ -1,7 +1,7 @@
 //! Used-export rules: the export names that a plugin marks as used in the
 //! files that a path rule matches.
 
-use super::{AggregatedPluginResult, CompiledPathRule, PathRule, PluginResult};
+use super::{AggregatedPluginResult, PathRule, PathRuleIndex, PluginResult};
 
 impl PluginResult {
     pub(super) fn push_used_export_rule(
@@ -22,6 +22,19 @@ impl PluginResult {
     ) {
         self.entry_export_credits
             .push(UsedExportRule::new(pattern, exports));
+    }
+
+    /// Credit `exports` of an entry file outside the plugin root whose leading
+    /// `../` segments resolve against the workspace prefix, under
+    /// `includeEntryExports` only.
+    pub(super) fn push_parent_relative_entry_export_credit(
+        &mut self,
+        pattern: impl Into<String>,
+        exports: impl IntoIterator<Item = impl Into<String>>,
+    ) {
+        let mut rule = UsedExportRule::new(pattern, exports);
+        rule.path.parent_relative = true;
+        self.entry_export_credits.push(rule);
     }
 }
 
@@ -126,7 +139,7 @@ impl PluginUsedExportRule {
 /// decide whether to analyse it. This credit never feeds that decision, so
 /// output without `includeEntryExports` does not change.
 pub struct ConfigExportCredit<'a> {
-    matchers: Vec<(CompiledPathRule, &'a [String])>,
+    matchers: PathRuleIndex<&'a [String]>,
 }
 
 impl<'a> ConfigExportCredit<'a> {
@@ -137,19 +150,14 @@ impl<'a> ConfigExportCredit<'a> {
     ) -> Self {
         let matchers = plugin_result
             .filter(|_| include_entry_exports)
-            .map(|pr| {
-                pr.config_export_credits
-                    .iter()
-                    .filter_map(|rule| {
-                        CompiledPathRule::for_used_export_rule(
-                            &rule.rule.path,
-                            "config export credit pattern",
-                        )
-                        .map(|matcher| (matcher, rule.rule.exports.as_slice()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map_or_default(|pr| {
+                PathRuleIndex::build(
+                    pr.config_export_credits
+                        .iter()
+                        .map(|rule| (&rule.rule.path, rule.rule.exports.as_slice())),
+                    "config export credit pattern",
+                )
+            });
         Self { matchers }
     }
 
@@ -161,11 +169,7 @@ impl<'a> ConfigExportCredit<'a> {
     /// The credited export names of each rule that matches the
     /// project-relative `path`.
     pub fn exports_for(&self, path: &str) -> Vec<&'a [String]> {
-        self.matchers
-            .iter()
-            .filter(|(matcher, _)| matcher.matches(path))
-            .map(|(_, exports)| *exports)
-            .collect()
+        self.matchers.matching(path).into_iter().copied().collect()
     }
 
     /// Whether the export lists from [`Self::exports_for`] credit
@@ -176,4 +180,18 @@ impl<'a> ConfigExportCredit<'a> {
             .iter()
             .any(|exports| exports.iter().any(|e| e == "*" || e == export_name))
     }
+}
+
+/// Check whether an export name is covered by config ignore rules or plugin rules.
+pub fn is_export_ignored(
+    export_name: &str,
+    matching_ignore: &[&[String]],
+    matching_plugin: &[&[&str]],
+) -> bool {
+    matching_ignore
+        .iter()
+        .any(|exports| exports.iter().any(|e| e == "*" || e == export_name))
+        || matching_plugin
+            .iter()
+            .any(|exports| exports.contains(&"*") || exports.contains(&export_name))
 }

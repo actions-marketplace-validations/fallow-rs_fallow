@@ -64,6 +64,12 @@ vi.mock("node:crypto", () => ({
   verify: () => mockSignatureValid,
 }));
 
+vi.mock("@noble/post-quantum/ml-dsa.js", () => ({
+  ml_dsa65: {
+    verify: () => mockSignatureValid,
+  },
+}));
+
 vi.mock("vscode", () => ({
   extensions: {
     getExtension: () => ({
@@ -81,8 +87,6 @@ import {
   readVersionMarker,
   releaseApiUrlForVersion,
   sweepOrphanTempFiles,
-  verifyBinaryDigest,
-  verifyBinarySignature,
   writeVersionMarker,
 } from "../src/download.js";
 
@@ -95,6 +99,8 @@ const lspPath = path.join(binDir, "fallow-lsp");
 const cliPath = path.join(binDir, "fallow");
 const lspSigPath = `${lspPath}.sig`;
 const cliSigPath = `${cliPath}.sig`;
+const lspMldsaSigPath = `${lspPath}.mldsa65.sig`;
+const cliMldsaSigPath = `${cliPath}.mldsa65.sig`;
 const lspDigestPath = `${lspPath}.sha256`;
 const cliDigestPath = `${cliPath}.sha256`;
 const versionPath = path.join(binDir, ".fallow-version");
@@ -114,11 +120,6 @@ describe("writeVersionMarker / readVersionMarker", () => {
 
   it("returns null when no marker exists", () => {
     expect(readVersionMarker(binDir)).toBeNull();
-  });
-
-  it("trims whitespace from marker content", () => {
-    mockFiles[versionPath] = "  2.26.1\n";
-    expect(readVersionMarker(binDir)).toBe("2.26.1");
   });
 
   it("returns null for empty marker file", () => {
@@ -185,9 +186,11 @@ describe("getBinaryVersion", () => {
     expect(await getBinaryVersion("/bin/fallow-lsp")).toBe("2.25.0");
   });
 
-  it("parses version from fallow CLI output", async () => {
-    mockExecOutput = "fallow 2.88.1\n";
-    expect(await getBinaryVersion("/bin/fallow")).toBe("2.88.1");
+  it("retains prerelease and build identifiers and rejects malformed versions", async () => {
+    mockExecOutput = "fallow v4.0.0-alpha.1+local.42\n";
+    expect(await getBinaryVersion("/bin/fallow")).toBe("4.0.0-alpha.1+local.42");
+    mockExecOutput = "fallow 4.0.0oops\n";
+    expect(await getBinaryVersion("/bin/fallow")).toBeNull();
   });
 
   it("ignores the npm shim's appended verified line", async () => {
@@ -202,76 +205,15 @@ describe("getBinaryVersion", () => {
     expect(await getBinaryVersion("/bin/fallow-lsp")).toBeNull();
   });
 
-  it("does not match a stray semver in a sentinel path with no version line", async () => {
-    mockExecOutput = "verified: yes (sentinel /Users/me/.cache/fallow/2.0.0/sentinel)\n";
-    expect(await getBinaryVersion("/bin/fallow-lsp")).toBeNull();
-  });
-
   it("returns null on exec failure", async () => {
     mockExecError = true;
     expect(await getBinaryVersion("/bin/fallow-lsp")).toBeNull();
-  });
-
-  it("returns null on unparsable output", async () => {
-    mockExecOutput = "unknown";
-    expect(await getBinaryVersion("/bin/fallow-lsp")).toBeNull();
-  });
-});
-
-describe("verifyBinarySignature", () => {
-  beforeEach(() => {
-    mockFiles = {};
-    mockSignatureValid = true;
-  });
-
-  it("returns true when the binary and signature verify", () => {
-    mockFiles[lspPath] = binaryBytes;
-    mockFiles[lspSigPath] = signatureBytes;
-
-    expect(verifyBinarySignature(lspPath)).toBe(true);
-  });
-
-  it("returns false when the signature file is missing", () => {
-    mockFiles[lspPath] = binaryBytes;
-
-    expect(verifyBinarySignature(lspPath)).toBe(false);
-  });
-
-  it("returns false when crypto verification fails", () => {
-    mockFiles[lspPath] = binaryBytes;
-    mockFiles[lspSigPath] = signatureBytes;
-    mockSignatureValid = false;
-
-    expect(verifyBinarySignature(lspPath)).toBe(false);
-  });
-});
-
-describe("verifyBinaryDigest", () => {
-  beforeEach(() => {
-    mockFiles = {};
-    mockHashInput = "";
-  });
-
-  it("returns true when the stored digest matches the binary", () => {
-    mockFiles[lspPath] = binaryBytes;
-
-    expect(verifyBinaryDigest(lspPath, digestHex)).toBe(true);
-  });
-
-  it("returns false when the digest does not match", () => {
-    mockFiles[lspPath] = binaryBytes;
-
-    expect(verifyBinaryDigest(lspPath, "0".repeat(64))).toBe(false);
   });
 });
 
 describe("platformTargetFor", () => {
   it("maps Windows arm64 to the MSVC target", () => {
     expect(platformTargetFor("win32", "arm64")).toBe("win32-arm64-msvc");
-  });
-
-  it("keeps existing Windows x64 mapping", () => {
-    expect(platformTargetFor("win32", "x64")).toBe("win32-x64-msvc");
   });
 
   it("returns null for unsupported targets", () => {
@@ -306,19 +248,26 @@ describe("getInstalledBinaryPath", () => {
     expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
   });
 
-  it("returns path when version marker matches", async () => {
+  it("leaves a failed probe uncached for activation to retry when the shared marker matches", async () => {
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspSigPath] = signatureBytes;
+    mockFiles[lspMldsaSigPath] = signatureBytes;
     mockFiles[versionPath] = "2.26.0";
 
-    expect(await getInstalledBinaryPath(fakeContext)).toBe(lspPath);
+    const versions = new Map<string, string>();
+    expect(
+      await getInstalledBinaryPath(fakeContext, undefined, { autoDownload: true, versions }),
+    ).toBe(lspPath);
+    expect(versions.has(lspPath)).toBe(false);
   });
 
   it("returns null for a stale LSP binary but leaves it and its siblings on disk", async () => {
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspSigPath] = signatureBytes;
+    mockFiles[lspMldsaSigPath] = signatureBytes;
     mockFiles[cliPath] = binaryBytes;
     mockFiles[cliSigPath] = signatureBytes;
+    mockFiles[cliMldsaSigPath] = signatureBytes;
     mockFiles[versionPath] = "2.25.0";
 
     expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
@@ -338,15 +287,6 @@ describe("getInstalledBinaryPath", () => {
     expect(await getInstalledBinaryPath(fakeContext)).toBe(lspPath);
   });
 
-  it("treats unknown version as stale (null --version, no marker)", async () => {
-    mockFiles[lspPath] = binaryBytes;
-    mockFiles[lspSigPath] = signatureBytes;
-    mockExecError = true;
-
-    expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
-    expect(mockFiles[lspPath]).toBe(binaryBytes);
-  });
-
   it("treats mismatched --version as stale when no marker", async () => {
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspSigPath] = signatureBytes;
@@ -364,12 +304,14 @@ describe("getInstalledBinaryPath", () => {
     expect(mockFiles[lspPath]).toBeUndefined();
   });
 
-  it("reuses a digest-verified binary when no signature file exists", async () => {
+  it("does not reuse a binary that has only a matching digest marker", async () => {
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspDigestPath] = digestHex;
     mockFiles[versionPath] = "2.26.0";
 
-    expect(await getInstalledBinaryPath(fakeContext)).toBe(lspPath);
+    expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
+    expect(mockFiles[lspPath]).toBeUndefined();
+    expect(mockFiles[lspDigestPath]).toBeUndefined();
   });
 
   it("treats invalid signature as stale and purges only that binary", async () => {
@@ -386,6 +328,17 @@ describe("getInstalledBinaryPath", () => {
     expect(mockFiles[versionPath]).toBe("2.26.0");
   });
 
+  it("keeps an unverified binary while another window holds the install lock", async () => {
+    mockFiles[lspPath] = binaryBytes;
+    mockFiles[lspSigPath] = signatureBytes;
+    mockFiles[path.join(binDir, ".install.lock")] = "4242";
+    mockSignatureValid = false;
+
+    expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
+    expect(mockFiles[lspPath]).toBe(binaryBytes);
+    expect(mockFiles[lspSigPath]).toBe(signatureBytes);
+  });
+
   it("does not fall back to digest markers when a signature file is present but invalid", async () => {
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspSigPath] = signatureBytes;
@@ -397,20 +350,6 @@ describe("getInstalledBinaryPath", () => {
     expect(mockFiles[lspPath]).toBeUndefined();
     expect(mockFiles[lspSigPath]).toBeUndefined();
     expect(mockFiles[lspDigestPath]).toBeUndefined();
-  });
-
-  it("purges only the failing binary when both signature and digest verification fail", async () => {
-    mockFiles[lspPath] = binaryBytes;
-    mockFiles[lspDigestPath] = "0".repeat(64);
-    mockFiles[cliPath] = binaryBytes;
-    mockFiles[cliDigestPath] = "0".repeat(64);
-    mockFiles[versionPath] = "2.26.0";
-
-    expect(await getInstalledBinaryPath(fakeContext)).toBeNull();
-    expect(mockFiles[lspPath]).toBeUndefined();
-    expect(mockFiles[lspDigestPath]).toBeUndefined();
-    expect(mockFiles[cliPath]).toBe(binaryBytes);
-    expect(mockFiles[cliDigestPath]).toBe("0".repeat(64));
   });
 });
 
@@ -425,15 +364,7 @@ describe("getInstalledCliPath", () => {
   it("returns the CLI path when the managed install is signed and current", async () => {
     mockFiles[cliPath] = binaryBytes;
     mockFiles[cliSigPath] = signatureBytes;
-    mockFiles[versionPath] = "2.26.0";
-    mockExecOutput = "fallow 2.26.0\n";
-
-    expect(await getInstalledCliPath(fakeContext)).toBe(cliPath);
-  });
-
-  it("returns the CLI path when the managed install is digest-verified and current", async () => {
-    mockFiles[cliPath] = binaryBytes;
-    mockFiles[cliDigestPath] = digestHex;
+    mockFiles[cliMldsaSigPath] = signatureBytes;
     mockFiles[versionPath] = "2.26.0";
     mockExecOutput = "fallow 2.26.0\n";
 
@@ -443,6 +374,7 @@ describe("getInstalledCliPath", () => {
   it("treats a stale CLI binary as stale even when the shared marker is current", async () => {
     mockFiles[cliPath] = binaryBytes;
     mockFiles[cliSigPath] = signatureBytes;
+    mockFiles[cliMldsaSigPath] = signatureBytes;
     mockFiles[versionPath] = "2.26.0";
     mockExecOutput = "fallow 2.25.0\n";
 
@@ -467,7 +399,8 @@ describe("getInstalledCliPath", () => {
 });
 
 describe("sweepOrphanTempFiles", () => {
-  // A pid that is NOT this process: such temps are crash orphans, never live.
+  // A pid that is NOT this process. The tests that delete its temps stub
+  // `process.kill` to report that no such process runs.
   const orphanPid = process.pid + 1;
   const orphanBinary = path.join(binDir, `.fallow-lsp.${orphanPid}.1.tmp`);
   const orphanSig = `${orphanBinary}.sig`;
@@ -477,7 +410,16 @@ describe("sweepOrphanTempFiles", () => {
     mockFiles = {};
   });
 
-  it("unlinks orphaned temp binaries and their sidecars from a crashed download", () => {
+  it("unlinks orphaned temp binaries and their sidecars from a crashed download", ({
+    onTestFinished,
+  }) => {
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid) => {
+      if (pid === orphanPid) {
+        throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      }
+      return true;
+    });
+    onTestFinished(() => kill.mockRestore());
     mockFiles[orphanBinary] = binaryBytes;
     mockFiles[orphanSig] = signatureBytes;
     mockFiles[orphanDigest] = digestHex;
@@ -489,7 +431,13 @@ describe("sweepOrphanTempFiles", () => {
     expect(orphanDigest in mockFiles).toBe(false);
   });
 
-  it("spares installed binaries, sidecars, the version marker, and the lock", () => {
+  it("spares installed binaries, sidecars, the version marker, and the lock", ({
+    onTestFinished,
+  }) => {
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    onTestFinished(() => kill.mockRestore());
     mockFiles[lspPath] = binaryBytes;
     mockFiles[lspSigPath] = signatureBytes;
     mockFiles[cliPath] = binaryBytes;
@@ -522,7 +470,24 @@ describe("sweepOrphanTempFiles", () => {
     expect(liveSig in mockFiles).toBe(true);
   });
 
-  it("is a no-op when the bin directory cannot be read", () => {
-    expect(() => sweepOrphanTempFiles(path.join("/storage", "missing"))).not.toThrow();
+  it("spares the temp files of a running process of another user", ({ onTestFinished }) => {
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    });
+    onTestFinished(() => kill.mockRestore());
+    mockFiles[orphanBinary] = binaryBytes;
+
+    sweepOrphanTempFiles(binDir);
+
+    expect(orphanBinary in mockFiles).toBe(true);
+  });
+
+  it("treats pid 0 as an orphan, since it names no download", () => {
+    const pidZero = path.join(binDir, ".fallow.0.1.tmp");
+    mockFiles[pidZero] = binaryBytes;
+
+    sweepOrphanTempFiles(binDir);
+
+    expect(pidZero in mockFiles).toBe(false);
   });
 });

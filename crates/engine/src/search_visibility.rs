@@ -10,11 +10,11 @@
 use std::path::Path;
 
 use fallow_types::discover::FileId;
-use fallow_types::extract::{ExportName, ImportedName};
+use fallow_types::extract::{ExportName, source_local_name};
 use fallow_types::trace::{SearchGapReason, SearchVisibility};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::graph::{ExportNamespace, ModuleGraph, ReferenceKind, SymbolReference};
+use crate::graph::{ExportNamespace, ImportedNameRef, ModuleGraph, ReferenceKind, SymbolReference};
 
 /// The result of the literal-search check for one consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl<'g> SourceCache<'g> {
         if !self.forwarded.contains_key(&file_id) {
             let path = self
                 .graph
-                .modules
+                .modules()
                 .get(file_id.0 as usize)
                 .map(|module| module.path.clone());
             let names = match (path, self.get(file_id)) {
@@ -84,7 +84,7 @@ impl<'g> SourceCache<'g> {
         self.sources
             .entry(file_id)
             .or_insert_with(|| {
-                let module = graph.modules.get(file_id.0 as usize)?;
+                let module = graph.module(file_id)?;
                 let text = std::fs::read_to_string(&module.path).ok()?;
                 let offsets = fallow_types::extract::compute_line_offsets(&text);
                 Some(Source { text, offsets })
@@ -265,21 +265,23 @@ impl SearchTarget {
                 .iter()
                 .filter(|symbol| span.is_none_or(|span| symbol.import_span == span))
             {
-                match &symbol.imported_name {
-                    ImportedName::Named(imported) if names.contains(imported) => {
+                match symbol.imported_name {
+                    ImportedNameRef::Named(imported)
+                        if names.iter().any(|name| name == imported) =>
+                    {
                         return Some(Binding::Named {
                             imported,
-                            local: &symbol.local_name,
+                            local: source_local_name(symbol.local_name),
                         });
                     }
-                    ImportedName::Default if names.iter().any(|name| name == "default") => {
+                    ImportedNameRef::Default if names.iter().any(|name| name == "default") => {
                         return Some(Binding::Default {
-                            local: &symbol.local_name,
+                            local: source_local_name(symbol.local_name),
                         });
                     }
-                    ImportedName::Namespace => {
-                        namespace_binding.get_or_insert(Binding::Namespace {
-                            local: &symbol.local_name,
+                    ImportedNameRef::Namespace => {
+                        namespace_binding.get_or_insert_with(|| Binding::Namespace {
+                            local: source_local_name(symbol.local_name),
                         });
                     }
                     _ => {}
@@ -294,12 +296,13 @@ impl SearchTarget {
         graph: &'g ModuleGraph,
         reference: &SymbolReference,
     ) -> Option<Binding<'g>> {
-        let module = graph.modules.get(reference.from_file.0 as usize)?;
+        let module = graph.module(reference.from_file)?;
         let forwards = |re_export: &&crate::graph::ReExportEdge| {
             self.exposures
                 .get(&re_export.source_file)
                 .is_some_and(|names| {
-                    re_export.imported_name == "*" || names.contains(&re_export.imported_name)
+                    let imported = re_export.imported_name(graph);
+                    re_export.imports_star() || names.iter().any(|name| name == imported)
                 })
         };
         module
@@ -567,7 +570,7 @@ fn default_export_term(
     file_id: FileId,
 ) -> Option<String> {
     let export = graph
-        .modules
+        .modules()
         .get(file_id.0 as usize)?
         .exports
         .iter()
@@ -586,7 +589,7 @@ const fn is_word_byte(byte: u8) -> bool {
 /// it. Matches in comments and strings count, because a text search finds
 /// them too.
 #[must_use]
-pub fn contains_whole_word(source: &str, word: &str) -> bool {
+fn contains_whole_word(source: &str, word: &str) -> bool {
     if word.is_empty() {
         return false;
     }
@@ -623,7 +626,7 @@ fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 /// `export default Name;` and the `Name as default` export specifier.
 /// Returns `None` for an anonymous declaration or an expression.
 #[must_use]
-pub fn default_declaration_name(source: &str, start: usize) -> Option<&str> {
+fn default_declaration_name(source: &str, start: usize) -> Option<&str> {
     let text = source.get(start..)?.trim_start();
     let Some(after_export) = strip_keyword(text, "export") else {
         let name = identifier_prefix(text);
@@ -659,7 +662,7 @@ pub fn default_declaration_name(source: &str, start: usize) -> Option<&str> {
 
 /// The top-level statement that declares one export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExportDeclaration {
+pub(crate) struct ExportDeclaration {
     /// 1-based first and last line of the statement.
     pub lines: (u32, u32),
     /// True when the export is a variable whose initializer is a literal, or
@@ -671,16 +674,10 @@ pub struct ExportDeclaration {
     pub is_re_export: bool,
 }
 
-/// The 1-based line range of the top-level statement that declares each
-/// export of a source file, keyed by the byte offset of the export span.
-///
-/// An `export { name }` specifier maps to the statement that declares `name`
-/// in the same file. For a Vue or Svelte SFC, an Astro component or an MDX
-/// document, only the script sections are parsed, and the statement offsets
-/// map back to the file. A file that does not parse maps to nothing, and the
-/// caller falls back to the export line.
-#[must_use]
-pub fn declaration_line_ranges(
+/// The 1-based line range of the declaring statement of each export, keyed
+/// by the byte offset of the export span.
+#[cfg(test)]
+fn declaration_line_ranges(
     path: &Path,
     source: &str,
     export_starts: &[u32],
@@ -691,12 +688,17 @@ pub fn declaration_line_ranges(
         .collect()
 }
 
-/// The declaring statement of each export of a source file, keyed by the
-/// byte offset of the export span. One parse gives the line range and the
-/// literal-initializer flag. See [`declaration_line_ranges`] for the mapping
-/// rules.
+/// The declaring top-level statement of each export of a source file, keyed
+/// by the byte offset of the export span. One parse gives the 1-based line
+/// range and the literal-initializer flag.
+///
+/// An `export { name }` specifier maps to the statement that declares `name`
+/// in the same file. For a Vue or Svelte SFC, an Astro component or an MDX
+/// document, only the script sections are parsed, and the statement offsets
+/// map back to the file. A file that does not parse maps to nothing, and the
+/// caller falls back to the export line.
 #[must_use]
-pub fn export_declarations(
+pub(crate) fn export_declarations(
     path: &Path,
     source: &str,
     export_starts: &[u32],
@@ -711,8 +713,7 @@ pub fn export_declarations(
             })
             .collect(),
         None => oxc_span::SourceType::from_path(path)
-            .map(|source_type| top_level_statements(source, source_type))
-            .unwrap_or_default(),
+            .map_or_default(|source_type| top_level_statements(source, source_type)),
     };
     let offsets = fallow_types::extract::compute_line_offsets(source);
     let line = |offset: u32| fallow_types::extract::byte_offset_to_line_col(&offsets, offset).0;
@@ -726,8 +727,7 @@ pub fn export_declarations(
         };
         let local = source
             .get(start as usize..)
-            .map(identifier_prefix)
-            .unwrap_or_default();
+            .map_or_default(identifier_prefix);
         let statement = if containing.is_specifier_list {
             statements
                 .iter()
@@ -809,8 +809,8 @@ fn top_level_statement(statement: &oxc_ast::ast::Statement<'_>) -> TopLevelState
     TopLevelStatement {
         start: span.start,
         end: span.end,
-        declared: declaration.map(declared_names).unwrap_or_default(),
-        literal_names: declaration.map(literal_names).unwrap_or_default(),
+        declared: declaration.map_or_default(declared_names),
+        literal_names: declaration.map_or_default(literal_names),
         is_specifier_list: matches!(statement, Statement::ExportNamedDeclaration(_)),
         is_re_export: matches!(
             statement,
@@ -874,11 +874,11 @@ fn is_literal_value(expression: &oxc_ast::ast::Expression<'_>, depth: usize) -> 
         Expression::ObjectExpression(object) => {
             object.properties.iter().all(|property| match property {
                 ObjectPropertyKind::ObjectProperty(property) => {
-                    !property.computed
-                        && !property.method
-                        && is_literal_value(&property.value, depth + 1)
+                    !property.key.is_computed() && is_literal_value(&property.value, depth + 1)
                 }
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => {
+                    false
+                }
             })
         }
         _ => false,

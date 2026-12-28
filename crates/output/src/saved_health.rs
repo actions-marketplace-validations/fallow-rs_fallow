@@ -19,6 +19,8 @@ struct SavedHealthReport {
     #[serde(default)]
     findings: Vec<SavedHealthFinding>,
     #[serde(default)]
+    threshold_findings: Vec<crate::InvalidThresholdOverrideFinding>,
+    #[serde(default)]
     summary: SavedHealthSummary,
     #[serde(default)]
     coverage_gaps: Option<SavedCoverageGaps>,
@@ -48,6 +50,10 @@ struct SavedHealthFinding {
     crap: Option<f64>,
     #[serde(default)]
     coverage_pct: Option<f64>,
+    /// Provenance of the coverage behind `crap`. The SARIF and CodeClimate
+    /// messages mark a score from estimated coverage.
+    #[serde(default)]
+    coverage_source: Option<crate::CoverageSource>,
     #[serde(default)]
     introduced: Option<bool>,
     /// Audit class and grown metrics, so a `report --from` re-render keeps
@@ -56,6 +62,8 @@ struct SavedHealthFinding {
     attribution: Option<crate::AuditFindingAttribution>,
     #[serde(default)]
     worsened_metrics: Vec<crate::WorsenedMetric>,
+    #[serde(flatten, default)]
+    audit_budget: Option<crate::AuditBudget>,
     #[serde(default)]
     gate_exemption: Option<crate::AuditGateExemption>,
     /// Carried through so a `report --from` re-render describes the finding
@@ -65,6 +73,8 @@ struct SavedHealthFinding {
     effective_thresholds: Option<crate::HealthEffectiveThresholds>,
     #[serde(default)]
     threshold_source: Option<crate::ThresholdSource>,
+    #[serde(default)]
+    max_file_lines: Option<u32>,
     /// Absent in envelopes from an older fallow. An unknown value reads as
     /// absent, so the renderers keep the band-based level.
     #[serde(
@@ -88,6 +98,8 @@ struct SavedHealthSummary {
     max_crap_threshold: f64,
     #[serde(default = "default_max_unit_size")]
     max_unit_size_threshold: u32,
+    #[serde(default)]
+    max_file_lines_threshold: Option<u32>,
 }
 
 const fn default_max_cyclomatic() -> u16 {
@@ -177,6 +189,8 @@ struct SavedCoverageGapSummary {
     untested_files: usize,
     #[serde(default)]
     untested_exports: usize,
+    #[serde(default)]
+    mocked_seams: usize,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +226,9 @@ struct SavedStylingFinding {
     line: u32,
     value: String,
     effective_severity: StylingFindingSeverity,
+    /// Audit flag that the audit JSON writes. Absent outside an audit.
+    #[serde(default)]
+    introduced: Option<bool>,
 }
 
 /// Rehydrate the finding-bearing portion of a saved health JSON section.
@@ -222,7 +239,7 @@ struct SavedStylingFinding {
 /// the generic compatibility renderer instead of emitting partial native data.
 #[must_use]
 pub fn health_report_from_saved_value(envelope: &serde_json::Value) -> Option<HealthReport> {
-    let saved = serde_json::from_value::<SavedHealthReport>(envelope.clone()).ok()?;
+    let saved = SavedHealthReport::deserialize(envelope).ok()?;
     Some(saved.into())
 }
 
@@ -230,6 +247,7 @@ impl From<SavedHealthReport> for HealthReport {
     fn from(saved: SavedHealthReport) -> Self {
         Self {
             findings: saved.findings.into_iter().map(Into::into).collect(),
+            threshold_findings: saved.threshold_findings,
             summary: saved.summary.into(),
             coverage_gaps: saved.coverage_gaps.map(Into::into),
             runtime_coverage: saved.runtime_coverage.map(Into::into),
@@ -265,18 +283,29 @@ impl From<SavedHealthFinding> for HealthFinding {
                 mutation: None,
                 coverage_pct: saved.coverage_pct,
                 coverage_tier: None,
-                coverage_source: None,
+                coverage_source: saved.coverage_source,
                 inherited_from: None,
                 component_rollup: None,
                 contributions: Vec::new(),
                 effective_thresholds: saved.effective_thresholds,
                 threshold_source: saved.threshold_source,
+                override_comment_line: None,
+                max_file_lines: saved.max_file_lines,
             },
             Vec::new(),
             saved.introduced,
         );
-        finding.attribution = saved.attribution;
+        finding.attribution = saved.attribution.or_else(|| {
+            saved.introduced.map(|introduced| {
+                if introduced {
+                    crate::AuditFindingAttribution::Introduced
+                } else {
+                    crate::AuditFindingAttribution::Inherited
+                }
+            })
+        });
         finding.worsened_metrics = saved.worsened_metrics;
+        finding.audit_budget = saved.audit_budget;
         finding.gate_exemption = saved.gate_exemption;
         finding
     }
@@ -289,6 +318,7 @@ impl From<SavedHealthSummary> for HealthSummary {
             max_cognitive_threshold: saved.max_cognitive_threshold,
             max_crap_threshold: saved.max_crap_threshold,
             max_unit_size_threshold: saved.max_unit_size_threshold,
+            max_file_lines_threshold: saved.max_file_lines_threshold,
             ..Self::default()
         }
     }
@@ -306,6 +336,7 @@ impl From<SavedRuntimeCoverage> for RuntimeCoverageReport {
 impl From<SavedRuntimeCoverageFinding> for RuntimeCoverageFinding {
     fn from(saved: SavedRuntimeCoverageFinding) -> Self {
         Self {
+            cloud_context: None,
             id: saved.id,
             stable_id: saved.stable_id,
             source_hash: saved.source_hash,
@@ -365,6 +396,7 @@ impl From<SavedCoverageGaps> for CoverageGaps {
             summary: saved.summary.into(),
             files: saved.files.into_iter().map(Into::into).collect(),
             exports: saved.exports.into_iter().map(Into::into).collect(),
+            mocked_seams: Vec::new(),
         }
     }
 }
@@ -377,6 +409,7 @@ impl From<SavedCoverageGapSummary> for CoverageGapSummary {
             file_coverage_pct: saved.file_coverage_pct,
             untested_files: saved.untested_files,
             untested_exports: saved.untested_exports,
+            mocked_seams: saved.mocked_seams,
         }
     }
 }
@@ -384,6 +417,7 @@ impl From<SavedCoverageGapSummary> for CoverageGapSummary {
 impl From<SavedUntestedFile> for UntestedFileFinding {
     fn from(saved: SavedUntestedFile) -> Self {
         Self {
+            effective_severity: None,
             file: UntestedFile {
                 path: saved.path,
                 value_export_count: saved.value_export_count,
@@ -396,6 +430,7 @@ impl From<SavedUntestedFile> for UntestedFileFinding {
 impl From<SavedUntestedExport> for UntestedExportFinding {
     fn from(saved: SavedUntestedExport) -> Self {
         Self {
+            effective_severity: None,
             export: UntestedExport {
                 path: saved.path,
                 export_name: saved.export_name,
@@ -438,6 +473,12 @@ impl From<SavedStylingFinding> for StylingFinding {
             nearest_token: None,
             fix_hint: None,
             actions: Vec::new(),
+            internal: crate::StylingFindingInternal {
+                rule_selector: None,
+                group_paths: Vec::new(),
+                use_paths: Vec::new(),
+                introduced: saved.introduced,
+            },
         }
     }
 }
@@ -499,5 +540,18 @@ mod tests {
             thresholds.max_unit_size,
             crate::health_scores::DEFAULT_MAX_UNIT_SIZE
         );
+    }
+
+    /// A `report --from` re-render marks an estimated CRAP score in SARIF and
+    /// CodeClimate the same way as a direct render.
+    #[test]
+    fn saved_findings_keep_their_coverage_source() {
+        let report =
+            health_report_from_saved_value(&envelope(r#", "coverage_source": "estimated""#))
+                .expect("saved envelope rehydrates");
+        assert!(report.findings[0].crap_is_estimated());
+
+        let old = health_report_from_saved_value(&envelope("")).expect("saved envelope rehydrates");
+        assert!(!old.findings[0].crap_is_estimated());
     }
 }

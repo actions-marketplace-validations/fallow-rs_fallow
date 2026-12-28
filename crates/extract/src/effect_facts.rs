@@ -17,18 +17,18 @@ use std::borrow::Cow;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
-    Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind, Program,
-    PropertyKey, Statement,
+    Declaration, ExportDefaultDeclarationKind, Expression, Program, PropertyKey, Statement,
 };
 use oxc_semantic::{AstNodes, NodeId, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_types::extract::{
-    EffectCaughtTag, EffectFacts, EffectLayer, EffectTaggedError, ExportInfo, ExportName,
-    ImportInfo, ImportedName,
+    EffectCaughtTag, EffectDerivedSchema, EffectFacts, EffectLayer, EffectTaggedError, ExportInfo,
+    ExportName, ImportInfo, ImportedName,
 };
 
+use crate::effect_schema::{SchemaShape, SchemaShapes};
 use crate::js_text::JsText;
 
 /// `Layer` functions that return an `Effect` or a runtime, not a layer.
@@ -60,7 +60,7 @@ const TAG_DECLARING_CONSTRUCTORS: &[&str] = &[
 /// Return true when the specifier names the Effect core package or an
 /// `@effect/*` package.
 #[must_use]
-pub fn is_effect_specifier(source: &str) -> bool {
+fn is_effect_specifier(source: &str) -> bool {
     source == "effect" || source.starts_with("effect/") || source.starts_with("@effect/")
 }
 
@@ -123,18 +123,34 @@ struct Collector<'s, 'a> {
     root_keys: FxHashSet<String>,
     caught_tags: Vec<EffectCaughtTag>,
     literal_tags: FxHashSet<String>,
+    schema: SchemaShapes<'s, 'a>,
+    /// `(local binding, export name)` for each export that names a binding.
+    export_bindings: Vec<(String, String)>,
+    /// The shape of a default export without a binding:
+    /// `export default Schema.Struct(...)`,
+    /// `export default class extends Schema.Class(...)` or
+    /// `export default Imported.pipe(...)`.
+    anonymous_default_schema: Option<SchemaShape>,
 }
 
 impl<'s, 'a> Collector<'s, 'a> {
     fn new(semantic: &'s Semantic<'a>, imports: &'s [ImportInfo], exports: &[ExportInfo]) -> Self {
         let mut exported_locals = FxHashSet::default();
         let mut default_locals = FxHashSet::default();
+        let mut export_bindings = Vec::new();
         for export in exports {
-            if let (ExportName::Default, Some(local)) = (&export.name, &export.local_name) {
-                default_locals.insert(local.clone());
+            let local = export.local_name().or(match &export.name {
+                ExportName::Named(name) => Some(name.as_str()),
+                ExportName::Default => None,
+            });
+            if let Some(local) = local {
+                export_bindings.push((local.to_string(), export.name.to_string()));
             }
-            if let Some(local) = &export.local_name {
-                exported_locals.insert(local.clone());
+            if let (ExportName::Default, Some(local)) = (&export.name, export.local_name()) {
+                default_locals.insert(local.to_owned());
+            }
+            if let Some(local) = export.local_name() {
+                exported_locals.insert(local.to_owned());
             } else if let ExportName::Named(name) = &export.name {
                 exported_locals.insert(name.clone());
             }
@@ -147,7 +163,7 @@ impl<'s, 'a> Collector<'s, 'a> {
                 continue;
             };
             import_symbols.insert(symbol, index);
-            let is_layer_namespace = match &import.imported_name {
+            let is_layer_namespace = match import.imported_name() {
                 ImportedName::Named(name) => name == "Layer" && is_effect_specifier(&import.source),
                 ImportedName::Namespace => import.source == "effect/Layer",
                 ImportedName::Default | ImportedName::SideEffect => false,
@@ -169,6 +185,9 @@ impl<'s, 'a> Collector<'s, 'a> {
             root_keys: FxHashSet::default(),
             caught_tags: Vec::new(),
             literal_tags: FxHashSet::default(),
+            schema: SchemaShapes::new(semantic, imports),
+            export_bindings,
+            anonymous_default_schema: None,
         }
     }
 
@@ -177,6 +196,36 @@ impl<'s, 'a> Collector<'s, 'a> {
         layer_root_keys.sort_unstable();
         let mut literal_tags: Vec<String> = self.literal_tags.into_iter().collect();
         literal_tags.sort_unstable();
+        let mut schema_exports: Vec<String> = Vec::new();
+        let mut derived_schema_exports: Vec<EffectDerivedSchema> = Vec::new();
+        let mut schema_factory_exports: Vec<String> = Vec::new();
+        let mut record = |exported: String, shape: SchemaShape| match shape {
+            SchemaShape::Known => schema_exports.push(exported),
+            SchemaShape::Derived {
+                import_local,
+                through_call,
+                member,
+            } => derived_schema_exports.push(EffectDerivedSchema {
+                export_name: exported,
+                import_local,
+                through_call,
+                member,
+            }),
+        };
+        for (local, exported) in self.export_bindings {
+            if let Some(shape) = self.schema.name_shape(&local) {
+                record(exported, shape.clone());
+            } else if self.schema.is_schema_helper(&local) {
+                schema_factory_exports.push(exported);
+            }
+        }
+        if let Some(shape) = self.anonymous_default_schema {
+            record("default".to_string(), shape);
+        }
+        schema_exports.sort_unstable();
+        schema_exports.dedup();
+        schema_factory_exports.sort_unstable();
+        schema_factory_exports.dedup();
         let facts = EffectFacts {
             tagged_errors: self.errors.into_iter().map(|error| error.error).collect(),
             caught_tags: self.caught_tags,
@@ -197,12 +246,18 @@ impl<'s, 'a> Collector<'s, 'a> {
                 })
                 .collect(),
             layer_root_keys,
+            schema_exports,
+            derived_schema_exports,
+            schema_factory_exports,
         };
         let empty = facts.tagged_errors.is_empty()
             && facts.caught_tags.is_empty()
             && facts.literal_tags.is_empty()
             && facts.layers.is_empty()
-            && facts.layer_root_keys.is_empty();
+            && facts.layer_root_keys.is_empty()
+            && facts.schema_exports.is_empty()
+            && facts.derived_schema_exports.is_empty()
+            && facts.schema_factory_exports.is_empty();
         (!empty).then(|| Box::new(facts))
     }
 
@@ -270,10 +325,18 @@ impl<'s, 'a> Collector<'s, 'a> {
                 // public value) but is never a tagged error candidate: an
                 // importer binds it under any local name.
                 if let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration {
+                    let shape = self.schema.class_shape(class);
                     if let Some(id) = &class.id {
                         self.default_locals.insert(id.name.to_string());
+                        if let Some(shape) = shape {
+                            self.schema.record(id.symbol_id(), &id.name, shape);
+                        }
+                    } else {
+                        self.anonymous_default_schema = shape;
                     }
                     self.record_class_layers(class, true, known);
+                } else if let Some(expression) = export.declaration.as_expression() {
+                    self.anonymous_default_schema = self.schema.expression_shape(expression);
                 }
             }
             _ => {}
@@ -287,11 +350,18 @@ impl<'s, 'a> Collector<'s, 'a> {
         known: &FxHashSet<String>,
     ) {
         for declarator in &declaration.declarations {
-            let (BindingPattern::BindingIdentifier(id), Some(init)) =
-                (&declarator.id, &declarator.init)
-            else {
+            let Some(init) = &declarator.init else {
                 continue;
             };
+            let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+                for (symbol, name, shape) in self.schema.pattern_shapes(&declarator.id, init) {
+                    self.schema.record(symbol, &name, shape);
+                }
+                continue;
+            };
+            if let Some(shape) = self.schema.expression_shape(init) {
+                self.schema.record(id.symbol_id(), &id.name, shape);
+            }
             if !self.is_layer_expression(init, known) {
                 continue;
             }
@@ -315,6 +385,9 @@ impl<'s, 'a> Collector<'s, 'a> {
         let Some(id) = &class.id else {
             return;
         };
+        if let Some(shape) = self.schema.class_shape(class) {
+            self.schema.record(id.symbol_id(), &id.name, shape);
+        }
         let Some(tag) = class
             .heritage
             .as_ref()
@@ -648,17 +721,17 @@ impl<'s, 'a> Collector<'s, 'a> {
                 continue;
             };
             for property in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = property else {
+                let Some(key) = property.key() else {
                     continue;
                 };
-                if property.computed {
+                if key.is_computed() {
                     continue;
                 }
-                if let Some(tag) = property_key_name(&property.key) {
-                    let quoted = matches!(property.key, PropertyKey::StringLiteral(_));
+                if let Some(tag) = property_key_name(key) {
+                    let quoted = matches!(key, PropertyKey::StaticStringLiteral(_));
                     self.caught_tags.push(EffectCaughtTag {
                         tag: tag.to_string(),
-                        span_start: property.key.span().start + u32::from(quoted),
+                        span_start: key.span().start + u32::from(quoted),
                     });
                 }
             }
@@ -725,7 +798,9 @@ fn unwrap_type_wrappers<'e, 'a>(expression: &'e Expression<'a>) -> &'e Expressio
 fn property_key_name<'k>(key: &'k PropertyKey<'_>) -> Option<Cow<'k, str>> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().into()),
-        PropertyKey::StringLiteral(literal) => Some(literal.value.text()),
+        PropertyKey::StaticStringLiteral(literal) | PropertyKey::StringLiteral(literal) => {
+            Some(literal.value.text())
+        }
         _ => None,
     }
 }
@@ -761,12 +836,12 @@ fn member_path(nodes: &AstNodes<'_>, node_id: NodeId, identifier_span: Span) -> 
 /// a named import reads its imported name, and a local binding reads itself.
 /// One member step is kept for a static (`Foo.layer`).
 fn reference_key(import: Option<&ImportInfo>, local_name: &str, path: &[String]) -> Option<String> {
-    let (base, rest) = match import.map(|import| &import.imported_name) {
+    let (base, rest) = match import.map(|import| import.imported_name()) {
         Some(ImportedName::Namespace) => {
             let (first, rest) = path.split_first()?;
             (first.as_str(), rest)
         }
-        Some(ImportedName::Named(imported)) => (imported.as_str(), path),
+        Some(ImportedName::Named(imported)) => (imported, path),
         Some(ImportedName::Default | ImportedName::SideEffect) => return None,
         None => (local_name, path),
     };

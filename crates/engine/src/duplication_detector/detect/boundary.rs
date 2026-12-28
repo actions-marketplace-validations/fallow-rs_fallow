@@ -1,23 +1,19 @@
+use super::ExactKind;
 use super::FileData;
-use crate::duplicates::tokenize::TokenKind;
 
 pub(super) fn build_boundary_prefixes(files: &[FileData]) -> Vec<Option<Vec<u32>>> {
     files
         .iter()
         .map(|file| {
-            if !file
-                .hashed_tokens
-                .iter()
-                .any(|token| hashed_token_is_boundary(file, token.original_index))
-            {
+            if !(0..file.token_count()).any(|index| hashed_token_is_boundary(file, index)) {
                 return None;
             }
 
-            let mut prefix = Vec::with_capacity(file.hashed_tokens.len() + 1);
+            let mut prefix = Vec::with_capacity(file.token_count() + 1);
             let mut count = 0_u32;
             prefix.push(count);
-            for token in &file.hashed_tokens {
-                if hashed_token_is_boundary(file, token.original_index) {
+            for index in 0..file.token_count() {
+                if hashed_token_is_boundary(file, index) {
                     count += 1;
                 }
                 prefix.push(count);
@@ -27,11 +23,26 @@ pub(super) fn build_boundary_prefixes(files: &[FileData]) -> Vec<Option<Vec<u32>
         .collect()
 }
 
-fn hashed_token_is_boundary(file: &FileData, original_index: usize) -> bool {
-    file.file_tokens
-        .tokens
-        .get(original_index)
-        .is_some_and(|source| matches!(source.kind, TokenKind::Boundary(_)))
+/// Section separators need distinct symbols so that the suffix array
+/// finds maximal repeats within each section of a component file.
+pub(super) fn positions(files: &[FileData]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut start = 0;
+    for file in files {
+        let len = file.token_count();
+        positions.extend(
+            (0..len)
+                .filter(|&i| hashed_token_is_boundary(file, i))
+                .map(|i| start + i),
+        );
+        start += len + 1;
+    }
+    positions
+}
+
+/// Whether the token of the hashed token at `index` is a section boundary.
+fn hashed_token_is_boundary(file: &FileData, index: usize) -> bool {
+    file.kind(index) == Some(ExactKind::Boundary)
 }
 
 pub(super) fn range_contains_boundary(

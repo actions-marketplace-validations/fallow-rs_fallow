@@ -22,6 +22,20 @@ fn arithmetic_operator_swaps_and_skips_string_concatenation() {
         ("x = \"a\" + b;", &[]),
         ("x = a + `t${b}`;", &[]),
         ("x = a ** b;", &[]),
+        ("x = \"a\" * b;", &[]),
+        ("x = a / `t`;", &[]),
+        ("x = a % \"2\";", &[]),
+        ("x *= 2;", &[("*=", "/=")]),
+        ("x /= 2;", &[("/=", "*=")]),
+        ("x %= 2;", &[("%=", "*=")]),
+        ("x <<= 2;", &[("<<=", ">>=")]),
+        ("x >>= 2;", &[(">>=", "<<=")]),
+        ("x &= 2;", &[("&=", "|=")]),
+        ("x |= 2;", &[("|=", "&=")]),
+        ("x *= \"a\";", &[]),
+        ("x >>>= 2;", &[]),
+        ("x ^= 2;", &[]),
+        ("x **= 2;", &[]),
     ];
     for (source, want) in cases {
         let result = run(source, JS);
@@ -52,10 +66,22 @@ fn relational_operator_uses_the_non_redundant_subset() {
             "x = a >= b;",
             &[(">=", ">"), (">=", "=="), ("a >= b", "true")],
         ),
-        ("x = a === b;", &[("===", "!=="), ("a === b", "false")]),
-        ("x = a !== b;", &[("!==", "==="), ("a !== b", "true")]),
-        ("x = a == b;", &[("==", "!="), ("a == b", "false")]),
-        ("x = a != b;", &[("!=", "=="), ("a != b", "true")]),
+        (
+            "x = a === b;",
+            &[("===", "!=="), ("a === b", "false"), ("a === b", "true")],
+        ),
+        (
+            "x = a !== b;",
+            &[("!==", "==="), ("a !== b", "true"), ("a !== b", "false")],
+        ),
+        (
+            "x = a == b;",
+            &[("==", "!="), ("a == b", "false"), ("a == b", "true")],
+        ),
+        (
+            "x = a != b;",
+            &[("!=", "=="), ("a != b", "true"), ("a != b", "false")],
+        ),
         ("x = a instanceof B;", &[]),
         ("x = k in o;", &[]),
     ];
@@ -409,18 +435,34 @@ fn logical_operator_swaps_and_keeps_precedence() {
 }
 
 #[test]
-fn negate_condition_covers_plain_tests_only() {
+fn negate_condition_covers_branch_and_loop_tests() {
     let both: &[(&str, &str)] = &[("x", "false"), ("x", "true")];
+    let logical: &[(&str, &str)] = &[("a && b", "false"), ("a && b", "true")];
     let cases: &[(&str, &[(&str, &str)])] = &[
         ("if (x) {}", both),
         ("while (x) {}", both),
         ("do {} while (x);", both),
         ("for (; x; ) {}", both),
         ("y = x ? 1 : 2;", both),
-        ("if (a < b) {}", &[]),
+        // The `false` mutant of `a < b` is the relational constant.
+        ("if (a < b) {}", &[("a < b", "true")]),
+        ("if ((a < b)) {}", &[("a < b", "true")]),
+        // Both constants of `a === b` are relational mutants.
         ("if (a === b) {}", &[]),
-        ("if (a && b) {}", &[]),
-        ("for (;;) { break; }", &[]),
+        ("if (a && b) {}", logical),
+        ("y = a && b ? 1 : 2;", logical),
+        // A loop test that is a comparison or a logical expression gets
+        // `false` only: `true` gives an endless loop.
+        ("while (a && b) {}", &[("a && b", "false")]),
+        ("do {} while (a || b);", &[("a || b", "false")]),
+        ("for (; a && b; ) {}", &[("a && b", "false")]),
+        ("while (a < b) {}", &[]),
+        ("for (;;) { break; }", &[("", "false")]),
+        ("for (let i = 0;; i++) { break; }", &[("", "false")]),
+        (
+            "for (let i = 0 /* ; */ ; ; i++) { break; }",
+            &[("", "false")],
+        ),
     ];
     for (source, want) in cases {
         let result = run(source, JS);
@@ -613,15 +655,23 @@ fn negate_condition_yields_to_boolean_literal_on_a_literal_test() {
 fn unary_operator_removes_not_and_negation() {
     let cases: &[(&str, &[(&str, &str)])] = &[
         ("x = !a;", &[("!", "")]),
-        ("x = -a;", &[("-", "")]),
+        ("x = -a;", &[("-", ""), ("-", "+")]),
         ("x = typeof a;", &[]),
-        ("x = +a;", &[]),
-        ("x = ~a;", &[]),
+        ("x = +a;", &[("+", "-")]),
+        ("x = ~a;", &[("~", "")]),
+        ("x = -1;", &[("-", "")]),
+        ("x = a+-b;", &[("-", ""), ("-", " +")]),
+        ("x = a - +b;", &[("+", "-")]),
+        ("x = -+a;", &[("+", " -"), ("-", ""), ("-", "+ ")]),
+        (
+            "~a.indexOf(b) || f();",
+            &[("~a.indexOf(b)", "void 0, (a.indexOf(b))")],
+        ),
         (
             "!function () {}();",
-            &[("!function () {}()", "void (function () {}())")],
+            &[("!function () {}()", "void 0, (function () {}())")],
         ),
-        ("-{}.x;", &[("-{}.x", "({}.x)")]),
+        ("-{}.x;", &[("-{}.x", "({}.x)"), ("-", "+")]),
     ];
     for (source, want) in cases {
         let result = run(source, JS);
@@ -643,7 +693,10 @@ fn unary_operator_keeps_export_default_and_arrow_bodies_valid() {
                 "(function () { return 1; }())",
             )],
         ),
-        ("export default -class {};", &[("-class {}", "(class {})")]),
+        (
+            "export default -class {};",
+            &[("-class {}", "(class {})"), ("-", "+")],
+        ),
         ("const g = () => !{}.x;", &[("!{}.x", "({}.x)")]),
         ("const h = () => !a;", &[("!a", "(a)")]),
     ];
@@ -664,6 +717,7 @@ fn relational_operator_keeps_the_grouping_of_a_nested_comparison() {
             "x = c == a < b;",
             &[
                 ("c == a < b", "false"),
+                ("c == a < b", "true"),
                 ("==", "!="),
                 ("a < b", "false"),
                 ("<", "<="),
@@ -707,6 +761,43 @@ fn unary_operator_mutates_a_double_negation_once() {
         .collect();
     assert_eq!(unary.len(), 1);
     assert_eq!(unary[0].span, (5, 6));
+}
+
+#[test]
+fn unary_operator_keeps_distinct_deletions() {
+    for (source, want) in [
+        ("~~x;", vec!["void 0, (~x);", "~x;"]),
+        ("y = ~!x;", vec!["y = !x;", "y = ~x;"]),
+        ("y = ~ ~x;", vec!["y =  ~x;", "y = ~ x;"]),
+        ("y = ~~x;", vec!["y = ~x;"]),
+        ("y = ~~~x;", vec!["y = ~~x;"]),
+    ] {
+        let result = run(source, JS);
+        let unary: Vec<_> = result
+            .mutants
+            .iter()
+            .filter(|m| m.operator == Operator::UnaryOperator)
+            .map(|m| common::apply(source, m))
+            .collect();
+        assert_eq!(unary, want, "{source}");
+    }
+}
+
+#[test]
+fn unary_deletions_follow_ranges_before_id_exclusions() {
+    let source = "y = ~~x;";
+    let mut options = fallow_mutation::MutationOptions {
+        operators: vec![Operator::UnaryOperator],
+        ..fallow_mutation::MutationOptions::default()
+    };
+    let all = common::run_with(source, JS, &options);
+    assert_eq!(all.mutants[0].span, (4, 5));
+    options.excluded.insert(all.mutants[0].id.clone());
+    assert!(common::run_with(source, JS, &options).mutants.is_empty());
+
+    options.ranges = Some(vec![(5, 6)]);
+    let inner = common::run_with(source, JS, &options);
+    assert_eq!(inner.mutants[0].span, (5, 6));
 }
 
 #[test]
@@ -773,7 +864,21 @@ fn return_value_returns_undefined_outside_constructors_and_generators() {
         ("function f() { return true; }", &[]),
         ("class A { constructor() { return a; } }", &[]),
         ("function* g() { return a; }", &[]),
-        ("const f = () => a;", &[]),
+        ("const f = () => a;", &[("a", "undefined")]),
+        ("const f = (x) => x + 1;", &[("x + 1", "undefined")]),
+        (
+            "const f = () => ({ a: 1 });",
+            &[("({ a: 1 })", "undefined")],
+        ),
+        ("export default () => a;", &[("a", "undefined")]),
+        ("const f = () => undefined;", &[]),
+        ("const f = () => void g();", &[]),
+        ("const f = () => true;", &[]),
+        ("const f = () => g();", &[("g()", "undefined")]),
+        (
+            "const f = async () => await g();",
+            &[("await g()", "undefined")],
+        ),
     ];
     for (source, want) in cases {
         let result = run(source, JS);
@@ -951,6 +1056,204 @@ fn removed_chain_link_omits_each_fluent_link_of_a_module_const() {
 }
 
 #[test]
+fn server_fn_calls_stay_static_and_schema_calls_can_mutate() {
+    let server = r#"export const echo = createServerFn({ method: "POST" }).validator(schema).handler(({ data }) => data);"#;
+    let source = format!(
+        r"
+        import {{ createServerFn }} from '@tanstack/react-start';
+        const schema = z.string().trim().min(1);
+        {server}
+        const result = echo().then(use);
+    "
+    );
+    let result = common::run_with(
+        &source,
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            ..Default::default()
+        },
+    );
+    assert!(result.code.contains(server));
+    assert!(
+        result
+            .mutants
+            .iter()
+            .any(|m| m.operator == Operator::CallExpression && m.original == "echo()")
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".trim()", ""), (".min(1)", ""), (".then(use)", "")])
+    );
+}
+
+#[test]
+fn server_fn_aliases_preserve_only_the_builder_chain() {
+    let result = run(
+        r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        import * as start from '@tanstack/react-start';
+        import { createServerFn as legacy } from '@tanstack/start';
+        const base = make().middleware([auth]);
+        export const save = base({ method: 'POST' }).validator(z.string().trim()).handler(saveData);
+        export const old = start.createServerFn().inputValidator(schema).handler(read);
+        const cacheType = 'static';
+        export const cached = legacy().type(cacheType).validator(schema).handler(read);
+        const other = api.createServerFn().validator(local).handler(localHandler);
+        ",
+        TS,
+    );
+    assert!(
+        result
+            .code
+            .contains("start.createServerFn().inputValidator(schema).handler(read)")
+    );
+    assert!(
+        result
+            .code
+            .contains("legacy().type(cacheType).validator(schema).handler(read)")
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[
+            (".trim()", ""),
+            (".validator(local)", ""),
+            (".handler(localHandler)", "")
+        ])
+    );
+}
+
+#[test]
+fn server_fn_method_and_handler_aliases_stay_static_and_finished_calls_mutate() {
+    let result = common::run_with(
+        r"
+        import { createServerFn } from '@tanstack/react-start';
+        const add = createServerFn().middleware;
+        export const built = add([]).handler(h);
+        const finish = createServerFn().handler;
+        export const direct = finish(h);
+        export const after = built().then(use);
+        ",
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".then(use)", "")])
+    );
+    assert!(
+        result
+            .mutants
+            .iter()
+            .any(|m| m.operator == Operator::CallExpression && m.original == "built()")
+    );
+    assert!(result.code.contains("add([]).handler(h)"));
+    assert!(result.code.contains("finish(h)"));
+}
+
+#[test]
+fn server_fn_imported_bindings_and_default_export_stay_static() {
+    use fallow_mutation::{ServerFnBinding, server_fn_exports};
+    use std::collections::BTreeMap;
+
+    let imported = BTreeMap::from([
+        (
+            ("./base".to_owned(), "base".to_owned()),
+            ServerFnBinding::Builder,
+        ),
+        (
+            ("./make".to_owned(), "make".to_owned()),
+            ServerFnBinding::Factory,
+        ),
+        (
+            ("./ns".to_owned(), "ns".to_owned()),
+            ServerFnBinding::Namespace(BTreeMap::from([(
+                "wrapped".to_owned(),
+                ServerFnBinding::Builder,
+            )])),
+        ),
+    ]);
+    let source = r"
+        import { base } from './base';
+        import { make } from './make';
+        import * as ns from './ns';
+        const { wrapped } = ns;
+        export const a = base({ method: 'POST' }).validator(z.string().trim()).handler(h);
+        export const b = make().handler(h);
+        export const c = wrapped().handler(h);
+        export default base().validator(schema).handler(h);
+        export const other = fake().handler(h);
+    ";
+    let result = common::run_with(
+        source,
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            server_fn_imports: imported.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".trim()", ""), (".handler(h)", "")])
+    );
+    assert!(
+        result
+            .code
+            .contains("export default base().validator(schema).handler(h);")
+    );
+
+    // A local binding with the same name as an imported binding, without a
+    // matching static import declaration, must not inherit Start protection.
+    let unimported = common::run_with(
+        r"
+        const base = createFakeFn();
+        export const other = base().handler(h);
+        ",
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink],
+            server_fn_imports: imported.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&unimported, Operator::RemovedChainLink),
+        expected(&[(".handler(h)", "")])
+    );
+
+    let Some(exported) = server_fn_exports(
+        r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { base } from './base';
+        export { createServerFn as reexportMake } from '@tanstack/react-start';
+        export const derived = base().middleware([]);
+        const local = createServerFn().middleware([]);
+        export { local as renamed };
+        export default derived;
+        export const finished = derived().handler(h);
+        ",
+        TS,
+        &imported,
+    ) else {
+        panic!("expected source to parse");
+    };
+    assert_eq!(
+        exported.bindings,
+        BTreeMap::from([
+            ("default".to_owned(), ServerFnBinding::Builder),
+            ("derived".to_owned(), ServerFnBinding::Builder),
+            ("reexportMake".to_owned(), ServerFnBinding::Factory),
+            ("renamed".to_owned(), ServerFnBinding::Builder),
+        ])
+    );
+    assert!(exported.declared_exports.contains("finished"));
+}
+
+#[test]
 fn removed_chain_link_gives_the_only_mutants_of_a_fluent_schema() {
     let result = run("export const q = z.number().int().positive();", TS);
     let operators: Vec<_> = result.mutants.iter().map(|m| m.operator).collect();
@@ -1117,7 +1420,14 @@ fn optional_chaining_skips_a_parenthesized_callee() {
 #[test]
 fn regex_literal_changes_one_pattern_token() {
     let cases: &[(&str, &[(&str, &str)])] = &[
-        ("x = /^a+$/;", &[("/^a+$/", "/a+$/"), ("/^a+$/", "/^a+/")]),
+        (
+            "x = /^a+$/;",
+            &[
+                ("/^a+$/", "/a+$/"),
+                ("/^a+$/", "/^a+/"),
+                ("/^a+$/", "/^a$/"),
+            ],
+        ),
         (
             "x = /[a-z]\\d/gi;",
             &[
@@ -1159,6 +1469,9 @@ fn operator_filter_keeps_only_allowed_operators() {
     let options = fallow_mutation::MutationOptions {
         operators: vec![Operator::BooleanLiteral],
         ranges: None,
+        record_exports: false,
+        observe: false,
+        ..fallow_mutation::MutationOptions::default()
     };
     let result = common::run_with("x = a + b; y = true;", JS, &options);
     let operators: Vec<_> = result.mutants.iter().map(|m| m.operator).collect();
@@ -1184,10 +1497,326 @@ fn operator_names_are_kebab_case() {
             "optional-chaining",
             "regex-literal",
             "removed-chain-link",
+            "block-statement",
+            "array-literal",
+            "object-literal",
+            "method-expression",
+            "switch-case",
+            "call-expression",
+            "throw-statement",
+            "regex-constructor",
+            "regex-assertion",
+            "nullish-fallback",
+            "reverted-change",
         ],
     );
     assert_eq!(
         Operator::from_name("return-value"),
         Some(Operator::ReturnValue)
     );
+}
+
+#[test]
+fn logical_operator_swaps_logical_assignments() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("x &&= y;", &[("&&=", "||=")]),
+        ("x ||= y;", &[("||=", "&&=")]),
+        ("x ??= y;", &[("??=", "&&=")]),
+        ("x ??= \"a\";", &[("??=", "&&=")]),
+        ("x = y;", &[]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::LogicalOperator),
+            expected(want),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn negate_condition_replaces_boolean_operands_of_logical_expressions() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("x = a < b && c;", &[("a < b", "true")]),
+        ("x = c && !a;", &[("!a", "true")]),
+        ("x = !a || c;", &[("!a", "false")]),
+        ("x = a >= b || c;", &[("a >= b", "false")]),
+        ("x = (a > b) && c;", &[("a > b", "true")]),
+        // The relational constant `false` of `a < b` is the same mutant.
+        ("x = a < b || c;", &[]),
+        // The relational constant `true` of `a === b` is the same mutant.
+        ("x = a === b && c;", &[]),
+        ("x = a && b;", &[]),
+        ("x = f() && b;", &[]),
+        ("x = a ?? !b;", &[]),
+        ("x = !!a && b;", &[("!!a", "true")]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::NegateCondition),
+            expected(want),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn one_mutant_per_replacement_text_at_a_span() {
+    let result = run("x = a === b && c;", JS);
+    let at_operand: Vec<_> = result
+        .mutants
+        .iter()
+        .filter(|m| m.original == "a === b" && m.replacement == "true")
+        .map(|m| m.operator)
+        .collect();
+    assert_eq!(at_operand, vec![Operator::RelationalOperator]);
+    let only_negate = common::run_with(
+        "x = a === b && c;",
+        JS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::NegateCondition],
+            ranges: None,
+            record_exports: false,
+            observe: false,
+            ..fallow_mutation::MutationOptions::default()
+        },
+    );
+    assert_eq!(
+        pairs(&only_negate, Operator::NegateCondition),
+        expected(&[("a === b", "true")])
+    );
+}
+
+#[test]
+fn for_loop_without_a_test_gets_a_false_test() {
+    let source = "for (;;) { if (g()) break; }";
+    let result = run(source, JS);
+    let mutated: Vec<String> = result
+        .mutants
+        .iter()
+        .filter(|m| m.operator == Operator::NegateCondition && m.original.is_empty())
+        .map(|m| common::apply(source, m))
+        .collect();
+    assert_eq!(mutated, vec!["for (;false;) { if (g()) break; }"]);
+}
+
+#[test]
+fn pathe_condition_gets_operand_and_quantifier_mutants() {
+    let source = "export function f(dir: string, p: string) {\n  if (dir === \".\" && !normalizeWindowsPath(p).replace(/\\/+$/, \"\").includes(\"/\")) {\n    return p;\n  }\n  return dir;\n}\n";
+    let result = run(source, TS);
+    let has = |original: &str, replacement: &str| {
+        result
+            .mutants
+            .iter()
+            .any(|m| m.original == original && m.replacement == replacement)
+    };
+    assert!(has("dir === \".\"", "true"), "dir === \".\" -> true");
+    assert!(has("/\\/+$/", "/\\/$/"), "/\\/+$/ -> /\\/$/");
+}
+
+#[test]
+fn regex_literal_removes_quantifiers_and_inner_anchors() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "x = /a+b*c?/;",
+            &[
+                ("/a+b*c?/", "/ab*c?/"),
+                ("/a+b*c?/", "/a+bc?/"),
+                ("/a+b*c?/", "/a+b*c/"),
+            ],
+        ),
+        ("x = /a+?/;", &[("/a+?/", "/a/")]),
+        ("x = /a*?b/;", &[("/a*?b/", "/ab/")]),
+        ("x = /a{2,5}/;", &[("/a{2,5}/", "/a{2}/")]),
+        ("x = /a{2,}/;", &[("/a{2,}/", "/a{2}/")]),
+        ("x = /a{2,5}?/;", &[("/a{2,5}?/", "/a{2}?/")]),
+        ("x = /a{2}/;", &[]),
+        ("x = /a{/;", &[]),
+        ("x = /a{x}/;", &[]),
+        ("x = /(?:a)+/;", &[("/(?:a)+/", "/(?:a)/")]),
+        ("x = /(?:a)/;", &[]),
+        ("x = /(?<n>a)/;", &[]),
+        ("x = /(?=a)b/;", &[]),
+        ("x = /(?<=a)b/;", &[]),
+        ("x = /(?!a)b/;", &[]),
+        ("x = /a\\+/;", &[]),
+        ("x = /[a+?*]/;", &[("/[a+?*]/", "/[^a+?*]/")]),
+        (
+            "x = /(^a|b$)/;",
+            &[("/(^a|b$)/", "/(a|b$)/"), ("/(^a|b$)/", "/(^a|b)/")],
+        ),
+        ("x = /a|^b/;", &[("/a|^b/", "/a|b/")]),
+        ("x = /a$|b/;", &[("/a$|b/", "/a|b/")]),
+        ("x = /(?:^a)/;", &[("/(?:^a)/", "/(?:a)/")]),
+        ("x = /(?<=^)a/;", &[]),
+        (
+            "x = /[\\d]+/v;",
+            &[("/[\\d]+/v", "/[\\D]+/v"), ("/[\\d]+/v", "/[\\d]/v")],
+        ),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::RegexLiteral),
+            expected(want),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn string_literal_empties_and_fills_template_literals() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("x = `a${b}`;", &[("`a${b}`", "``")]),
+        ("x = `abc`;", &[("`abc`", "``")]),
+        ("x = ``;", &[("``", "`fallow`")]),
+        ("x = `${a}`;", &[("`${a}`", "``")]),
+        ("x = tag`a${b}`;", &[]),
+        ("x = tag`a${\"b\"}`;", &[("\"b\"", "\"\"")]),
+        ("console.log(`a`);", &[]),
+        ("const m = require(`./m`);", &[]),
+        ("const m = import(`./m`);", &[]),
+        ("x = { [`k`]: 1 };", &[]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::StringLiteral),
+            expected(want),
+            "{source}"
+        );
+    }
+    let typed = run("type T = `a${string}`;\nlet x: `b` = `b`;", TS);
+    assert_eq!(
+        pairs(&typed, Operator::StringLiteral),
+        expected(&[("`b`", "``")])
+    );
+}
+
+#[test]
+fn regex_quantifier_removal_keeps_the_next_token_apart() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("x = /(a)\\1?2/u;", &[("/(a)\\1?2/u", "/(a)\\1(?:)2/u")]),
+        ("x = /(a)\\1?2/;", &[("/(a)\\1?2/", "/(a)\\1(?:)2/")]),
+        ("x = /\\0?1/;", &[("/\\0?1/", "/\\0(?:)1/")]),
+        ("x = /\\c?X/;", &[("/\\c?X/", "/\\c(?:)X/")]),
+        ("x = /\\x?41/;", &[("/\\x?41/", "/\\x(?:)41/")]),
+        ("x = /\\u?0041/;", &[("/\\u?0041/", "/\\u(?:)0041/")]),
+        ("x = /x{?3}/;", &[("/x{?3}/", "/x{(?:)3}/")]),
+        ("x = /a{2?}/;", &[("/a{2?}/", "/a{2(?:)}/")]),
+        ("x = /(a)\\1?b/u;", &[("/(a)\\1?b/u", "/(a)\\1b/u")]),
+        ("x = /\\x41?1/;", &[("/\\x41?1/", "/\\x411/")]),
+        (
+            "x = /\\d?1/;",
+            &[("/\\d?1/", "/\\D?1/"), ("/\\d?1/", "/\\d1/")],
+        ),
+        ("x = /a+?b/;", &[("/a+?b/", "/ab/")]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::RegexLiteral),
+            expected(want),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn branch_and_operand_constants_skip_equivalent_mutants() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        // `n >= 0` is always true for an array length, so `true` is
+        // equivalent.
+        (
+            "const items = []; if (items.length >= 0) work();",
+            &[("items.length >= 0", "false")],
+        ),
+        ("const items = []; x = items.length >= 0 && flag;", &[]),
+        // `n < 0` is always false, so `false` is equivalent.
+        (
+            "const items = []; if (items.length < 0) work();",
+            &[("items.length < 0", "true")],
+        ),
+        ("const items = []; x = items.length < 0 || flag;", &[]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::NegateCondition),
+            expected(want),
+            "{source}"
+        );
+        assert!(
+            !result.mutants.iter().any(|m| {
+                (m.original == "items.length >= 0" && m.replacement == "true")
+                    || (m.original == "items.length < 0" && m.replacement == "false")
+            }),
+            "{source}: an equivalent constant survived"
+        );
+    }
+}
+
+#[test]
+fn equality_loop_test_gets_no_new_true_constant() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "while (n === 0) step();",
+            &[("===", "!=="), ("n === 0", "false")],
+        ),
+        (
+            "do step(); while (n == 0);",
+            &[("==", "!="), ("n == 0", "false")],
+        ),
+        (
+            "for (; n === 0; ) step();",
+            &[("===", "!=="), ("n === 0", "false")],
+        ),
+        // The `true` constant of `!==` exists on main and keeps its id.
+        (
+            "while (n !== 0) step();",
+            &[("!==", "==="), ("n !== 0", "true"), ("n !== 0", "false")],
+        ),
+        (
+            "if (n === 0) step();",
+            &[("===", "!=="), ("n === 0", "false"), ("n === 0", "true")],
+        ),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::RelationalOperator),
+            expected(want),
+            "{source}"
+        );
+        let negate_true = result
+            .mutants
+            .iter()
+            .any(|m| m.operator == Operator::NegateCondition && m.replacement == "true");
+        assert!(!negate_true || source.starts_with("if"), "{source}");
+    }
+}
+
+#[test]
+fn equivalent_constants_look_through_logical_not() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        // `!(n >= 0)` is always false for an array length.
+        ("const items = []; x = !(items.length >= 0) || flag;", &[]),
+        (
+            "const items = []; if (!(items.length >= 0)) work();",
+            &[("!(items.length >= 0)", "true")],
+        ),
+        // `!!(n >= 0)` is always true.
+        ("const items = []; x = !!(items.length >= 0) && flag;", &[]),
+        ("x = !(a >= 0) || flag;", &[("!(a >= 0)", "false")]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::NegateCondition),
+            expected(want),
+            "{source}"
+        );
+    }
 }

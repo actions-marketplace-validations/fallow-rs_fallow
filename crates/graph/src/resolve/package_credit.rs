@@ -4,15 +4,61 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use super::fallbacks::{extract_package_name_from_node_modules_path, is_declaration_file_name};
+use super::fallbacks::{
+    alias_match_remainder, applicable_path_aliases, extract_package_name_from_node_modules_path,
+    is_declaration_file_name,
+};
 use super::path_info::{
     extract_package_name, is_bare_specifier, is_path_alias, is_valid_package_name,
 };
-use super::specifier::{
-    local_tsconfig_chain, path_alias_capture, path_alias_specificity, read_tsconfig_json_cached,
-    tsconfig_paths_base_dir,
-};
+use super::specifier::{local_tsconfig_chain, merged_tsconfig_cached, select_path_alias};
 use super::types::ResolveContext;
+use crate::read_trace::TracedPath;
+
+/// Return the workspace package that a direct bare import reached through its
+/// install link.
+///
+/// npm, yarn and pnpm link a workspace package into `node_modules`, so an
+/// import such as `@acme/lib/x` resolves to the source file of the package.
+/// Node.js uses the first `node_modules/@acme/lib` in the ancestor directories
+/// of the importing file. The package receives the credit only when that link
+/// points at the workspace package root and the resolved file is inside it. An
+/// import that only a tsconfig `paths` alias or a bundler alias resolves has no
+/// such link, so it keeps its plain internal edge.
+///
+/// A dependency can install a workspace package under another name
+/// (`"aliased": "workspace:@acme/lib@*"`, `"aliased": "file:../lib"`). No
+/// workspace package has that name, so the link itself then gives the package
+/// root. The importing package must declare the name.
+pub(super) fn installed_workspace_package_target(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    resolved_file: &Path,
+) -> Option<String> {
+    let name = package_usage_name_for_external_bare_specifier(specifier)?;
+    let workspace_root = ctx.workspace_roots.get(name.as_str()).copied();
+    if workspace_root.is_none() && !ctx.package_manifests.declares_dependency(from_file, &name) {
+        return None;
+    }
+    let resolved = ctx
+        .canonicalize_cache
+        .get(resolved_file)
+        .unwrap_or_else(|| resolved_file.to_path_buf());
+    if workspace_root.is_some_and(|root| !resolved.starts_with(root)) {
+        return None;
+    }
+    let installed = fallow_io::audit_snapshot::lookup_parents(from_file).find_map(|dir| {
+        ctx.canonicalize_cache
+            .get(&dir.join("node_modules").join(&name))
+    })?;
+    workspace_root
+        .map_or_else(
+            || resolved.starts_with(&installed),
+            |root| installed == root,
+        )
+        .then_some(name)
+}
 
 /// Package-usage key for an import from `from_file` that resolved into
 /// `node_modules`.
@@ -85,67 +131,135 @@ pub(super) fn package_usage_name_for_external_bare_specifier(specifier: &str) ->
 }
 
 /// Package behind an unresolved tsconfig `paths` alias whose target lies in a
-/// `node_modules` package that is not installed.
-///
-/// The first target under `node_modules`, in the order that the resolver tries
-/// them, decides. When that package directory exists, the import is a real
-/// broken import and this returns `None`. An `@types` target maps types only,
-/// so it gives no runtime credit.
+/// `node_modules` package that is not installed. See
+/// [`uninstalled_alias_target_package`].
 pub(super) fn uninstalled_tsconfig_alias_target_package(
     ctx: &ResolveContext<'_>,
     from_file: &Path,
     specifier: &str,
 ) -> Option<String> {
-    let (name, package_root) = nearest_tsconfig_alias_targets(ctx, from_file, specifier)
+    uninstalled_alias_target_package(
+        specifier,
+        &nearest_tsconfig_alias_targets(ctx, from_file, specifier),
+    )
+}
+
+/// Package behind an unresolved project-wide path alias whose replacement lies
+/// in a `node_modules` package.
+///
+/// The project-wide alias table also holds the tsconfig `paths` of every
+/// workspace. A `"react": ["./node_modules/@types/react"]` entry in one
+/// workspace then matches the `react` imports of all workspaces. TypeScript
+/// applies `paths` only to the files of its own project, so for an importer
+/// outside the directory that holds the target `node_modules`, the specifier
+/// keeps its own package name. For an importer inside that directory, the
+/// alias applies. When that `node_modules` directory does not exist,
+/// dependencies are not installed, and the import is a package import. When it
+/// exists, the alias is broken and this returns `None`.
+pub(super) fn uninstalled_plugin_alias_target_package(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+) -> Option<String> {
+    let (name, package_root) = applicable_path_aliases(ctx, from_file, specifier)
+        .into_iter()
+        .filter_map(|(prefix, replacement)| {
+            let remainder = alias_match_remainder(specifier, prefix)?;
+            Some(
+                ctx.root
+                    .join(replacement)
+                    .join(remainder.trim_start_matches('/')),
+            )
+        })
+        .find_map(|target| node_modules_package_root(&target))?;
+    let node_modules = package_root
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "node_modules"))?;
+    if !from_file.starts_with(node_modules.parent()?) {
+        return declared_package_name(specifier);
+    }
+    if node_modules.traced_is_dir() {
+        return None;
+    }
+    alias_target_credit(specifier, name)
+}
+
+/// Package that gets the credit for an alias whose first `node_modules` target,
+/// in the order that the resolver tries them, is a package that is not
+/// installed. When that package directory exists, the import is a real broken
+/// import and this returns `None`.
+fn uninstalled_alias_target_package(specifier: &str, targets: &[PathBuf]) -> Option<String> {
+    let (name, package_root) = targets
         .iter()
         .find_map(|target| node_modules_package_root(target))?;
-    (!name.starts_with("@types/") && !package_root.is_dir()).then_some(name)
+    if package_root.traced_is_dir() {
+        return None;
+    }
+    alias_target_credit(specifier, name)
+}
+
+/// Credit for an alias onto the package `target`. An `@types` target maps
+/// types only, so the credit goes to the package of the specifier, as for an
+/// installed `@types` target. This is true only when the `@types` package
+/// belongs to that package (`@types/react` for `react`, `@types/scope__pkg`
+/// for `@scope/pkg`). Another `@types` target gives no credit.
+fn alias_target_credit(specifier: &str, target: String) -> Option<String> {
+    if !target.starts_with("@types/") {
+        return Some(target);
+    }
+    let declared = declared_package_name(specifier)?;
+    let types_name = match declared.strip_prefix('@') {
+        Some(scoped) => format!("@types/{}", scoped.replacen('/', "__", 1)),
+        None => format!("@types/{declared}"),
+    };
+    (types_name == target).then_some(declared)
+}
+
+/// Package name of a bare specifier, when it is a valid package name.
+fn declared_package_name(specifier: &str) -> Option<String> {
+    let declared = extract_package_name(specifier);
+    (is_bare_specifier(specifier) && is_valid_package_name(&declared)).then_some(declared)
 }
 
 /// Expanded `paths` targets for `specifier` from the nearest tsconfig with
-/// `paths`, most specific pattern first, as `try_tsconfig_paths_from_config`
-/// tries them. The catch-all pattern `*` never counts as an alias.
-fn nearest_tsconfig_alias_targets(
+/// `paths`, from the one pattern that `try_tsconfig_paths_from_config`
+/// selects. The catch-all pattern `*` never counts as an alias.
+pub(super) fn nearest_tsconfig_alias_targets(
     ctx: &ResolveContext<'_>,
     from_file: &Path,
     specifier: &str,
 ) -> Vec<PathBuf> {
     let chain = local_tsconfig_chain(ctx, from_file);
-    let Some((tsconfig_path, json)) = chain.iter().find_map(|tsconfig_path| {
-        let json = read_tsconfig_json_cached(ctx, tsconfig_path)?;
-        json.get("compilerOptions")?.get("paths")?;
-        Some((tsconfig_path, json))
-    }) else {
-        return Vec::new();
-    };
-    let Some(compiler_options) = json.get("compilerOptions") else {
-        return Vec::new();
-    };
-    let Some(paths) = compiler_options.get("paths").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<_> = paths
+    let Some(merged) = chain
         .iter()
-        .filter(|(pattern, _)| pattern.as_str() != "*")
-        .filter_map(|(pattern, targets)| {
-            path_alias_capture(pattern, specifier).map(|capture| (pattern, capture, targets))
-        })
-        .collect();
-    if matches.is_empty() {
+        .filter_map(|tsconfig_path| merged_tsconfig_cached(ctx, tsconfig_path))
+        .find(|merged| merged.paths().is_some())
+    else {
         return Vec::new();
-    }
-    matches.sort_by_key(|(pattern, _, _)| std::cmp::Reverse(path_alias_specificity(pattern)));
-    let base_dir = tsconfig_paths_base_dir(ctx, tsconfig_path, compiler_options);
-    matches
-        .into_iter()
-        .filter_map(|(_, capture, targets)| Some((capture, targets.as_array()?)))
-        .flat_map(|(capture, targets)| {
+    };
+    let Some(tsconfig_paths) = merged.paths() else {
+        return Vec::new();
+    };
+    let Some((pattern, capture, targets)) = select_path_alias(tsconfig_paths.patterns, specifier)
+    else {
+        return Vec::new();
+    };
+    let Some(targets) = targets.as_array().filter(|_| pattern != "*") else {
+        return Vec::new();
+    };
+    let targets: Vec<String> = targets
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|target| target.replacen('*', capture, 1))
+        .collect();
+    tsconfig_paths
+        .base_dirs()
+        .flat_map(|base| {
             targets
                 .iter()
-                .filter_map(Value::as_str)
-                .map(move |target| target.replacen('*', capture, 1))
+                .filter_map(|target| merged.resolve_path(target, base))
+                .collect::<Vec<_>>()
         })
-        .map(|target| base_dir.join(target))
         .collect()
 }
 
@@ -168,7 +282,7 @@ mod tests {
 
     use super::{
         node_modules_package_root, package_usage_name_for_external_bare_specifier,
-        package_usage_name_for_resolved_package,
+        package_usage_name_for_resolved_package, uninstalled_alias_target_package,
     };
 
     #[test]
@@ -185,6 +299,42 @@ mod tests {
                 false
             }),
             Some("@components/shared".to_string()),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn uninstalled_alias_target_credits_the_matching_package() {
+        let target = |path: &str| vec![PathBuf::from(path)];
+        assert_eq!(
+            uninstalled_alias_target_package("lodash", &target("/missing/node_modules/lodash-es")),
+            Some("lodash-es".to_string()),
+        );
+        assert_eq!(
+            uninstalled_alias_target_package(
+                "react",
+                &target("/missing/node_modules/@types/react")
+            ),
+            Some("react".to_string()),
+        );
+        assert_eq!(
+            uninstalled_alias_target_package(
+                "@scope/pkg/sub",
+                &target("/missing/node_modules/@types/scope__pkg/sub"),
+            ),
+            Some("@scope/pkg".to_string()),
+        );
+        assert_eq!(
+            uninstalled_alias_target_package(
+                "foo/x",
+                &target("/missing/node_modules/@types/bar/x")
+            ),
+            None,
+            "an @types target of another package gives no credit"
+        );
+        assert_eq!(
+            uninstalled_alias_target_package("app/x", &target("/missing/src/x")),
+            None
         );
     }
 

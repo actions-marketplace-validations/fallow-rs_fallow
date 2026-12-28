@@ -14,6 +14,10 @@ pub struct HealthTimings {
     /// wall-clock time. Observational and non-deterministic; do not assert
     /// against it. `0.0` when `shared_parse` is true (parse was reused).
     pub parse_cpu_ms: f64,
+    /// Wall-clock time of coverage detection and loading, in milliseconds.
+    /// Reports from versions without this field read as `0.0`.
+    #[serde(default)]
+    pub coverage_ms: f64,
     /// Wall-clock time of complexity scoring, in milliseconds.
     pub complexity_ms: f64,
     /// Wall-clock time of per-file maintainability scoring, in milliseconds.
@@ -79,6 +83,5 @@ pub enum FrameworkHealthDetectorStatus {
     /// Detector ran but declined to report for this project.
     Abstained,
     /// Detector applicability could not be evaluated.
-    #[allow(dead_code, reason = "reserved for analysis paths that skip a detector")]
     NotChecked,
 }

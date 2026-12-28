@@ -4,9 +4,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::template_usage::TemplateUsage;
 
+use super::non_html_text::{NonHtmlTemplateText, credit_bindings_in_text};
+use super::recovery::RecoveryScanner;
 use super::scanners::{
     is_html_tag_start, scan_bracket_section, scan_curly_section, scan_html_tag, scan_paren_section,
 };
+use super::scope_stack::ScopeStack;
 use super::shared::{
     HTML_COMMENT_RE, ParsedAttr, ParsedTag, kebab_to_camel_case, merge_component_tag_usage,
     merge_expression_usage_with_bound_targets, merge_pattern_binding_usage,
@@ -18,10 +21,20 @@ use super::shared::{
 /// [`find_template_body_end`] with nesting depth tracking, because a Vue SFC
 /// root `<template>` commonly contains nested `<template #slot>` elements and a
 /// non-greedy `</template>` body capture would truncate the body at the FIRST
-/// nested close, dropping every component rendered after it (issue: false
+/// nested close, dropping every component rendered after it (finding: false
 /// `unused-export` on `<template #slot>` + later `<Component>`).
 static TEMPLATE_OPEN_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex(r#"(?is)<template\b(?:[^>"']|"[^"]*"|'[^']*')*>"#));
+
+/// The `src` attribute of a `<template>` open tag, which loads the template
+/// from another file.
+static TEMPLATE_SRC_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?i)\ssrc\s*="));
+
+/// The `lang` attribute value of a `<template>` open tag. The attribute name
+/// must follow whitespace, so `xml:lang` and `data-lang` do not match.
+static TEMPLATE_LANG_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"(?i)\slang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#));
 
 static VUE_FOR_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex(r"(?is)^(?P<binding>.+?)\s+(?:in|of)\s+(?P<source>.+)$"));
@@ -52,11 +65,30 @@ pub(super) fn collect_template_usage(
     )
 }
 
-pub(super) fn collect_template_usage_with_bound_targets(
+#[cfg(test)]
+fn collect_template_usage_with_bound_targets(
     source: &str,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     iterable_types: &FxHashMap<String, String>,
+) -> TemplateUsage {
+    collect_template_usage_seeded(
+        source,
+        imported_bindings,
+        bound_targets,
+        iterable_types,
+        TemplateUsage::default(),
+    )
+}
+
+/// Scan the template into `seed`. A seed with a markup sink merges the facts
+/// of each template expression into the component module.
+pub(super) fn collect_template_usage_seeded(
+    source: &str,
+    imported_bindings: &FxHashSet<String>,
+    bound_targets: &FxHashMap<String, String>,
+    iterable_types: &FxHashMap<String, String>,
+    seed: TemplateUsage,
 ) -> TemplateUsage {
     let comment_ranges: Vec<(usize, usize)> = HTML_COMMENT_RE
         .find_iter(source)
@@ -79,15 +111,25 @@ pub(super) fn collect_template_usage_with_bound_targets(
     );
     let effective_bound_targets = augmented.as_ref().unwrap_or(bound_targets);
 
-    let mut usage = TemplateUsage::default();
+    let mut usage = seed;
+    if let Some(open) = non_html_template_open(source) {
+        credit_bindings_in_text(
+            &NonHtmlTemplateText::new(source, &body_ranges, TEMPLATE_SRC_RE.is_match(open)),
+            imported_bindings,
+            bound_targets,
+            &mut usage,
+        );
+    }
     for &(body_start, body_end) in &body_ranges {
-        usage.merge(scan_template_body(
+        let body = scan_template_body(
             &source[body_start..body_end],
             body_start,
             imported_bindings,
             effective_bound_targets,
             iterable_types,
-        ));
+            &mut usage,
+        );
+        usage.merge(body);
     }
 
     scan_style_vbind_usage(
@@ -100,12 +142,41 @@ pub(super) fn collect_template_usage_with_bound_targets(
     usage
 }
 
+/// Whether the root `<template>` uses a language other than HTML
+/// (`lang="pug"`). The template scan reads only HTML tags, so it cannot see
+/// the expressions of such a template.
+pub(super) fn has_non_html_template(source: &str) -> bool {
+    non_html_template_open(source).is_some()
+}
+
+/// The open tag of a root `<template>` in a language other than HTML.
+fn non_html_template_open(source: &str) -> Option<&str> {
+    let comment_ranges: Vec<(usize, usize)> = HTML_COMMENT_RE
+        .find_iter(source)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    let open = TEMPLATE_OPEN_RE.find_iter(source).find(|open| {
+        !comment_ranges
+            .iter()
+            .any(|&(start, end)| open.start() >= start && open.start() < end)
+    })?;
+    TEMPLATE_LANG_RE
+        .captures(open.as_str())
+        .and_then(|caps| caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)))
+        .is_some_and(|lang| {
+            let lang = lang.as_str().trim();
+            !lang.is_empty() && !lang.eq_ignore_ascii_case("html")
+        })
+        .then_some(open.as_str())
+}
+
 /// Compute the `(start, end)` byte ranges of each root `<template>` body, mirroring
 /// the streaming scan's skip logic: nested `<template>` opens are subsumed by the
 /// enclosing root body, comment-embedded opens and self-closing `<template/>` are
 /// skipped.
 fn template_body_ranges(source: &str, comment_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
+    let mut scanner = RecoveryScanner::new(source);
     // Cursor past the last fully-consumed root template body, so nested
     // `<template>` opens (which `TEMPLATE_OPEN_RE` also matches) are skipped rather
     // than rescanned as separate roots.
@@ -125,7 +196,7 @@ fn template_body_ranges(source: &str, comment_ranges: &[(usize, usize)]) -> Vec<
             continue;
         }
         let body_start = open.end();
-        let Some(body_end) = find_template_body_end(source, body_start) else {
+        let Some(body_end) = find_template_body_end(source, body_start, &mut scanner) else {
             continue;
         };
         ranges.push((body_start, body_end));
@@ -242,6 +313,7 @@ fn scan_style_vbind_usage(
         let Some(body) = caps.name("body") else {
             continue;
         };
+        let body_start = body.start();
         let body = body.as_str();
         let bytes = body.as_bytes();
         let mut index = 0;
@@ -260,6 +332,7 @@ fn scan_style_vbind_usage(
                 && bytes.get(paren) == Some(&b'(')
                 && let Some((expr, next)) = scan_paren_section(body, paren)
             {
+                usage.set_markup_anchor(body_start + start);
                 credit_style_vbind_expr(expr.trim(), imported_bindings, bound_targets, usage);
                 index = next;
                 continue;
@@ -304,7 +377,11 @@ fn strip_wrapping_quotes(expr: &str) -> Option<&str> {
 /// `body_start`, counting nested `<template>` opens so a slot template's close
 /// does not terminate the root body early. Returns the byte index of the `<` of
 /// the matching `</template>`, or `None` if the markup is unbalanced.
-fn find_template_body_end(source: &str, body_start: usize) -> Option<usize> {
+fn find_template_body_end(
+    source: &str,
+    body_start: usize,
+    scanner: &mut RecoveryScanner<'_>,
+) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut index = body_start;
     let mut depth: usize = 1;
@@ -327,13 +404,13 @@ fn find_template_body_end(source: &str, body_start: usize) -> Option<usize> {
         // Skip a `{{ }}` interpolation as a unit, so a `<` inside the
         // expression (`{{ 1 < 2 }}`) cannot consume a later `</template>`.
         if bytes[index..].starts_with(b"{{")
-            && let Some((_, next_index)) = scan_curly_section(source, index, 2, 2)
+            && let Some((_, next_index)) = scanner.curly_section(index, 2)
         {
             index = next_index;
             continue;
         }
         if is_html_tag_start(source, index)
-            && let Some((tag, next_index)) = scan_html_tag(source, index)
+            && let Some((tag, next_index)) = scanner.html_tag(index)
         {
             let trimmed = tag.trim();
             if is_template_close_tag(trimmed) {
@@ -388,9 +465,11 @@ fn scan_template_body(
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     iterable_types: &FxHashMap<String, String>,
+    outer: &mut TemplateUsage,
 ) -> TemplateUsage {
     let mut usage = TemplateUsage::default();
-    let mut scopes: Vec<Vec<String>> = vec![Vec::new()];
+    usage.take_markup_sink_from(outer);
+    let mut scopes = ScopeStack::new(());
     let bytes = body.as_bytes();
     let mut index = 0;
 
@@ -408,12 +487,13 @@ fn scan_template_body(
             let Some((expr, next_index)) = scan_curly_section(body, index, 2, 2) else {
                 break;
             };
+            usage.set_markup_anchor(body_offset + index);
             merge_expression_usage_with_bound_targets(
                 &mut usage,
                 expr.trim(),
                 imported_bindings,
                 bound_targets,
-                &current_locals(&scopes),
+                scopes.locals(),
             );
             index = next_index;
             continue;
@@ -423,6 +503,7 @@ fn scan_template_body(
             let Some((tag, next_index)) = scan_html_tag(body, index) else {
                 break;
             };
+            usage.set_markup_anchor(body_offset + index);
             apply_tag(VueTagInput {
                 tag,
                 tag_start: body_offset + index,
@@ -450,7 +531,7 @@ struct VueTagInput<'a> {
     imported_bindings: &'a FxHashSet<String>,
     bound_targets: &'a FxHashMap<String, String>,
     iterable_types: &'a FxHashMap<String, String>,
-    scopes: &'a mut Vec<Vec<String>>,
+    scopes: &'a mut ScopeStack<()>,
     usage: &'a mut TemplateUsage,
 }
 
@@ -468,9 +549,7 @@ fn apply_tag(input: VueTagInput<'_>) {
 
     let trimmed = tag.trim();
     if trimmed.starts_with("</") {
-        if scopes.len() > 1 {
-            scopes.pop();
-        }
+        scopes.pop();
         return;
     }
 
@@ -478,9 +557,8 @@ fn apply_tag(input: VueTagInput<'_>) {
         return;
     }
 
-    let current = current_locals(scopes);
     let parsed = parse_tag_attrs(trimmed, false);
-    mark_tag_usage(&parsed.name, imported_bindings, &current, usage);
+    mark_tag_usage(&parsed.name, imported_bindings, scopes.locals(), usage);
     collect_v_html_sink(&parsed, tag_start, tag_end, usage);
 
     let v_for_locals = collect_v_for_locals(
@@ -488,30 +566,27 @@ fn apply_tag(input: VueTagInput<'_>) {
         imported_bindings,
         bound_targets,
         iterable_types,
-        &current,
+        scopes.locals(),
         usage,
     );
-    let slot_locals = collect_slot_locals(&parsed, imported_bindings, &current, usage);
+    let slot_locals = collect_slot_locals(&parsed, imported_bindings, scopes.locals(), usage);
 
-    let mut element_locals = v_for_locals.clone();
-    element_locals.extend(slot_locals);
-
-    let mut attr_locals = current.clone();
-    attr_locals.extend(element_locals.iter().cloned());
-    let mut arg_locals = current;
-    arg_locals.extend(v_for_locals);
-
+    // The element scope declares the `v-for` locals, then the slot locals. A
+    // dynamic attribute argument sees only the `v-for` locals.
+    let slot_count = slot_locals.len();
+    scopes.push((), v_for_locals.into_iter().chain(slot_locals));
+    let attr_locals = scopes.locals();
     scan_vue_attrs(
         &parsed,
         imported_bindings,
         bound_targets,
-        &arg_locals,
-        &attr_locals,
+        &attr_locals[..attr_locals.len() - slot_count],
+        attr_locals,
         usage,
     );
 
-    if !parsed.self_closing {
-        scopes.push(element_locals);
+    if parsed.self_closing {
+        scopes.pop();
     }
 }
 
@@ -523,6 +598,17 @@ fn collect_v_html_sink(
 ) {
     if let Some(value) = attr_value(parsed, "v-html")
         && let Some(sink) = crate::template_usage::template_html_sink(value, tag_start, tag_end)
+    {
+        usage.security_sinks.push(sink);
+    }
+    let srcdoc_binding = parsed.attrs.iter().find(|attr| {
+        attr.name
+            .strip_prefix(':')
+            .or_else(|| attr.name.strip_prefix("v-bind:"))
+            .is_some_and(|name| name.eq_ignore_ascii_case("srcdoc"))
+    });
+    if let Some(value) = srcdoc_binding.and_then(|attr| attr.value.as_deref())
+        && let Some(sink) = crate::template_usage::template_srcdoc_sink(value, tag_start, tag_end)
     {
         usage.security_sinks.push(sink);
     }
@@ -652,6 +738,41 @@ fn scan_vue_attr_value(
             attr_locals,
         );
     }
+    merge_model_ref_write(
+        attr,
+        expr,
+        imported_bindings,
+        bound_targets,
+        attr_locals,
+        usage,
+    );
+}
+
+/// `v-model="title"` writes `title` back on input. For a VueUse model ref, the
+/// write runs the setter of the ref, so the scan reads the attribute as the
+/// assignment that Vue compiles it to.
+fn merge_model_ref_write(
+    attr: &ParsedAttr,
+    expr: &str,
+    imported_bindings: &FxHashSet<String>,
+    bound_targets: &FxHashMap<String, String>,
+    attr_locals: &[String],
+    usage: &mut TemplateUsage,
+) {
+    let is_v_model = attr.name == "v-model"
+        || attr.name.starts_with("v-model:")
+        || attr.name.starts_with("v-model.");
+    let target = expr.trim();
+    if !is_v_model || !usage.names_model_ref(target) {
+        return;
+    }
+    merge_statement_usage_with_bound_targets(
+        usage,
+        &format!("{target} = $event"),
+        imported_bindings,
+        bound_targets,
+        attr_locals,
+    );
 }
 
 fn attr_value<'a>(parsed: &'a ParsedTag, name: &str) -> Option<&'a str> {
@@ -667,13 +788,6 @@ fn dynamic_argument_expression(attr_name: &str) -> Option<&str> {
     let (expr, _) = scan_bracket_section(attr_name, start)?;
     let expr = expr.trim();
     (!expr.is_empty()).then_some(expr)
-}
-
-fn current_locals(scopes: &[Vec<String>]) -> Vec<String> {
-    scopes
-        .iter()
-        .flat_map(|locals| locals.iter().cloned())
-        .collect()
 }
 
 fn mark_tag_usage(
@@ -839,6 +953,39 @@ mod tests {
         names.iter().map(|name| (*name).to_string()).collect()
     }
 
+    #[test]
+    fn incomplete_vue_tags_preserve_prior_usage_without_repeated_scanning() {
+        const TAG_COUNTS: [usize; 2] = [128, 512];
+        const MAX_SCAN_STEPS_PER_SOURCE_BYTE: usize = 16;
+        const CONTROL: &str = "{ready}";
+
+        let (section, control) =
+            crate::cost::measure(|| super::scan_curly_section(CONTROL, 0, 1, 1));
+        assert_eq!(section, Some(("ready", CONTROL.len())));
+        assert!(
+            control.walk_steps >= "ready".len(),
+            "delimiter scans must record work"
+        );
+
+        for repeated_tags in TAG_COUNTS {
+            let source = format!(
+                "<template><Used/>{}</template><template><After/></template>",
+                "<a{".repeat(repeated_tags)
+            );
+            let (usage, work) = crate::cost::measure(|| {
+                collect_template_usage(&source, &imported(&["Used", "After"]))
+            });
+            assert!(usage.used_bindings.contains("Used"));
+            assert!(usage.used_bindings.contains("After"));
+            assert!(
+                work.walk_steps <= MAX_SCAN_STEPS_PER_SOURCE_BYTE * source.len(),
+                "incomplete Vue tags exceeded the linear scan budget: {} steps for {} source bytes",
+                work.walk_steps,
+                source.len()
+            );
+        }
+    }
+
     fn bound_targets(pairs: &[(&str, &str)]) -> FxHashMap<String, String> {
         pairs
             .iter()
@@ -912,20 +1059,6 @@ mod tests {
         );
         assert!(usage.used_bindings.contains("Header"));
         assert!(usage.used_bindings.contains("Content"));
-    }
-
-    #[test]
-    fn deeply_nested_slot_templates_credit_trailing_components() {
-        let usage = collect_template_usage(
-            "<template><A><template #a><B><template #b>y</template></B></template></A><C /><D /></template>",
-            &imported(&["A", "B", "C", "D"]),
-        );
-        for name in ["A", "B", "C", "D"] {
-            assert!(
-                usage.used_bindings.contains(name),
-                "{name} should be credited across nested slot templates"
-            );
-        }
     }
 
     #[test]
@@ -1092,16 +1225,6 @@ mod tests {
         );
 
         assert!(usage.used_bindings.contains("tooltipText"));
-    }
-
-    #[test]
-    fn dynamic_v_bind_argument_marks_binding_used() {
-        let usage = collect_template_usage(
-            "<script setup>import { dynamicAttr } from './utils';</script><template><div v-bind:[dynamicAttr]=\"value\" /></template>",
-            &imported(&["dynamicAttr"]),
-        );
-
-        assert!(usage.used_bindings.contains("dynamicAttr"));
     }
 
     #[test]

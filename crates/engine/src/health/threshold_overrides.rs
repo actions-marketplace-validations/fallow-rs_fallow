@@ -1,9 +1,10 @@
 //! Health threshold override resolution and reporting state.
 
+use fallow_types::sort_rows;
 use std::path::{Path, PathBuf};
 
 use fallow_output::ThresholdOverrideDimension;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct GlobalHealthThresholds {
@@ -17,9 +18,28 @@ pub(super) struct GlobalHealthThresholds {
 pub(super) struct AppliedHealthThresholds {
     pub(super) effective: fallow_output::HealthEffectiveThresholds,
     pub(super) override_index: Option<usize>,
+    /// Line of the `fallow-override-threshold-next-line` comment that set a
+    /// cyclomatic, cognitive or CRAP ceiling of the unit.
+    pub(super) comment_line: Option<u32>,
 }
 
-pub(super) struct CompiledThresholdOverride {
+impl AppliedHealthThresholds {
+    /// True when a config entry or a comment moved a ceiling that a finding
+    /// reads.
+    #[must_use]
+    pub(super) const fn is_overridden(&self) -> bool {
+        self.override_index.is_some() || self.comment_line.is_some()
+    }
+}
+
+/// One `fallow-override-threshold-next-line` comment, ready for lookup.
+pub(super) struct CompiledInlineOverride {
+    pub(super) comment_line: u32,
+    pub(super) configured: fallow_output::HealthConfiguredThresholds,
+    pub(super) reason: String,
+}
+
+struct CompiledThresholdOverride {
     index: usize,
     matchers: globset::GlobSet,
     functions: Vec<String>,
@@ -35,6 +55,10 @@ pub(super) struct ThresholdOverrideResolver {
     entries: Vec<CompiledThresholdOverride>,
     pub(super) global: GlobalHealthThresholds,
     cyclomatic_policy: fallow_config::CyclomaticPolicy,
+    max_file_lines: u32,
+    /// Comments by project-root-relative path, then by the line of the unit.
+    inline: FxHashMap<PathBuf, FxHashMap<u32, CompiledInlineOverride>>,
+    inline_enabled: bool,
 }
 
 impl ThresholdOverrideResolver {
@@ -64,6 +88,7 @@ impl ThresholdOverrideResolver {
                         max_cognitive: override_entry.max_cognitive,
                         max_crap: override_entry.max_crap,
                         max_unit_size: override_entry.max_unit_size,
+                        max_file_lines: override_entry.max_file_lines,
                     },
                     reason: override_entry.reason.clone(),
                 }
@@ -73,7 +98,151 @@ impl ThresholdOverrideResolver {
             entries,
             global,
             cyclomatic_policy: fallow_config::CyclomaticPolicy::Standard,
+            max_file_lines: 0,
+            inline: FxHashMap::default(),
+            inline_enabled: true,
         }
+    }
+
+    /// Add the `fallow-override-threshold-next-line` comments of `modules`.
+    /// With `enabled` set to `false` (`health.inlineThresholdOverrides`), no
+    /// comment applies.
+    #[must_use]
+    pub(super) fn with_inline_overrides(
+        mut self,
+        enabled: bool,
+        modules: &[crate::source::ModuleInfo],
+        file_paths: &FxHashMap<crate::discover::FileId, &PathBuf>,
+        root: &Path,
+    ) -> Self {
+        self.inline_enabled = enabled;
+        if !enabled {
+            return self;
+        }
+        for module in modules {
+            if module.inline_threshold_overrides().entries.is_empty() {
+                continue;
+            }
+            let Some(path) = file_paths.get(&module.file_id) else {
+                continue;
+            };
+            let relative = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+            let by_line = self.inline.entry(relative).or_default();
+            for entry in &module.inline_threshold_overrides().entries {
+                by_line.insert(
+                    entry.line,
+                    CompiledInlineOverride {
+                        comment_line: entry.comment_line,
+                        configured: fallow_output::HealthConfiguredThresholds {
+                            max_cyclomatic: entry.max_cyclomatic,
+                            max_cognitive: entry.max_cognitive,
+                            max_crap: entry.max_crap,
+                            max_unit_size: entry.max_unit_size,
+                            max_file_lines: None,
+                        },
+                        reason: entry.reason.clone(),
+                    },
+                );
+            }
+        }
+        self
+    }
+
+    /// Whether `fallow-override-threshold-next-line` comments apply.
+    #[must_use]
+    const fn inline_enabled(&self) -> bool {
+        self.inline_enabled
+    }
+
+    /// The comment that applies to the unit on `line` of `relative`.
+    #[must_use]
+    fn inline_at(&self, relative: &Path, line: u32) -> Option<&CompiledInlineOverride> {
+        if self.inline.is_empty() {
+            return None;
+        }
+        self.inline.get(relative)?.get(&line)
+    }
+
+    /// Resolve the ceilings of the unit on `line`: the config entries first,
+    /// then the comment on the line before the unit. The comment wins for each
+    /// ceiling that it sets.
+    #[must_use]
+    pub(super) fn resolve_unit(
+        &self,
+        relative: &Path,
+        function: &str,
+        line: u32,
+    ) -> (
+        AppliedHealthThresholds,
+        Vec<ThresholdOverrideMatch<'_>>,
+        Option<&CompiledInlineOverride>,
+    ) {
+        let (mut applied, matches) = self.resolve(relative, function);
+        let inline = self.inline_at(relative, line);
+        if let Some(comment) = inline {
+            let configured = comment.configured;
+            let effective = &mut applied.effective;
+            if let Some(value) = configured.max_cyclomatic {
+                effective.max_cyclomatic = value;
+                applied.comment_line = Some(comment.comment_line);
+            }
+            if let Some(value) = configured.max_cognitive {
+                effective.max_cognitive = value;
+                applied.comment_line = Some(comment.comment_line);
+            }
+            if let Some(value) = configured.max_crap {
+                effective.max_crap = value;
+                applied.comment_line = Some(comment.comment_line);
+            }
+            if let Some(value) = configured.max_unit_size {
+                effective.max_unit_size = value;
+            }
+        }
+        (applied, matches, inline)
+    }
+
+    /// Set the global file-length ceiling (`health.maxFileLines` or
+    /// `--max-file-lines`). `0` turns the check off.
+    #[must_use]
+    pub(super) const fn with_max_file_lines(mut self, max_file_lines: u32) -> Self {
+        self.max_file_lines = max_file_lines;
+        self
+    }
+
+    /// The global file-length ceiling. `0` means off.
+    #[must_use]
+    pub(super) const fn max_file_lines(&self) -> u32 {
+        self.max_file_lines
+    }
+
+    /// Resolve the file-length ceiling of one file, with the matching
+    /// override entries. Entries with a `functions` list do not apply: the
+    /// config validation rejects `maxFileLines` on them. `0` means off.
+    #[must_use]
+    pub(super) fn resolve_max_file_lines(
+        &self,
+        relative: &Path,
+    ) -> (u32, Vec<ThresholdOverrideMatch<'_>>) {
+        let mut effective = self.max_file_lines;
+        let mut matches = Vec::new();
+        for entry in &self.entries {
+            if !entry.functions.is_empty() || !entry.matchers.is_match(relative) {
+                continue;
+            }
+            if let Some(max_file_lines) = entry.configured.max_file_lines {
+                effective = max_file_lines;
+                matches.push(ThresholdOverrideMatch { entry });
+            }
+        }
+        (effective, matches)
+    }
+
+    /// Whether any override entry sets `maxFileLines`.
+    #[must_use]
+    pub(super) fn has_file_lines_overrides(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.configured.max_file_lines.is_some())
     }
 
     /// Set the cyclomatic policy (`health.cyclomaticPolicy`) of the gates.
@@ -149,6 +318,7 @@ impl ThresholdOverrideResolver {
             AppliedHealthThresholds {
                 effective,
                 override_index,
+                comment_line: None,
             },
             matches,
         )
@@ -159,7 +329,18 @@ impl ThresholdOverrideResolver {
     /// `health.maxUnitSize` default. Cheaper than [`resolve`](Self::resolve): it
     /// allocates nothing, so it is safe to call in the large-function hot loop.
     #[must_use]
-    pub(super) fn effective_max_unit_size(&self, relative: &Path, function: &str) -> u32 {
+    pub(super) fn effective_max_unit_size(
+        &self,
+        relative: &Path,
+        function: &str,
+        line: u32,
+    ) -> u32 {
+        if let Some(value) = self
+            .inline_at(relative, line)
+            .and_then(|comment| comment.configured.max_unit_size)
+        {
+            return value;
+        }
         let mut effective = self.global.unit_size;
         for entry in &self.entries {
             if !entry.matchers.is_match(relative) {
@@ -180,7 +361,13 @@ impl ThresholdOverrideResolver {
     /// value. Cheaper than [`resolve`](Self::resolve): it allocates nothing, so
     /// it is safe to call in the per-file scoring hot loop.
     #[must_use]
-    pub(super) fn effective_max_crap(&self, relative: &Path, function: &str) -> f64 {
+    pub(super) fn effective_max_crap(&self, relative: &Path, function: &str, line: u32) -> f64 {
+        if let Some(value) = self
+            .inline_at(relative, line)
+            .and_then(|comment| comment.configured.max_crap)
+        {
+            return value;
+        }
         let mut effective = self.global.crap;
         for entry in &self.entries {
             if !entry.matchers.is_match(relative) {
@@ -205,7 +392,7 @@ impl ThresholdOverrideResolver {
     /// common no-override run does zero extra work per suppressed unit.
     #[must_use]
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.inline.is_empty()
     }
 }
 
@@ -232,6 +419,24 @@ pub(super) struct ThresholdOverrideStateTracker {
     matched_indexes: FxHashSet<usize>,
     seen: FxHashSet<ThresholdOverrideStateKey>,
     states: Vec<fallow_output::ThresholdOverrideState>,
+    inline_seen: FxHashSet<(PathBuf, u32, ThresholdOverrideDimension)>,
+    inline_states: Vec<fallow_output::InlineThresholdOverrideState>,
+    inline_problems: Vec<(
+        PathBuf,
+        fallow_types::inline_threshold::InlineThresholdProblem,
+    )>,
+}
+
+/// The rows of the config entries and of the comments.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ThresholdOverrideRows {
+    pub(super) config: Vec<fallow_output::ThresholdOverrideState>,
+    pub(super) inline: Vec<fallow_output::InlineThresholdOverrideState>,
+    pub(super) threshold_findings: Vec<fallow_output::InvalidThresholdOverrideFinding>,
+    /// True when the run judged every config entry: it analyzed the whole
+    /// project outside production mode, so a `no_match` row means that the
+    /// entry matches no file or function of the project.
+    pub(super) judged: bool,
 }
 
 /// Dimensions a configured entry participates in, in serialization order.
@@ -248,6 +453,7 @@ fn configured_dimensions(
     if configured.max_cyclomatic.is_some()
         || configured.max_cognitive.is_some()
         || configured.max_unit_size.is_some()
+        || configured.max_file_lines.is_some()
     {
         dimensions.push(ThresholdOverrideDimension::Complexity);
     }
@@ -255,6 +461,41 @@ fn configured_dimensions(
         dimensions.push(ThresholdOverrideDimension::Crap);
     }
     dimensions
+}
+
+/// The status of one complexity-dimension row.
+///
+/// `global_exceeded` and `local_exceeded` say whether the unit breaches the
+/// global and the resolved ceilings. `breaches_lowered` says whether the unit
+/// breaches a resolved ceiling that the override set below the global one.
+/// Such an override produces or sets the limit of a finding, so it reads
+/// `active`. A row reads `stale` only when the override changes no result.
+const fn override_status(
+    global_exceeded: bool,
+    local_exceeded: bool,
+    breaches_lowered: bool,
+) -> fallow_output::ThresholdOverrideStatus {
+    if breaches_lowered || (global_exceeded && !local_exceeded) {
+        fallow_output::ThresholdOverrideStatus::Active
+    } else if !global_exceeded {
+        fallow_output::ThresholdOverrideStatus::Stale
+    } else {
+        fallow_output::ThresholdOverrideStatus::Insufficient
+    }
+}
+
+/// The index of the entry that resolves one ceiling: the last matching entry
+/// that configures it. A later entry supersedes an earlier one, so only this
+/// entry sets the limit of a finding on that ceiling.
+fn resolving_index(
+    matches: &[ThresholdOverrideMatch<'_>],
+    configures: impl Fn(&fallow_output::HealthConfiguredThresholds) -> bool,
+) -> Option<usize> {
+    matches
+        .iter()
+        .rev()
+        .find(|matched| configures(&matched.entry.configured))
+        .map(|matched| matched.entry.index)
 }
 
 impl ThresholdOverrideStateTracker {
@@ -280,8 +521,12 @@ impl ThresholdOverrideStateTracker {
             line_count,
             suppressed,
         } = function;
+        let cyclomatic_owner = resolving_index(matches, |c| c.max_cyclomatic.is_some());
+        let cognitive_owner = resolving_index(matches, |c| c.max_cognitive.is_some());
+        let unit_size_owner = resolving_index(matches, |c| c.max_unit_size.is_some());
         for matched in matches {
             let configured = matched.entry.configured;
+            let owns = |owner: Option<usize>| owner == Some(matched.entry.index);
             // `maxUnitSize` belongs to the complexity dimension, per
             // `configured_dimensions` and the `ThresholdOverrideDimension`
             // contract. Leaving it out made a unit-size-only entry emit no row
@@ -333,13 +578,23 @@ impl ThresholdOverrideStateTracker {
                 effective.max_cognitive,
                 effective.max_unit_size,
             );
-            let status = if global_exceeded && !local_exceeded {
-                fallow_output::ThresholdOverrideStatus::Active
-            } else if !global_exceeded {
-                fallow_output::ThresholdOverrideStatus::Stale
-            } else {
-                fallow_output::ThresholdOverrideStatus::Insufficient
-            };
+            // An override can also set a ceiling below the global one. When
+            // the unit breaches such a lowered ceiling, the override sets the
+            // limit of the finding, so it is in force and reads `active`, with
+            // the breach in `outstanding` (issue #4173). Only the entry that
+            // resolves the lowered ceiling counts. Another matching entry
+            // changes no result through that ceiling.
+            let breaches_lowered = (!suppressed
+                && ((owns(cyclomatic_owner)
+                    && effective.max_cyclomatic < global.cyclomatic
+                    && cyclomatic > effective.max_cyclomatic)
+                    || (owns(cognitive_owner)
+                        && effective.max_cognitive < global.cognitive
+                        && cognitive > effective.max_cognitive)))
+                || (owns(unit_size_owner)
+                    && effective.max_unit_size < global.unit_size
+                    && line_count.is_some_and(|lc| lc > effective.max_unit_size));
+            let status = override_status(global_exceeded, local_exceeded, breaches_lowered);
             // A surviving unit-size breach has to be seeded here, because
             // `annotate_outstanding_dimensions` derives `outstanding` from the
             // findings list and unit size emits no finding. Without it a
@@ -374,6 +629,60 @@ impl ThresholdOverrideStateTracker {
         }
     }
 
+    /// Record the rows of the `maxFileLines` entries that match one file.
+    ///
+    /// A file-length ceiling of `0` is off, so it never breaches. An override
+    /// ceiling lowers the limit when the global ceiling is off or higher. The
+    /// row belongs to the complexity dimension and names the file-level unit
+    /// `<file>`. A suppressed file reads `stale`, as a suppressed function
+    /// does in [`record_complexity`](Self::record_complexity).
+    pub(super) fn record_file_lines(
+        &mut self,
+        file: FileLinesContext<'_>,
+        matches: &[ThresholdOverrideMatch<'_>],
+        global_max_file_lines: u32,
+        effective_max_file_lines: u32,
+        effective: fallow_output::HealthEffectiveThresholds,
+    ) {
+        let breaches = |limit: u32| !file.suppressed && limit > 0 && file.line_count > limit;
+        let global_exceeded = breaches(global_max_file_lines);
+        let local_exceeded = breaches(effective_max_file_lines);
+        let lowered = effective_max_file_lines > 0
+            && (global_max_file_lines == 0 || effective_max_file_lines < global_max_file_lines);
+        // Only the last matching entry resolves the limit. An earlier entry
+        // is superseded, so it changes no result.
+        let owner = resolving_index(matches, |c| c.max_file_lines.is_some());
+        let outstanding = if local_exceeded {
+            vec![ThresholdOverrideDimension::Complexity]
+        } else {
+            Vec::new()
+        };
+        for matched in matches {
+            let breaches_lowered = lowered && local_exceeded && owner == Some(matched.entry.index);
+            let status = override_status(global_exceeded, local_exceeded, breaches_lowered);
+            self.matched_indexes.insert(matched.entry.index);
+            self.push_state(ThresholdOverrideStateInput {
+                status,
+                override_index: matched.entry.index,
+                outstanding: outstanding.clone(),
+                path: Some(file.path.to_path_buf()),
+                function: Some(fallow_output::FILE_LINES_FINDING_NAME.to_string()),
+                line: Some(1),
+                col: Some(0),
+                configured_thresholds: matched.entry.configured,
+                effective_thresholds: effective,
+                metrics: Some(fallow_output::ThresholdOverrideMetrics {
+                    cyclomatic: 0,
+                    cognitive: 0,
+                    crap: None,
+                    line_count: Some(file.line_count),
+                }),
+                reason: matched.entry.reason.clone(),
+                dimension: ThresholdOverrideDimension::Complexity,
+            });
+        }
+    }
+
     /// `effective` is the resolved CRAP ceiling across every matching entry, for
     /// the same reason as [`record_complexity`](Self::record_complexity): the
     /// finding is emitted against the resolved value, so the row has to be
@@ -393,18 +702,25 @@ impl ThresholdOverrideStateTracker {
             col,
             suppressed,
         } = function;
+        // A CRAP finding fires when the score reaches the ceiling.
+        let breaches = |limit: f64| !suppressed && metrics.crap >= limit;
+        let global_exceeded = breaches(global.crap);
+        let local_exceeded = breaches(effective.max_crap);
+        // A lowered ceiling that the function reaches sets the limit of the
+        // finding, so the entry that resolves it reads `active`. The finding
+        // puts `crap` in `outstanding` (issue #4173).
+        let lowered = effective.max_crap < global.crap && local_exceeded;
+        let owner = resolving_index(matches, |c| c.max_crap.is_some());
         for matched in matches {
             if matched.entry.configured.max_crap.is_none() {
                 continue;
             }
             self.matched_indexes.insert(matched.entry.index);
-            let status = if suppressed || metrics.crap < global.crap {
-                fallow_output::ThresholdOverrideStatus::Stale
-            } else if metrics.crap < effective.max_crap {
-                fallow_output::ThresholdOverrideStatus::Active
-            } else {
-                fallow_output::ThresholdOverrideStatus::Insufficient
-            };
+            let status = override_status(
+                global_exceeded,
+                local_exceeded,
+                lowered && owner == Some(matched.entry.index),
+            );
             self.push_state(ThresholdOverrideStateInput {
                 status,
                 override_index: matched.entry.index,
@@ -483,10 +799,19 @@ impl ThresholdOverrideStateTracker {
         }
     }
 
+    /// Record a `no_match` row for each configured entry that matched no unit.
+    ///
+    /// `should_emit` is false on a run that analyzed only part of the project,
+    /// where an entry can match nothing only because its file was not
+    /// analyzed. `crap_evaluated` is false when the run computed no CRAP
+    /// score (`maxCrap: 0`, or no file scores). The CRAP recorder is then the
+    /// only path that can match a `maxCrap` entry, so the CRAP dimension
+    /// gets no `no_match` row: the run did not test it.
     pub(super) fn record_no_match_entries(
         &mut self,
         resolver: &ThresholdOverrideResolver,
         should_emit: bool,
+        crap_evaluated: bool,
     ) {
         if !should_emit {
             return;
@@ -510,7 +835,13 @@ impl ThresholdOverrideStateTracker {
                     .max_unit_size
                     .unwrap_or(resolver.global.unit_size),
             };
-            for dimension in configured_dimensions(entry.configured) {
+            for dimension in
+                configured_dimensions(entry.configured)
+                    .into_iter()
+                    .filter(|dimension| {
+                        crap_evaluated || *dimension != ThresholdOverrideDimension::Crap
+                    })
+            {
                 self.push_state(ThresholdOverrideStateInput {
                     status: fallow_output::ThresholdOverrideStatus::NoMatch,
                     override_index: entry.index,
@@ -537,8 +868,256 @@ impl ThresholdOverrideStateTracker {
         &mut self.states
     }
 
+    /// Record the comments of one module that the run analyzes: the comments
+    /// with a problem, every comment when the comment form is off, and a
+    /// `no_match` row for each comment with no unit on the next line.
+    pub(super) fn record_inline_module(
+        &mut self,
+        path: &Path,
+        module: &crate::source::ModuleInfo,
+        resolver: &ThresholdOverrideResolver,
+    ) {
+        let comments = module.inline_threshold_overrides();
+        if comments.is_empty() {
+            return;
+        }
+        self.inline_problems.extend(
+            comments
+                .problems
+                .iter()
+                .map(|problem| (path.to_path_buf(), problem.clone())),
+        );
+        if !resolver.inline_enabled() {
+            for entry in &comments.entries {
+                self.inline_problems.push((
+                    path.to_path_buf(),
+                    fallow_types::inline_threshold::InlineThresholdProblem {
+                        line: entry.comment_line,
+                        kind: fallow_output::InlineThresholdProblemKind::Disabled,
+                        token: None,
+                    },
+                ));
+            }
+            return;
+        }
+        for entry in &comments.entries {
+            let matched = module.complexity.iter().any(|fc| {
+                fc.line == entry.line && !fallow_types::extract::is_synthetic_module_unit(&fc.name)
+            });
+            if matched {
+                continue;
+            }
+            let configured = fallow_output::HealthConfiguredThresholds {
+                max_cyclomatic: entry.max_cyclomatic,
+                max_cognitive: entry.max_cognitive,
+                max_crap: entry.max_crap,
+                max_unit_size: entry.max_unit_size,
+                max_file_lines: None,
+            };
+            let global = resolver.global;
+            let effective = fallow_output::HealthEffectiveThresholds {
+                max_cyclomatic: entry.max_cyclomatic.unwrap_or(global.cyclomatic),
+                max_cognitive: entry.max_cognitive.unwrap_or(global.cognitive),
+                max_crap: entry.max_crap.unwrap_or(global.crap),
+                max_unit_size: entry.max_unit_size.unwrap_or(global.unit_size),
+            };
+            for dimension in configured_dimensions(configured) {
+                self.push_inline_state(fallow_output::InlineThresholdOverrideState {
+                    status: fallow_output::ThresholdOverrideStatus::NoMatch,
+                    dimension,
+                    outstanding: Vec::new(),
+                    path: path.to_path_buf(),
+                    comment_line: entry.comment_line,
+                    function: None,
+                    line: None,
+                    col: None,
+                    configured_thresholds: configured,
+                    effective_thresholds: effective,
+                    metrics: None,
+                    reason: entry.reason.clone(),
+                });
+            }
+        }
+    }
+
+    /// Record the complexity row of the comment that applies to one unit.
+    /// The comment owns each ceiling that it sets, so a breach of a ceiling
+    /// that the comment set below the global one reads `active`.
+    pub(super) fn record_inline_complexity(
+        &mut self,
+        function: ComplexityFunctionContext<'_>,
+        comment: &CompiledInlineOverride,
+        global: GlobalHealthThresholds,
+        effective: fallow_output::HealthEffectiveThresholds,
+    ) {
+        let ComplexityFunctionContext {
+            path,
+            function,
+            line,
+            col,
+            cyclomatic,
+            cognitive,
+            line_count,
+            suppressed,
+        } = function;
+        let configured = comment.configured;
+        let touches_unit_size = configured.max_unit_size.is_some();
+        if configured.max_cyclomatic.is_none()
+            && configured.max_cognitive.is_none()
+            && !touches_unit_size
+        {
+            return;
+        }
+        let breaches = |max_cyclomatic: u16, max_cognitive: u16, max_unit_size: u32| {
+            (!suppressed && (cyclomatic > max_cyclomatic || cognitive > max_cognitive))
+                || (touches_unit_size && line_count.is_some_and(|lc| lc > max_unit_size))
+        };
+        let global_exceeded = breaches(global.cyclomatic, global.cognitive, global.unit_size);
+        let local_exceeded = breaches(
+            effective.max_cyclomatic,
+            effective.max_cognitive,
+            effective.max_unit_size,
+        );
+        let breaches_lowered = (!suppressed
+            && ((configured.max_cyclomatic.is_some()
+                && effective.max_cyclomatic < global.cyclomatic
+                && cyclomatic > effective.max_cyclomatic)
+                || (configured.max_cognitive.is_some()
+                    && effective.max_cognitive < global.cognitive
+                    && cognitive > effective.max_cognitive)))
+            || (touches_unit_size
+                && effective.max_unit_size < global.unit_size
+                && line_count.is_some_and(|lc| lc > effective.max_unit_size));
+        let outstanding =
+            if touches_unit_size && line_count.is_some_and(|lc| lc > effective.max_unit_size) {
+                vec![ThresholdOverrideDimension::Complexity]
+            } else {
+                Vec::new()
+            };
+        self.push_inline_state(fallow_output::InlineThresholdOverrideState {
+            status: override_status(global_exceeded, local_exceeded, breaches_lowered),
+            dimension: ThresholdOverrideDimension::Complexity,
+            outstanding,
+            path: path.to_path_buf(),
+            comment_line: comment.comment_line,
+            function: Some(function.to_string()),
+            line: Some(line),
+            col: Some(col),
+            configured_thresholds: configured,
+            effective_thresholds: effective,
+            metrics: Some(fallow_output::ThresholdOverrideMetrics {
+                cyclomatic,
+                cognitive,
+                crap: None,
+                line_count,
+            }),
+            reason: comment.reason.clone(),
+        });
+    }
+
+    /// Record the CRAP row of the comment that applies to one unit. `crap` is
+    /// `None` for a unit that is not scored on CRAP: the row then reads
+    /// `stale`, as a config row for a template unit does.
+    pub(super) fn record_inline_crap(
+        &mut self,
+        function: CrapFunctionContext<'_>,
+        measured: (u16, u16, Option<f64>),
+        comment: &CompiledInlineOverride,
+        global: GlobalHealthThresholds,
+        effective: fallow_output::HealthEffectiveThresholds,
+    ) {
+        let CrapFunctionContext {
+            path,
+            function,
+            line,
+            col,
+            suppressed,
+        } = function;
+        if comment.configured.max_crap.is_none() {
+            return;
+        }
+        let (cyclomatic, cognitive, crap) = measured;
+        let status = crap.map_or(fallow_output::ThresholdOverrideStatus::Stale, |crap| {
+            let breaches = |limit: f64| !suppressed && crap >= limit;
+            let local_exceeded = breaches(effective.max_crap);
+            let lowered = effective.max_crap < global.crap && local_exceeded;
+            override_status(breaches(global.crap), local_exceeded, lowered)
+        });
+        self.push_inline_state(fallow_output::InlineThresholdOverrideState {
+            status,
+            dimension: ThresholdOverrideDimension::Crap,
+            outstanding: Vec::new(),
+            path: path.to_path_buf(),
+            comment_line: comment.comment_line,
+            function: Some(function.to_string()),
+            line: Some(line),
+            col: Some(col),
+            configured_thresholds: comment.configured,
+            effective_thresholds: effective,
+            metrics: Some(fallow_output::ThresholdOverrideMetrics {
+                cyclomatic,
+                cognitive,
+                crap,
+                line_count: None,
+            }),
+            reason: comment.reason.clone(),
+        });
+    }
+
+    fn push_inline_state(&mut self, state: fallow_output::InlineThresholdOverrideState) {
+        if self
+            .inline_seen
+            .insert((state.path.clone(), state.comment_line, state.dimension))
+        {
+            self.inline_states.push(state);
+        }
+    }
+
+    /// Mutable access to the comment rows, for the `outstanding` annotation.
+    pub(super) fn inline_states_mut(
+        &mut self,
+    ) -> &mut [fallow_output::InlineThresholdOverrideState] {
+        &mut self.inline_states
+    }
+
+    /// The config rows and the comment rows, each in a stable order.
+    pub(super) fn into_rows(
+        mut self,
+        severity: impl Fn(&Path, u32) -> Option<fallow_types::output_dead_code::EffectiveSeverity>,
+    ) -> ThresholdOverrideRows {
+        let mut inline = std::mem::take(&mut self.inline_states);
+        sort_rows(&mut inline, |a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.comment_line.cmp(&b.comment_line))
+                .then(a.dimension.cmp(&b.dimension))
+        });
+        let mut threshold_findings: Vec<_> = std::mem::take(&mut self.inline_problems)
+            .into_iter()
+            .filter_map(|(path, problem)| {
+                Some(fallow_output::InvalidThresholdOverrideFinding {
+                    introduced: None,
+                    effective_severity: severity(&path, problem.line)?,
+                    path,
+                    line: problem.line,
+                    problem: problem.kind,
+                    token: problem.token,
+                })
+            })
+            .collect();
+        sort_rows(&mut threshold_findings, |a, b| {
+            a.path.cmp(&b.path).then(a.line.cmp(&b.line))
+        });
+        ThresholdOverrideRows {
+            config: self.into_states(),
+            inline,
+            threshold_findings,
+            judged: false,
+        }
+    }
+
     pub(super) fn into_states(mut self) -> Vec<fallow_output::ThresholdOverrideState> {
-        self.states.sort_by(|a, b| {
+        sort_rows(&mut self.states, |a, b| {
             a.override_index
                 .cmp(&b.override_index)
                 .then(a.path.cmp(&b.path))
@@ -584,6 +1163,14 @@ impl ThresholdOverrideStateTracker {
             reason: input.reason,
         });
     }
+}
+
+/// One file and its physical line count, for the file-length recorder.
+#[derive(Clone, Copy)]
+pub(super) struct FileLinesContext<'a> {
+    pub(super) path: &'a Path,
+    pub(super) line_count: u32,
+    pub(super) suppressed: bool,
 }
 
 /// One function's identity (path, name and position) and measured complexity
@@ -666,6 +1253,7 @@ mod tests {
             max_cognitive: None,
             max_crap: None,
             max_unit_size: None,
+            max_file_lines: None,
             reason: None,
         }];
         let resolver = ThresholdOverrideResolver::new(&overrides, global);

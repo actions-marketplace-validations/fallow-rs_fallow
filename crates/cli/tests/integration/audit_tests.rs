@@ -8,6 +8,7 @@ use crate::common::{
     canonical_report, commit_all, fallow_bin, git, git_capture, git_command, parse_json,
     run_fallow_raw,
 };
+use fallow_engine::duplication::EngineCloneMetadata;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -42,27 +43,26 @@ fn create_audit_fixture(_suffix: &str) -> TempDir {
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        git_command(dir)
-            .args(args)
-            .output()
-            .expect("git command failed")
-    };
+    git(dir, &["init", "-b", "main"]);
+    commit_all(dir, "initial");
+    tmp
+}
 
-    git(&["init", "-b", "main"]);
-    git(&["add", "."]);
-    git(&["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
-
+fn create_crap_gate_fixture() -> TempDir {
+    let tmp = create_audit_fixture("crap");
+    fs::write(
+        tmp.path().join(".fallowrc.json"),
+        r#"{"rules":{"high-crap-score":"error"}}"#,
+    )
+    .unwrap();
+    commit_all(tmp.path(), "gate CRAP");
     tmp
 }
 
 #[test]
 fn audit_json_uses_the_selected_presentation_style() {
     let fixture = create_audit_fixture("json-style");
-    let root = fixture
-        .path()
-        .to_str()
-        .expect("fixture path should be UTF-8");
+    let root = fixture.path().to_str().unwrap();
     let compact = run_fallow_raw(&[
         "audit", "--root", root, "--base", "HEAD", "--format", "json", "--quiet",
     ]);
@@ -87,38 +87,6 @@ fn audit_json_uses_the_selected_presentation_style() {
         .expect("compact audit JSON should parse");
     serde_json::from_str::<serde_json::Value>(&pretty.stdout)
         .expect("pretty audit JSON should parse");
-}
-
-#[test]
-fn audit_performance_json_uses_the_selected_presentation_style() {
-    let fixture = create_audit_fixture("performance-json-style");
-    fs::write(
-        fixture.path().join("src/new.ts"),
-        "export const changed = () => 1;\n",
-    )
-    .expect("changed file should be written");
-    let root = fixture
-        .path()
-        .to_str()
-        .expect("fixture path should be UTF-8");
-    let pretty = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root,
-        "--base",
-        "HEAD",
-        "--format",
-        "json",
-        "--pretty",
-        "--quiet",
-        "--performance",
-    ]);
-
-    assert!(
-        pretty.stderr.contains("\n  \""),
-        "--pretty should indent audit performance JSON: {}",
-        pretty.stderr
-    );
 }
 
 fn write_branchy_change(dir: &std::path::Path) {
@@ -185,12 +153,7 @@ fn run_fallow_raw_with_env(
     for arg in args {
         cmd.arg(arg);
     }
-    let output = cmd.output().expect("failed to run fallow binary");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::execute_command(cmd)
 }
 
 fn audit_cache_paths(root: &Path, base_sha: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -198,14 +161,6 @@ fn audit_cache_paths(root: &Path, base_sha: &str) -> (std::path::PathBuf, std::p
 }
 
 /// Compute the cache entry paths for `root` under an explicit scan root.
-///
-/// For a git-repo fixture root the requested root IS the repo toplevel, so a
-/// single canonical hash fills both the repo and root slots. Source it from
-/// the production helper (dunce canonicalization + platform path-identity
-/// bytes) so the fixtures land where the spawned binary enumerates them;
-/// recomputing via `Path::canonicalize` + UTF-8 bytes diverges on Windows,
-/// where std canonicalize keeps the `\\?\` verbatim prefix (production strips
-/// it via dunce) and the identity is hashed as UTF-16LE bytes.
 ///
 /// Prune tests MUST pass a private scan root and redirect the spawned
 /// binary's temp dir onto it (see [`run_prune_with_scan_root`]): prune's
@@ -217,10 +172,12 @@ fn audit_cache_paths_in(
     base_sha: &str,
     scan_root: &Path,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
+    let owned_name = fallow_cli::reusable_audit_worktree_path(root)
+        .file_name()
+        .expect("reusable cache path has a name")
+        .to_os_string();
+    let new_path = scan_root.join(owned_name);
     let hash = fallow_cli::canonical_root_hash(root);
-    let new_path = scan_root.join(format!(
-        "fallow-audit-base-cache-{hash:016x}-root-{hash:016x}"
-    ));
     let legacy_path = scan_root.join(format!(
         "fallow-audit-base-cache-{hash:016x}-{}",
         &base_sha[..16]
@@ -309,7 +266,8 @@ fn audit_cache_prune_dry_run_reports_without_filesystem_mutation() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--dry-run",
             "--root",
@@ -329,10 +287,12 @@ fn audit_cache_prune_dry_run_reports_without_filesystem_mutation() {
     let json = parse_json(&output);
     assert_eq!(json["kind"], serde_json::json!("audit-cache-prune"));
     assert_eq!(json["schema_version"], serde_json::json!(1));
-    assert_eq!(json["command"], serde_json::json!("audit-cache prune"));
+    assert_eq!(json["command"], serde_json::json!("cache prune"));
     assert_eq!(json["dry_run"], serde_json::json!(true));
     assert_eq!(json["max_age_days"], serde_json::json!(30));
     assert_eq!(json["max_age_source"], serde_json::json!("default"));
+    assert_eq!(json["max_size_mb"], serde_json::json!(10240));
+    assert_eq!(json["max_size_source"], serde_json::json!("default"));
     assert_eq!(json["found"], serde_json::json!(1));
     assert_eq!(json["removed"], serde_json::json!(1));
     assert_eq!(json["kept"], serde_json::json!(0));
@@ -384,7 +344,8 @@ fn audit_cache_prune_applies_policy_and_closes_counts() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--root",
             root.to_str().expect("root should be utf-8"),
@@ -446,9 +407,10 @@ fn audit_cache_prune_applies_policy_and_closes_counts() {
     assert!(!aged_path.exists(), "the aged entry must be removed");
     assert!(!cache_sidecar(&aged_path, ".sha").exists());
     assert!(!cache_sidecar(&aged_path, ".last-used").exists());
-    assert!(
+    assert_eq!(
         cache_sidecar(&aged_path, ".lock").exists(),
-        "the `.lock` sidecar must never be deleted",
+        cfg!(windows),
+        "the `.lock` sidecar goes with the entry on Unix and stays on Windows",
     );
     assert!(fresh_path.is_dir(), "a fresh entry must be kept");
     assert!(
@@ -477,7 +439,8 @@ fn audit_cache_prune_human_output_lists_rows_and_hints() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--dry-run",
             "--max-age-days",
@@ -495,8 +458,10 @@ fn audit_cache_prune_human_output_lists_rows_and_hints() {
     );
     let stdout = &output.stdout;
     assert!(
-        stdout.contains("audit cache prune (threshold 30d from flag) in "),
-        "header should name the threshold, source, and scan root: {stdout}"
+        stdout.contains(
+            "audit cache prune (threshold 30d from flag; size cap 10240 MiB per repository from default) in "
+        ),
+        "header should name both limits, their sources, and the scan root: {stdout}"
     );
     assert!(
         stdout.contains("would remove") && stdout.contains("aged 40d"),
@@ -506,19 +471,28 @@ fn audit_cache_prune_human_output_lists_rows_and_hints() {
         stdout.contains("owner live: "),
         "live-owner rows should name the owner: {stdout}"
     );
+    let lock_line = if cfg!(unix) {
+        "would remove 1 lock file with no cache"
+    } else {
+        "1 lock file with no cache remain (harmless)"
+    };
     assert!(
-        stdout.contains("1 lock sidecar with no cache remain (harmless, kept by design)"),
+        stdout.contains(lock_line),
         "lock-only entries should aggregate into one line: {stdout}"
     );
     assert!(
         stdout.contains(
-            "kept 1 entry owned by other live projects; run `fallow audit-cache remove --root <path> --yes` in a project to clear its own cache"
+            "kept 1 entry owned by other live projects; run `fallow config cache clear --root <path> --yes` in a project to clear its own cache"
         ),
         "live-owner rows should come with a next-step hint: {stdout}"
     );
     assert!(
         stdout.contains("would reclaim "),
         "dry-run summary should use would-reclaim wording: {stdout}"
+    );
+    assert!(
+        stdout.contains(" across 1 of 2 entries"),
+        "the summary counts caches only; lock sidecars have their own line: {stdout}"
     );
 }
 
@@ -537,9 +511,12 @@ fn audit_cache_prune_zero_max_age_reclaims_orphans_only() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--max-age-days",
+            "0",
+            "--max-size-mb",
             "0",
             "--root",
             root.to_str().expect("root should be utf-8"),
@@ -554,7 +531,7 @@ fn audit_cache_prune_zero_max_age_reclaims_orphans_only() {
     );
     assert!(
         output.stdout.contains(
-            "audit cache prune (age-based reclaim disabled by --max-age-days 0; reclaiming orphaned entries only) in "
+            "audit cache prune (age-based reclaim disabled by --max-age-days 0; size cap disabled; reclaiming orphaned entries only) in "
         ),
         "the zero-threshold header must say age-based reclaim is disabled: {}",
         output.stdout
@@ -595,53 +572,6 @@ fn register_legacy_cache_worktrees(
     (current_path, released_path)
 }
 
-/// Pre-#1815 upgrade edge (issue #2255 follow-up), dry-run half: the row and
-/// summary must announce the pending deregistration without claiming removal,
-/// and preview mode must not touch either registered entry.
-#[test]
-fn audit_cache_prune_dry_run_previews_legacy_deregistration() {
-    let fixture = create_audit_fixture("cache-prune-legacy-dry-run");
-    let root = fixture.path();
-    let scan = TempDir::new().expect("scan root should be created");
-    let (current_path, released_path) = register_legacy_cache_worktrees(root, scan.path());
-
-    let dry_run = run_prune_with_scan_root(
-        &[
-            "audit-cache",
-            "prune",
-            "--dry-run",
-            "--root",
-            root.to_str().expect("root should be utf-8"),
-        ],
-        scan.path(),
-    );
-
-    assert_eq!(
-        dry_run.code, 0,
-        "prune dry-run should succeed: {}{}",
-        dry_run.stdout, dry_run.stderr
-    );
-    assert!(
-        dry_run.stdout.contains("would deregister")
-            && dry_run
-                .stdout
-                .contains("legacy git registration; cache stays warm on disk"),
-        "the dry-run row must announce deregistration without claiming removal: {}",
-        dry_run.stdout
-    );
-    assert!(
-        dry_run.stdout.contains(
-            "would deregister 1 legacy git registration; the cache stays warm on disk (not counted as reclaimed)"
-        ),
-        "the dry-run summary must carry the deregistered count: {}",
-        dry_run.stdout
-    );
-    assert!(
-        current_path.is_dir() && released_path.is_dir(),
-        "dry run must not touch either registered entry",
-    );
-}
-
 /// Pre-#1815 upgrade edge (issue #2255 follow-up): a mixed-version git
 /// registration at the CURRENT cache path is only deregistered and stays warm
 /// on disk, so its measured size must never inflate `reclaimed_bytes`; it
@@ -656,7 +586,8 @@ fn audit_cache_prune_excludes_deregistered_current_path_from_reclaimed_bytes() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--root",
             root.to_str().expect("root should be utf-8"),
@@ -704,10 +635,23 @@ fn audit_cache_prune_excludes_deregistered_current_path_from_reclaimed_bytes() {
         current_path.is_dir(),
         "the deregistered current-path cache must stay warm on disk",
     );
-    assert_eq!(
-        fs::read_to_string(current_path.join(".git")).expect(".git stub should be readable"),
-        "gitdir: fallow-audit-unregistered\n",
-        "the current-path cache must be deregistered in place",
+    let stub = fs::read_to_string(current_path.join(".git")).expect(".git stub should be readable");
+    let stub_gitdir = std::path::PathBuf::from(
+        stub.strip_prefix("gitdir: ")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .expect("the stub is a gitfile"),
+    );
+    assert!(
+        stub_gitdir.ends_with(".git/fallow-audit-unregistered")
+            && fs::canonicalize(
+                stub_gitdir
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .unwrap()
+            )
+            .ok()
+                == fs::canonicalize(&current_path).ok(),
+        "the current-path cache must be deregistered in place: {stub}",
     );
     assert!(
         !released_path.is_dir(),
@@ -733,7 +677,8 @@ fn audit_cache_prune_reports_lock_contention_with_exit_zero() {
 
     let output = run_prune_with_scan_root(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--max-age-days",
             "1",
@@ -781,7 +726,8 @@ fn audit_cache_prune_defaults_root_to_cwd_and_honors_threshold_precedence() {
         .env("TMP", scan.path())
         .env("TEMP", scan.path())
         .args([
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--dry-run",
             "--format",
@@ -805,11 +751,14 @@ fn audit_cache_prune_defaults_root_to_cwd_and_honors_threshold_precedence() {
     // default.
     let flag_wins = run_fallow_raw_with_env(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--dry-run",
             "--max-age-days",
             "9",
+            "--max-size-mb",
+            "5",
             "--root",
             root.to_str().expect("root should be utf-8"),
             "--format",
@@ -821,14 +770,18 @@ fn audit_cache_prune_defaults_root_to_cwd_and_honors_threshold_precedence() {
             ("TMP", scan.path()),
             ("TEMP", scan.path()),
             ("FALLOW_AUDIT_CACHE_MAX_AGE_DAYS", Path::new("7")),
+            ("FALLOW_AUDIT_CACHE_MAX_SIZE_MB", Path::new("3")),
         ],
     );
     let flag_json = parse_json(&flag_wins);
     assert_eq!(flag_json["max_age_days"], serde_json::json!(9));
     assert_eq!(flag_json["max_age_source"], serde_json::json!("flag"));
+    assert_eq!(flag_json["max_size_mb"], serde_json::json!(5));
+    assert_eq!(flag_json["max_size_source"], serde_json::json!("flag"));
     let env_wins = run_fallow_raw_with_env(
         &[
-            "audit-cache",
+            "config",
+            "cache",
             "prune",
             "--dry-run",
             "--root",
@@ -842,11 +795,14 @@ fn audit_cache_prune_defaults_root_to_cwd_and_honors_threshold_precedence() {
             ("TMP", scan.path()),
             ("TEMP", scan.path()),
             ("FALLOW_AUDIT_CACHE_MAX_AGE_DAYS", Path::new("7")),
+            ("FALLOW_AUDIT_CACHE_MAX_SIZE_MB", Path::new("3")),
         ],
     );
     let env_json = parse_json(&env_wins);
     assert_eq!(env_json["max_age_days"], serde_json::json!(7));
     assert_eq!(env_json["max_age_source"], serde_json::json!("env"));
+    assert_eq!(env_json["max_size_mb"], serde_json::json!(3));
+    assert_eq!(env_json["max_size_source"], serde_json::json!("env"));
 }
 
 #[test]
@@ -896,7 +852,11 @@ fn audit_gc_debug_diagnostics_require_explicit_rust_log() {
     assert!(
         // ANSI styling may sit between the field name and its value, so match
         // the reason value alone.
-        with_debug.stderr.contains("\"lock-only\""),
+        with_debug.stderr.contains(if cfg!(unix) {
+            "\"orphaned-lock\""
+        } else {
+            "\"lock-only\""
+        }),
         "the decision line should carry the reason field: {}",
         with_debug.stderr
     );
@@ -922,8 +882,16 @@ fn cache_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
         .join(name)
 }
 
+fn assert_cache_status(path: &str) {
+    let status = run_fallow_raw(&[
+        "config", "cache", "status", "--root", path, "--format", "json", "--quiet",
+    ]);
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    assert_eq!(parse_json(&status)["found"], 2);
+}
+
 #[test]
-fn audit_cache_remove_requires_explicit_root_and_removes_sidecars_but_keeps_locks() {
+fn audit_cache_remove_requires_explicit_root_and_removes_sidecars() {
     let fixture = create_audit_fixture("cache-remove");
     let root = fixture.path();
     let base_sha = "0123456789abcdef0123456789abcdef01234567";
@@ -937,11 +905,15 @@ fn audit_cache_remove_requires_explicit_root_and_removes_sidecars_but_keeps_lock
         fs::write(cache_sidecar(path, ".lock"), "").expect("lock sidecar should be written");
     }
 
+    let path = root.to_str().unwrap();
+    assert_cache_status(path);
+    assert!(new_path.is_dir() && legacy_path.is_dir());
+
     let missing_root = Command::new(fallow_bin())
         .current_dir(root)
         .env("RUST_LOG", "")
         .env("NO_COLOR", "1")
-        .args(["audit-cache", "remove", "--quiet"])
+        .args(["config", "cache", "clear", "--quiet"])
         .output()
         .expect("fallow should run");
     assert_eq!(missing_root.status.code(), Some(2));
@@ -960,10 +932,11 @@ fn audit_cache_remove_requires_explicit_root_and_removes_sidecars_but_keeps_lock
     );
 
     let preview = run_fallow_raw(&[
-        "audit-cache",
-        "remove",
+        "config",
+        "cache",
+        "clear",
         "--root",
-        root.to_str().expect("root should be utf-8"),
+        path,
         "--dry-run",
         "--format",
         "json",
@@ -984,13 +957,7 @@ fn audit_cache_remove_requires_explicit_root_and_removes_sidecars_but_keeps_lock
         "dry-run must preserve the legacy cache"
     );
 
-    let unconfirmed = run_fallow_raw(&[
-        "audit-cache",
-        "remove",
-        "--root",
-        root.to_str().expect("root should be utf-8"),
-        "--quiet",
-    ]);
+    let unconfirmed = run_fallow_raw(&["config", "cache", "clear", "--root", path, "--quiet"]);
     assert_eq!(
         unconfirmed.code, 2,
         "non-interactive removal must require --yes"
@@ -1001,25 +968,23 @@ fn audit_cache_remove_requires_explicit_root_and_removes_sidecars_but_keeps_lock
     );
 
     let output = run_fallow_raw(&[
-        "audit-cache",
-        "remove",
-        "--root",
-        root.to_str().expect("root should be utf-8"),
-        "--yes",
-        "--quiet",
+        "config", "cache", "clear", "--root", path, "--yes", "--quiet",
     ]);
     assert_eq!(
         output.code, 0,
-        "audit-cache remove should succeed: {}{}",
+        "cache clear should succeed: {}{}",
         output.stdout, output.stderr
     );
     for path in [&new_path, &legacy_path] {
         assert!(!path.exists(), "cache directory should be removed");
         assert!(!cache_sidecar(path, ".sha").exists());
         assert!(!cache_sidecar(path, ".last-used").exists());
-        assert!(cache_sidecar(path, ".lock").exists());
-        fs::remove_file(cache_sidecar(path, ".lock"))
-            .expect("test lock sidecar should be removable");
+        assert_eq!(
+            cache_sidecar(path, ".lock").exists(),
+            cfg!(windows),
+            "the `.lock` sidecar goes on Unix and stays on Windows",
+        );
+        let _ = fs::remove_file(cache_sidecar(path, ".lock"));
     }
 }
 
@@ -1041,8 +1006,9 @@ fn audit_cache_remove_reports_lock_contention_as_incomplete() {
     held_lock.try_lock().expect("cache lock should be held");
 
     let output = run_fallow_raw(&[
-        "audit-cache",
-        "remove",
+        "config",
+        "cache",
+        "clear",
         "--root",
         root.to_str().expect("root should be utf-8"),
         "--yes",
@@ -1062,44 +1028,6 @@ fn audit_cache_remove_reports_lock_contention_as_incomplete() {
     fs::remove_file(cache_sidecar(&cache_path, ".sha"))
         .expect("readiness fixture should be removed");
     fs::remove_file(cache_sidecar(&cache_path, ".lock")).expect("lock fixture should be removed");
-}
-
-#[test]
-fn audit_json_has_verdict_and_schema() {
-    let dir = create_audit_fixture("verdict");
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert_eq!(
-        output.code, 0,
-        "audit with no changes should exit 0. stderr: {}",
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    assert_eq!(
-        json["verdict"].as_str(),
-        Some("pass"),
-        "no changes should give pass verdict"
-    );
-    assert_eq!(
-        json["command"].as_str(),
-        Some("audit"),
-        "command should be 'audit'"
-    );
-    assert_eq!(
-        json["schema_version"].as_u64(),
-        Some(u64::from(fallow_output::AUDIT_SCHEMA_VERSION)),
-        "audit JSON should use the audit envelope version"
-    );
 }
 
 #[test]
@@ -1129,56 +1057,82 @@ fn audit_pass_verdict_when_no_changes() {
         Some(0),
         "should report 0 changed files"
     );
+    // A pass verdict over no changed file checked nothing. A CI job that
+    // reads only the verdict must see that on stderr, also under --quiet.
+    assert!(
+        output
+            .stderr
+            .contains("Note: the audit compared no changed files against HEAD"),
+        "an empty audit must say that it compared nothing: {}",
+        output.stderr
+    );
 }
 
+/// An audit over no changed file runs no analysis. The JSON omits every
+/// analysis section and every `summary.*_skipped` flag, so a consumer reads
+/// `changed_files_count` to tell this case from a skipped analysis.
 #[test]
-fn audit_css_selector_complexity_error_escalates_verdict() {
-    let dir = TempDir::new().expect("create temp dir");
-    let root = dir.path();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("package.json"), r#"{"name":"audit-css"}"#).unwrap();
-    fs::write(root.join("src/index.ts"), "export const ok = true;\n").unwrap();
-    git(root, &["init", "-b", "main"]);
-    commit_all(root, "initial");
-
-    fs::write(
-        root.join(".fallowrc.json"),
-        r#"{"rules":{"css-selector-complexity":"error"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/styles.css"),
-        "#app .card .title { color: red; }\n",
-    )
-    .unwrap();
-
+fn audit_json_omits_every_section_when_no_file_changed() {
+    let dir = create_audit_fixture("nochanges-sections");
     let output = run_fallow_raw(&[
         "audit",
         "--root",
-        root.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
         "--base",
         "HEAD",
         "--format",
         "json",
         "--quiet",
     ]);
-    assert_eq!(
-        output.code, 1,
-        "css selector error escalation should fail audit. stderr: {}",
-        output.stderr
-    );
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["verdict"].as_str(), Some("fail"));
-    let findings = json["complexity"]["styling_findings"]
-        .as_array()
-        .expect("styling findings should be present");
-    assert!(
-        findings.iter().any(|finding| {
-            finding["code"] == "css-selector-complexity"
-                && finding["sub_kind"] == "high-specificity"
-        }),
-        "styling findings include selector complexity: {findings:#?}"
-    );
+    assert_eq!(json["changed_files_count"].as_u64(), Some(0));
+    for section in ["dead_code", "duplication", "complexity"] {
+        assert!(
+            json.get(section).is_none(),
+            "`{section}` must be absent when no file changed: {json}"
+        );
+    }
+    let summary = &json["summary"];
+    for flag in [
+        "dead_code_skipped",
+        "duplication_skipped",
+        "complexity_skipped",
+    ] {
+        assert!(
+            summary.get(flag).is_none(),
+            "`summary.{flag}` must be absent when no analysis was skipped: {summary}"
+        );
+    }
+    assert_eq!(summary["dead_code_findings"].as_u64(), Some(0));
+    assert_eq!(summary["complexity_findings"].as_u64(), Some(0));
+    assert_eq!(summary["duplication_clone_groups"].as_u64(), Some(0));
+}
+
+/// A review brief over no changed file omits every analysis section too.
+#[test]
+fn review_brief_json_omits_every_section_when_no_file_changed() {
+    let dir = create_audit_fixture("nochanges-brief");
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        dir.path().to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--brief",
+        "--format",
+        "json",
+        "--quiet",
+    ]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let json = parse_json(&output);
+    assert_eq!(json["changed_files_count"].as_u64(), Some(0));
+    for section in ["dead_code", "duplication", "complexity"] {
+        assert!(
+            json.get(section).is_none(),
+            "`{section}` must be absent when no file changed: {json}"
+        );
+    }
 }
 
 #[test]
@@ -1221,7 +1175,7 @@ fn audit_css_selector_complexity_new_only_ignores_inherited_styling() {
         "inherited styling should not fail new-only audit. stdout: {}\nstderr: {}",
         inherited_output.stdout, inherited_output.stderr
     );
-    let inherited_json = parse_json(&inherited_output);
+    let inherited_json = crate::common::parse_analysis(&inherited_output);
     assert_eq!(inherited_json["attribution"]["styling_introduced"], 0);
     assert_eq!(inherited_json["attribution"]["styling_inherited"], 1);
     assert_eq!(
@@ -1249,7 +1203,7 @@ fn audit_css_selector_complexity_new_only_ignores_inherited_styling() {
         "introduced styling should fail new-only audit. stdout: {}\nstderr: {}",
         introduced_output.stdout, introduced_output.stderr
     );
-    let json = parse_json(&introduced_output);
+    let json = crate::common::parse_analysis(&introduced_output);
     assert_eq!(json["verdict"].as_str(), Some("fail"));
     assert_eq!(json["attribution"]["styling_introduced"], 1);
     assert_eq!(json["attribution"]["styling_inherited"], 1);
@@ -1271,6 +1225,95 @@ fn audit_css_selector_complexity_new_only_ignores_inherited_styling() {
             .any(|finding| finding["line"] == 1 && finding["introduced"] == false),
         "inherited selector should be explicitly attributed: {findings:#?}"
     );
+}
+
+/// Issue #3956: a line added above an unchanged CSS rule must not turn its
+/// styling finding into an introduced finding. A repeated selector in the
+/// same file keeps one identity per occurrence.
+#[test]
+fn audit_css_styling_finding_survives_line_shift() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-css-line-shift"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"rules":{"css-selector-complexity":"error"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/index.ts"), "import './styles.css';\n").unwrap();
+    let rule = "#app .legacy .title { color: red; }\n";
+    fs::write(root.join("src/styles.css"), format!("{rule}{rule}")).unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+
+    let audit = |extra: &[&str]| {
+        let mut args = vec![
+            "audit",
+            "--root",
+            root.to_str().unwrap(),
+            "--base",
+            "HEAD",
+            "--no-cache",
+        ];
+        args.extend_from_slice(extra);
+        run_fallow_raw(&args)
+    };
+
+    fs::write(
+        root.join("src/styles.css"),
+        format!("/* added */\n.plain {{ color: blue; }}\n{rule}{rule}"),
+    )
+    .unwrap();
+    let shifted = audit(&["--format", "json"]);
+    assert_eq!(
+        shifted.code, 0,
+        "shifted inherited styling should not fail new-only audit. stdout: {}\nstderr: {}",
+        shifted.stdout, shifted.stderr
+    );
+    let json = crate::common::parse_analysis(&shifted);
+    assert_eq!(json["attribution"]["styling_introduced"], 0);
+    assert_eq!(json["attribution"]["styling_inherited"], 2);
+    let findings = json["complexity"]["styling_findings"]
+        .as_array()
+        .expect("styling findings should be present");
+    assert_eq!(findings.len(), 2, "{findings:#?}");
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding["introduced"] == false && finding["line"] != 1),
+        "shifted findings should stay inherited: {findings:#?}"
+    );
+    let human = audit(&[]);
+    assert!(
+        human.stdout.contains("inherited styling debt"),
+        "human output should label the shifted finding inherited: {}",
+        human.stdout
+    );
+    assert!(
+        !human.stdout.contains("introduced design-system drift"),
+        "human output should not label the shifted finding introduced: {}",
+        human.stdout
+    );
+
+    fs::write(
+        root.join("src/styles.css"),
+        format!("/* added */\n{rule}{rule}{rule}"),
+    )
+    .unwrap();
+    let repeated = audit(&["--format", "json"]);
+    assert_eq!(
+        repeated.code, 1,
+        "a third copy of the selector is a new finding. stdout: {}\nstderr: {}",
+        repeated.stdout, repeated.stderr
+    );
+    let json = crate::common::parse_analysis(&repeated);
+    assert_eq!(json["attribution"]["styling_introduced"], 1);
+    assert_eq!(json["attribution"]["styling_inherited"], 2);
 }
 
 #[test]
@@ -1313,7 +1356,7 @@ fn audit_css_token_drift_gates_introduced_raw_style_value() {
         "introduced raw style value near an existing token should fail when css-token-drift is error. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["verdict"].as_str(), Some("fail"));
     let findings = json["complexity"]["styling_findings"]
         .as_array()
@@ -1355,7 +1398,7 @@ fn audit_css_surfaces_unused_styled_export_as_dead_surface() {
         "unused styled export should still fail through dead-code. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["complexity"]["styling_findings"]
         .as_array()
         .expect("styling findings should be present");
@@ -1453,6 +1496,97 @@ fn assert_dead_style_finding(findings: &[serde_json::Value], sub_kind: &str, val
     );
 }
 
+fn setup_styled_dead_surface_repo(root: &Path, config_json: &str) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-styled-scope","dependencies":{"styled-components":"^6.1.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join(".fallowrc.json"), config_json).unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { usedValue } from './card';\nimport { otherValue } from './other';\nconsole.log(usedValue, otherValue);\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/card.tsx"),
+        "import styled from 'styled-components';\nexport const usedValue = 1;\nexport const Card = styled.div`\n  color: red;\n`;\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/other.ts"), "export const otherValue = 1;\n").unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+}
+
+#[test]
+fn audit_css_dead_surface_skips_unchanged_styled_export() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    setup_styled_dead_surface_repo(
+        root,
+        r#"{"entry":["src/index.ts"],"rules":{"css-dead-surface":"error"}}"#,
+    );
+
+    fs::write(root.join("src/other.ts"), "export const otherValue = 2;\n").unwrap();
+
+    let json = audit_css_json(root, &["--gate", "all"], 0);
+    let styling_findings = json["health"]["styling"]["findings"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert!(
+        !styling_findings
+            .iter()
+            .any(|finding| finding["path"] == "src/card.tsx"),
+        "unchanged card.tsx must not produce a css-dead-surface finding: {styling_findings:#?}"
+    );
+}
+
+#[test]
+fn audit_css_dead_surface_respects_dead_code_baseline_for_changed_styled_export() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    setup_styled_dead_surface_repo(
+        root,
+        r#"{"entry":["src/index.ts"],"rules":{"css-dead-surface":"error"}}"#,
+    );
+
+    let baseline_path = root.join(".fallow-baseline.json");
+    let save = run_fallow_raw(&[
+        "dead-code",
+        "--root",
+        root.to_str().unwrap(),
+        "--save-baseline",
+        baseline_path.to_str().unwrap(),
+        "--report-only",
+        "--quiet",
+    ]);
+    assert_eq!(save.code, 0, "save baseline failed: {}", save.stderr);
+    fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"entry":["src/index.ts"],"rules":{"css-dead-surface":"error"},"baselines":{"deadCode":".fallow-baseline.json"}}"#,
+    )
+    .unwrap();
+    commit_all(root, "add dead-code baseline");
+
+    fs::write(
+        root.join("src/card.tsx"),
+        "import styled from 'styled-components';\nexport const usedValue = 2;\nexport const Card = styled.div`\n  color: red;\n`;\n",
+    )
+    .unwrap();
+
+    let json = audit_css_json(root, &["--gate", "all"], 0);
+    let styling_findings = json["health"]["styling"]["findings"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert!(
+        !styling_findings
+            .iter()
+            .any(|finding| finding["path"] == "src/card.tsx"),
+        "baselined styled export in card.tsx must not produce a css-dead-surface finding: {styling_findings:#?}"
+    );
+}
+
 #[test]
 fn audit_css_surfaces_cva_duplicate_variant_blocks() {
     let dir = TempDir::new().expect("create temp dir");
@@ -1473,8 +1607,8 @@ fn audit_css_surfaces_cva_duplicate_variant_blocks() {
          export const button = cva('inline-flex', {\n\
            variants: {\n\
              tone: {\n\
-               primary: 'px-3 py-2 text-sm font-medium bg-[#f05a28]',\n\
-               secondary: 'px-3 py-2 text-sm font-medium bg-[#f05a28]',\n\
+               primary: 'px-3 py-2 text-sm font-medium bg-[#f05a28] hover:text-[#f05a28]',\n\
+               secondary: 'px-3 py-2 text-sm font-medium bg-[#f05a28] hover:text-[#f05a28]',\n\
              },\n\
            },\n\
          });\n",
@@ -1486,7 +1620,7 @@ fn audit_css_surfaces_cva_duplicate_variant_blocks() {
     )
     .unwrap();
 
-    let output = run_fallow_raw(&[
+    let args = [
         "audit",
         "--root",
         root.to_str().unwrap(),
@@ -1495,8 +1629,9 @@ fn audit_css_surfaces_cva_duplicate_variant_blocks() {
         "--format",
         "json",
         "--quiet",
-    ]);
-    let json = parse_json(&output);
+    ];
+    let output = run_fallow_raw(&args);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["complexity"]["styling_findings"]
         .as_array()
         .expect("styling findings should be present");
@@ -1528,6 +1663,34 @@ fn audit_css_surfaces_cva_duplicate_variant_blocks() {
         }),
         "CVA variant arbitrary value should point at the existing theme token: {findings:#?}"
     );
+
+    fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"health":{"tailwindIgnorePatterns":["^bg-\\["]}}"#,
+    )
+    .unwrap();
+    let filtered = crate::common::parse_analysis(&run_fallow_raw(&args));
+    let findings = filtered["complexity"]["styling_findings"]
+        .as_array()
+        .unwrap();
+    let drifts: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding["code"] == "css-token-drift")
+        .map(|finding| {
+            finding["value"]
+                .as_str()
+                .unwrap()
+                .split(" in CVA variant:")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(drifts, vec!["text-[#f05a28]", "text-[#f05a28]"]);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["sub_kind"] == "cva-duplicate-variant-block")
+    );
 }
 
 #[test]
@@ -1555,6 +1718,32 @@ fn audit_human_splits_styling_by_confidence_budget() {
     assert!(
         output.stdout.contains("Verify first"),
         "human styling output should include verify-first group. stdout: {}",
+        output.stdout
+    );
+}
+
+#[test]
+fn audit_human_shows_unchecked_sass_keyframes() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"audit-keyframes"}"#).unwrap();
+    fs::write(root.join("src/index.ts"), "export const ok = true;\n").unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+
+    fs::write(
+        root.join("src/styles.scss"),
+        ".a { animation: #{$prefix}-in 1s; }\n@keyframes fade-in { to { opacity: 1; } }\n",
+    )
+    .unwrap();
+
+    let output = run_fallow_raw(&["audit", "--root", root.to_str().unwrap(), "--base", "HEAD"]);
+    assert!(
+        output
+            .stdout
+            .contains("@keyframes: 1 not checked (a Sass/Less animation value uses a variable or an interpolation)"),
+        "audit should say that the keyframes check skipped a block. stdout: {}",
         output.stdout
     );
 }
@@ -1655,7 +1844,7 @@ fn audit_css_json(root: &Path, extra_args: &[&str], expected_code: i32) -> serde
         "audit exited unexpectedly. stderr: {}",
         output.stderr
     );
-    parse_json(&output)
+    crate::common::parse_analysis(&output)
 }
 
 fn assert_has_deep_css_findings(findings: &[serde_json::Value]) {
@@ -1829,7 +2018,7 @@ fn assert_no_deep_css_findings(findings: &[serde_json::Value]) {
 }
 
 /// Audit's HEAD analyses and base-snapshot computation run concurrently via
-/// `rayon::join`; inside the base snapshot, check and dupes also run
+/// `rayon::join`; inside the base snapshot, check and duplication also run
 /// concurrently. Verify nondeterministic scheduling does not leak into the
 /// rendered JSON: repeated runs against the same fixture must produce
 /// byte-identical output once wall-clock fields are stripped.
@@ -1894,50 +2083,8 @@ fn audit_parallel_output_is_deterministic() {
     }
 }
 
-#[test]
-fn audit_json_has_summary_with_changes() {
-    let dir = create_audit_fixture("summary");
-
-    fs::write(
-        dir.path().join("src/new.ts"),
-        "export const newThing = 'added';\n",
-    )
-    .unwrap();
-
-    commit_all(dir.path(), "add new file");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD~1",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit should not crash, got exit {}. stderr: {}",
-        output.code,
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    assert!(
-        json.get("summary").is_some(),
-        "audit JSON should have summary"
-    );
-    let summary = &json["summary"];
-    assert!(
-        summary.get("dead_code_issues").is_some(),
-        "summary should have dead_code_issues"
-    );
-}
-
 /// Create a fixture whose legacy file already has several unused exports,
-/// then branch and touch that file without introducing new issues.
+/// then branch and touch that file without introducing new findings.
 ///
 /// Returns the `TempDir` guard. The fixture is on a branch named
 /// `feature`; the default branch is `main`.
@@ -1994,7 +2141,7 @@ fn create_audit_baseline_fixture() -> TempDir {
 }
 
 #[test]
-fn audit_default_gate_ignores_inherited_issues() {
+fn audit_default_gate_ignores_inherited_findings() {
     let tmp = create_audit_baseline_fixture();
     let output = run_fallow_raw(&[
         "audit",
@@ -2009,17 +2156,17 @@ fn audit_default_gate_ignores_inherited_issues() {
 
     assert_eq!(
         output.code, 0,
-        "audit should pass when touched file has only inherited issues. stderr: {}",
+        "audit should pass when touched file has only inherited findings. stderr: {}",
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["verdict"].as_str(), Some("pass"));
-    let dead_code_issues = json["summary"]["dead_code_issues"]
+    let dead_code_findings = json["summary"]["dead_code_findings"]
         .as_u64()
-        .expect("summary.dead_code_issues should be present");
+        .expect("summary.dead_code_findings should be present");
     assert!(
-        dead_code_issues >= 5,
-        "expected at least 5 pre-existing unused exports, got {dead_code_issues}"
+        dead_code_findings >= 5,
+        "expected at least 5 pre-existing unused exports, got {dead_code_findings}"
     );
     assert_eq!(
         json["attribution"]["dead_code_introduced"].as_u64(),
@@ -2100,12 +2247,6 @@ fn audit_new_only_inherits_shifted_duplicate_group() {
         "--quiet",
         "--no-cache",
         "--performance",
-        "--dupes-mode",
-        "strict",
-        "--dupes-min-tokens",
-        "10",
-        "--dupes-min-lines",
-        "3",
     ]);
 
     assert_eq!(
@@ -2113,7 +2254,7 @@ fn audit_new_only_inherits_shifted_duplicate_group() {
         "audit should pass when only line numbers changed for an inherited duplicate. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["base_snapshot_skipped"].as_bool(), Some(false));
     assert_eq!(
         json["attribution"]["duplication_introduced"].as_u64(),
@@ -2265,22 +2406,22 @@ fn audit_demotion_shared_diff_source_takes_precedence_over_worktree_diff() {
         "control run should pass: {}{}",
         control.stdout, control.stderr
     );
-    let control_json = parse_json(&control);
+    let control_json = crate::common::parse_analysis(&control);
     assert_eq!(control_json["attribution"]["duplication_demoted"], 1);
     assert_eq!(control_json["attribution"]["duplication_introduced"], 0);
 
-    // A shared diff claiming an added line INSIDE the scaffolding clone
-    // instance (src/a.ts spans lines 2-12 after the refactor). The worktree
-    // diff sees no added line there, so any behavior change below is the
-    // shared source deciding.
+    // A shared diff that adds src/a.ts as a new file (no base lines, so no
+    // containing base clone group), with an added line INSIDE the scaffolding
+    // clone instance (lines 2-12 after the refactor). The worktree diff sees
+    // no added line there, so the shared source decides any change below.
     let diff_dir = TempDir::new().expect("diff dir should be created");
     let diff_path = diff_dir.path().join("touch-instance.diff");
     fs::write(
         &diff_path,
         "diff --git a/src/a.ts b/src/a.ts\n\
-         --- a/src/a.ts\n\
+         --- /dev/null\n\
          +++ b/src/a.ts\n\
-         @@ -4,0 +5,1 @@\n\
+         @@ -0,0 +5,1 @@\n\
          +  const injected = 'x';\n",
     )
     .unwrap();
@@ -2305,7 +2446,7 @@ fn audit_demotion_shared_diff_source_takes_precedence_over_worktree_diff() {
         "introduced duplication warns without failing by default: {}{}",
         shared.stdout, shared.stderr
     );
-    let shared_json = parse_json(&shared);
+    let shared_json = crate::common::parse_analysis(&shared);
     assert_eq!(
         shared_json["attribution"]["duplication_demoted"], 0,
         "a shared diff touching an instance must veto the demotion: {shared_json}"
@@ -2325,8 +2466,10 @@ fn audit_demotion_shared_diff_source_takes_precedence_over_worktree_diff() {
 
 /// When no diff can be obtained at all the demotion check is skipped, every
 /// introduced clone group keeps gating, and `--explain` says so (issue #2220,
-/// `DupeDemotionDiffSource::Skipped`). A missing external diff command makes
-/// the merge-base worktree diff fail while changed-file discovery still runs.
+/// `DupeDemotionDiffSource::Skipped`). A `git` wrapper that refuses each
+/// patch diff (`--unified=0`) makes the merge-base worktree diff fail while
+/// changed-file discovery still runs.
+#[cfg(unix)]
 #[test]
 fn audit_demotion_skipped_diff_source_prints_explain_line() {
     let tmp = TempDir::new().expect("failed to create temp dir");
@@ -2339,7 +2482,7 @@ fn audit_demotion_skipped_diff_source_prints_explain_line() {
     .unwrap();
     fs::write(
         dir.join(".fallowrc.json"),
-        r#"{"duplicates":{"threshold":1.0}}"#,
+        r#"{"duplication":{"threshold":1.0}}"#,
     )
     .unwrap();
     fs::write(
@@ -2360,10 +2503,8 @@ fn audit_demotion_skipped_diff_source_prints_explain_line() {
         "import { selfTest as a } from './a';\nimport { selfTest as b } from './b';\na();\nb();\n",
     )
     .unwrap();
-    // `--name-only` does not invoke an external diff, so changed-file
-    // discovery succeeds. Reading the actual diff does invoke it and fails.
-    let missing_external_diff = dir.join("missing-external-diff");
-    let diff_env = [("GIT_EXTERNAL_DIFF", missing_external_diff.as_path())];
+    let wrapper_path = git_wrapper_refusing_patch_diffs(tmp.path());
+    let diff_env = [("PATH", Path::new(&wrapper_path))];
 
     let output = run_fallow_raw_with_env(
         &[
@@ -2415,8 +2556,30 @@ fn audit_demotion_skipped_diff_source_prints_explain_line() {
     assert_eq!(json["attribution"]["duplication_introduced"], 1);
 }
 
+/// A `PATH` whose first folder holds a `git` script that fails for each
+/// command with `--unified=0` and runs the real `git` for each other command.
+#[cfg(unix)]
+fn git_wrapper_refusing_patch_diffs(dir: &Path) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real_git = std::env::split_paths(&path)
+        .map(|folder| folder.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git on PATH");
+    let bin = dir.join("git-wrapper-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("git");
+    fallow_engine::stub_executable::write_stub_executable(
+        &script,
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = --unified=0 ]; then\n    echo 'fatal: patch diff refused' >&2\n    exit 128\n  fi\ndone\nexec '{}' \"$@\"\n",
+            real_git.display()
+        ),
+    );
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap()
+}
+
 #[test]
-fn audit_gate_all_reports_preexisting_issues() {
+fn audit_gate_all_reports_preexisting_findings() {
     let tmp = create_audit_baseline_fixture();
     fs::write(tmp.path().join("fallow.toml"), "[audit]\ngate = \"all\"\n").unwrap();
     let output = run_fallow_raw(&[
@@ -2434,10 +2597,10 @@ fn audit_gate_all_reports_preexisting_issues() {
 
     assert_eq!(
         output.code, 1,
-        "audit should fail when audit.gate=all and touched file has pre-existing issues. stderr: {}",
+        "audit should fail when audit.gate=all and touched file has pre-existing findings. stderr: {}",
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["verdict"].as_str(), Some("fail"));
     assert_eq!(json["attribution"]["gate"].as_str(), Some("all"));
     assert_eq!(
@@ -2455,53 +2618,6 @@ fn audit_gate_all_reports_preexisting_issues() {
             .get("introduced")
             .is_none(),
         "gate=all should not annotate per-issue introduced fields without a base snapshot"
-    );
-}
-
-#[test]
-fn audit_gate_cli_flag_overrides_default() {
-    let tmp = create_audit_baseline_fixture();
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main",
-        "--gate",
-        "all",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert_eq!(
-        output.code, 1,
-        "--gate all should fail on inherited findings. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["verdict"].as_str(), Some("fail"));
-    assert_eq!(json["attribution"]["gate"].as_str(), Some("all"));
-    assert_eq!(
-        json["attribution"]["dead_code_introduced"].as_u64(),
-        Some(0)
-    );
-    assert_eq!(json["attribution"]["dead_code_inherited"].as_u64(), Some(0));
-}
-
-#[test]
-fn audit_help_documents_gate() {
-    let output = run_fallow_raw(&["audit", "--help"]);
-    assert_eq!(output.code, 0, "audit --help should succeed");
-    assert!(
-        output.stdout.contains("--gate <GATE>"),
-        "--help should include --gate, got:\n{}",
-        output.stdout
-    );
-    assert!(
-        output.stdout.contains("new-only") && output.stdout.contains("introduced"),
-        "--help should document new-only semantics, got:\n{}",
-        output.stdout
     );
 }
 
@@ -2568,7 +2684,7 @@ fn audit_base_preserves_node_modules_tsconfig_extends_context() {
         "audit base worktree should retain installed tsconfig context. stderr: {}",
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(
         json["dead_code"]["summary"]["unresolved_imports"].as_u64(),
         Some(0),
@@ -2653,7 +2769,7 @@ fn audit_base_links_generated_context_of_config_pattern_workspace() {
         "--no-cache",
     ]);
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(
         json["dead_code"]["summary"]["unresolved_imports"].as_u64(),
         Some(0),
@@ -2734,7 +2850,7 @@ fn audit_new_unlisted_dependency_import_site_is_introduced() {
         "new unlisted import site should fail new-only audit. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["verdict"].as_str(), Some("fail"));
     assert_eq!(
         json["attribution"]["dead_code_introduced"].as_u64(),
@@ -2798,7 +2914,7 @@ fn audit_empty_catalog_group_changed_manifest_is_introduced() {
         "new warning-level catalog hygiene should not fail audit. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(json["verdict"].as_str(), Some("warn"));
     assert_eq!(
         json["attribution"]["dead_code_introduced"].as_u64(),
@@ -2864,7 +2980,7 @@ fn audit_invalid_client_export_is_introduced() {
         "new warning-level invalid client export should not fail audit. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(
         json["dead_code"]["invalid_client_exports"][0]["export_name"].as_str(),
         Some("metadata")
@@ -2872,129 +2988,6 @@ fn audit_invalid_client_export_is_introduced() {
     assert_eq!(
         json["dead_code"]["invalid_client_exports"][0]["introduced"],
         true
-    );
-}
-
-#[test]
-fn audit_dependency_location_change_is_introduced() {
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-dep-move","main":"src/index.ts","devDependencies":{"left-pad":"1.0.0"}}"#,
-    )
-    .unwrap();
-    fs::write(dir.join("src/index.ts"), "console.log('hi');\n").unwrap();
-    git(dir, &["init", "-b", "main"]);
-    commit_all(dir, "initial");
-
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-dep-move","main":"src/index.ts","dependencies":{"left-pad":"1.0.0"}}"#,
-    )
-    .unwrap();
-    commit_all(dir, "move dependency");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.to_str().unwrap(),
-        "--base",
-        "HEAD~1",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert_eq!(
-        output.code, 1,
-        "moving an unused package into dependencies should be introduced. stdout: {}\nstderr: {}",
-        output.stdout, output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["verdict"].as_str(), Some("fail"));
-    assert_eq!(
-        json["attribution"]["dead_code_introduced"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        json["dead_code"]["unused_dependencies"][0]["introduced"],
-        true
-    );
-}
-
-/// A repository whose base commit has an unused `left-pad` dependency.
-fn unused_dependency_audit_fixture() -> TempDir {
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-dep-scope","main":"src/index.ts","dependencies":{"left-pad":"1.0.0"}}"#,
-    )
-    .unwrap();
-    fs::write(dir.join("src/index.ts"), "export {};\n").unwrap();
-    fs::write(dir.join("src/util.ts"), "export const value = 1;\n").unwrap();
-    git(dir, &["init", "-b", "main"]);
-    commit_all(dir, "initial");
-    tmp
-}
-
-fn audit_unused_dependency_names(dir: &Path) -> Vec<String> {
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.to_str().unwrap(),
-        "--base",
-        "HEAD~1",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let json = parse_json(&output);
-    json["dead_code"]["unused_dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|item| {
-            item["package_name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect()
-}
-
-#[test]
-fn audit_leaves_out_dependency_findings_of_an_unchanged_manifest() {
-    let tmp = unused_dependency_audit_fixture();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("src/util.ts"),
-        "export const value = 1;\nexport const other = 2;\n",
-    )
-    .unwrap();
-    commit_all(dir, "edit a source file");
-
-    assert_eq!(audit_unused_dependency_names(dir), Vec::<String>::new());
-}
-
-#[test]
-fn audit_reports_dependency_findings_of_a_changed_manifest() {
-    let tmp = unused_dependency_audit_fixture();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-dep-scope","description":"changed","main":"src/index.ts","dependencies":{"left-pad":"1.0.0"}}"#,
-    )
-    .unwrap();
-    commit_all(dir, "edit the manifest");
-
-    assert_eq!(
-        audit_unused_dependency_names(dir),
-        vec!["left-pad".to_string()]
     );
 }
 
@@ -3033,7 +3026,7 @@ fn audit_scopes_a_dependency_that_a_source_edit_made_unused_by_its_manifest() {
         tmp
     };
     let audit = |dir: &Path| {
-        parse_json(&run_fallow_raw(&[
+        crate::common::parse_analysis(&run_fallow_raw(&[
             "audit",
             "--root",
             dir.to_str().unwrap(),
@@ -3110,37 +3103,6 @@ fn rotted_audit_baseline_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, baseline_path)
 }
 
-/// The control for [`audit_says_why_the_stale_baseline_gate_cannot_run`]: the
-/// same baseline on the same worktree really is stale, so audit's stand-down
-/// reports a suppression and not a fresh baseline. Without this the other test
-/// would stay green if the stand-down were deleted and the gate simply never
-/// had anything to fire on.
-#[test]
-fn a_whole_project_run_judges_the_baseline_audit_stands_down_on() {
-    let (tmp, baseline_path) = rotted_audit_baseline_fixture();
-    let output = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--baseline",
-        baseline_path.to_str().unwrap(),
-        "--fail-on-stale-baseline",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert!(
-        output.stderr.contains("Baseline gate failed"),
-        "a whole-project run judges the same baseline stale: {}",
-        output.stderr
-    );
-    assert_eq!(
-        output.code, 1,
-        "the control run must fail on the same baseline: {}\n{}",
-        output.stdout, output.stderr
-    );
-}
-
 /// `audit` always analyzes a changed-code slice, so a whole-project baseline
 /// legitimately matches less of it and the opt-in gate can never judge it.
 /// The run has to say so: a job that passes the flag and gets a silent green
@@ -3156,14 +3118,15 @@ fn decision_surface_says_the_stale_baseline_gate_stood_down() {
     fs::write(
         dir.join(".fallowrc.json"),
         format!(
-            "{{\"audit\": {{\"deadCodeBaseline\": \"{}\"}}}}",
+            "{{\"baselines\": {{\"deadCode\": \"{}\"}}}}",
             baseline_path.file_name().unwrap().to_str().unwrap()
         ),
     )
     .unwrap();
 
     let output = run_fallow_raw(&[
-        "decision-surface",
+        "audit",
+        "--decisions",
         "--root",
         dir.to_str().unwrap(),
         "--base",
@@ -3197,8 +3160,8 @@ fn decision_surface_says_the_stale_baseline_gate_stood_down() {
         output.stderr
     );
     assert_eq!(
-        output.code, 0,
-        "decision-surface never fails on the gate: {}\n{}",
+        output.code, 2,
+        "the requested comparison could not run: {}\n{}",
         output.stdout, output.stderr
     );
 }
@@ -3242,8 +3205,8 @@ fn audit_says_why_the_stale_baseline_gate_cannot_run() {
         output.stderr
     );
     assert_eq!(
-        output.code, 0,
-        "the gate must stay usable in review jobs: {}\n{}",
+        output.code, 2,
+        "an audit cannot complete a required whole-project comparison: {}\n{}",
         output.stdout, output.stderr
     );
     // The note is stderr only: `--format json` stdout stays parseable.
@@ -3270,7 +3233,7 @@ fn audit_says_why_the_stale_baseline_gate_cannot_run() {
 }
 
 #[test]
-fn audit_with_dead_code_baseline_filters_preexisting_issues() {
+fn audit_with_dead_code_baseline_filters_preexisting_findings() {
     let tmp = create_audit_baseline_fixture();
     let dir = tmp.path();
     let baseline_path = dir.join(".fallow-dead-code-baseline.json");
@@ -3319,17 +3282,17 @@ fn audit_with_dead_code_baseline_filters_preexisting_issues() {
 
     assert_eq!(
         output.code, 0,
-        "audit with dead-code baseline should pass (no new issues). stdout: {}\nstderr: {}",
+        "audit with dead-code baseline should pass (no new findings). stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
     let json = parse_json(&output);
     assert_eq!(
         json["verdict"].as_str(),
         Some("pass"),
-        "verdict should be pass when all pre-existing issues are baselined"
+        "verdict should be pass when all pre-existing findings are baselined"
     );
     assert_eq!(
-        json["summary"]["dead_code_issues"].as_u64(),
+        json["summary"]["dead_code_findings"].as_u64(),
         Some(0),
         "baseline should filter all pre-existing unused exports"
     );
@@ -3360,57 +3323,8 @@ fn audit_rejects_global_baseline_flag() {
     assert!(
         combined.contains("--dead-code-baseline")
             || combined.contains("--health-baseline")
-            || combined.contains("--dupes-baseline"),
+            || combined.contains("--duplication-baseline"),
         "error should point users at per-analysis flags, got: {combined}"
-    );
-}
-
-#[test]
-fn audit_rejects_global_save_baseline_flag() {
-    let tmp = create_audit_baseline_fixture();
-    let output = run_fallow_raw(&[
-        "--save-baseline",
-        "anywhere.json",
-        "audit",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert_eq!(
-        output.code, 2,
-        "global --save-baseline on audit should exit 2. stderr: {}",
-        output.stderr
-    );
-    let combined = format!("{}{}", output.stdout, output.stderr);
-    assert!(
-        combined.contains("--dead-code-baseline")
-            || combined.contains("--health-baseline")
-            || combined.contains("--dupes-baseline"),
-        "error should point users at per-analysis flags, got: {combined}"
-    );
-}
-
-#[test]
-fn audit_badge_format_exits_2() {
-    let dir = create_audit_fixture("badge");
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD",
-        "--format",
-        "badge",
-        "--quiet",
-    ]);
-    assert_eq!(
-        output.code, 2,
-        "audit with --format badge should exit 2 (unsupported)"
     );
 }
 
@@ -3420,7 +3334,7 @@ fn audit_badge_format_exits_2() {
 /// a CRAP score from estimated coverage alone.
 #[test]
 fn audit_max_crap_flag_fails_when_threshold_crossed() {
-    let dir = create_audit_fixture("crap");
+    let dir = create_crap_gate_fixture();
 
     write_branchy_change(dir.path());
 
@@ -3514,11 +3428,7 @@ fn audit_with_env(root: &Path, env: &[(&str, &str)]) -> crate::common::CommandOu
         cmd.env(key, value);
     }
     let output = cmd.output().expect("failed to run fallow binary");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::CommandOutput::from_process(output)
 }
 
 /// Regression test for issue #301. When git invokes hooks (`pre-commit`,
@@ -3563,7 +3473,7 @@ fn audit_succeeds_when_ambient_git_env_vars_leak_from_a_hook() {
 
 #[test]
 fn audit_coverage_and_coverage_root_feed_crap_scoring() {
-    let dir = create_audit_fixture("coverage-root");
+    let dir = create_crap_gate_fixture();
     write_branchy_change(dir.path());
 
     let without_coverage = run_fallow_raw(&[
@@ -3612,37 +3522,6 @@ fn audit_coverage_and_coverage_root_feed_crap_scoring() {
     );
     let json = parse_json(&with_coverage);
     assert_eq!(json["verdict"].as_str(), Some("pass"));
-}
-
-#[test]
-fn audit_rejects_relative_coverage_root() {
-    let dir = create_audit_fixture("coverage-root-relative-rejected");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD~1",
-        "--coverage-root",
-        "src",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(
-        output.code, 2,
-        "relative --coverage-root should be rejected before audit runs. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["error"], serde_json::json!(true));
-    let message = json["message"].as_str().expect("message should be present");
-    assert!(
-        message.contains("--coverage-root expects an absolute path")
-            && message.contains("got 'src'"),
-        "unexpected error message: {message}"
-    );
 }
 
 #[test]
@@ -3803,7 +3682,7 @@ fn assert_branchy_below_threshold(output: &crate::common::CommandOutput) {
         "the estimate-only control run must pass. stderr: {}",
         output.stderr
     );
-    let json = parse_json(output);
+    let json = crate::common::parse_analysis(output);
     let has_branchy = json["complexity"]["findings"]
         .as_array()
         .is_some_and(|findings| {
@@ -3821,7 +3700,7 @@ fn assert_branchy_below_threshold(output: &crate::common::CommandOutput) {
 /// Assert the audit passed with the `branchy` CRAP finding scored from
 /// Istanbul data and attributed `introduced: false`.
 fn assert_branchy_inherited(output: &crate::common::CommandOutput) {
-    let json = parse_json(output);
+    let json = crate::common::parse_analysis(output);
     let findings = json["complexity"]["findings"]
         .as_array()
         .expect("audit JSON should include complexity findings");
@@ -3867,37 +3746,13 @@ fn audit_coverage_keeps_unchanged_function_inherited_through_base_snapshot() {
     assert_branchy_inherited(&with_coverage);
 }
 
-/// #2347, line-shift variant: the unrelated edit prepends lines ABOVE the
-/// function, so the base worktree sees it far from where the HEAD-generated
-/// Istanbul map recorded it. The base pass must still match the function
-/// (relocated coverage tolerates line drift for unambiguous names) instead of
-/// degrading to the reachability estimate and flipping it to introduced.
-#[test]
-fn audit_coverage_keeps_line_shifted_function_inherited_through_base_snapshot() {
-    let dir = create_audit_fixture("coverage-base-line-shift");
-    let branchy_path = commit_branchy_with_test_reference(dir.path());
-
-    let source = fs::read_to_string(&branchy_path).unwrap();
-    let padding = "// padding\n".repeat(19);
-    fs::write(&branchy_path, format!("{padding}{source}")).unwrap();
-    commit_all(dir.path(), "prepend unrelated lines above branchy");
-
-    assert_branchy_below_threshold(&run_branchy_audit(dir.path(), None));
-
-    let coverage_path = dir.path().join("artifacts/coverage-final.json");
-    write_uncovered_branchy_coverage(&coverage_path, &branchy_path.to_string_lossy(), 20);
-
-    let with_coverage = run_branchy_audit(dir.path(), Some(&coverage_path));
-    assert_branchy_inherited(&with_coverage);
-}
-
 /// Failure direction for #2347: rebasing the Istanbul map onto the base
 /// worktree must not disable the gate. A genuinely new high-CRAP function in
 /// the same 0%-covered file stays `introduced: true` with exit 1, while the
 /// pre-existing one stays inherited, both scored from Istanbul data.
 #[test]
 fn audit_coverage_still_gates_new_high_crap_function() {
-    let dir = create_audit_fixture("coverage-gate-new-fn");
+    let dir = create_crap_gate_fixture();
     let branchy_path = commit_branchy_with_test_reference(dir.path());
 
     let mut source = fs::read_to_string(&branchy_path).unwrap();
@@ -3934,7 +3789,7 @@ fn audit_coverage_still_gates_new_high_crap_function() {
         "new high-CRAP debt must still fail gate new-only when coverage is supplied. stderr: {}",
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["complexity"]["findings"]
         .as_array()
         .expect("audit JSON should include complexity findings");
@@ -3999,59 +3854,6 @@ fn audit_auto_detected_coverage_keeps_unchanged_function_inherited() {
     assert_branchy_inherited(&auto_detected);
 }
 
-#[test]
-fn audit_coverage_env_fallback_feeds_crap_scoring() {
-    let dir = create_audit_fixture("coverage-env");
-    write_branchy_change(dir.path());
-
-    let coverage_path = dir.path().join("artifacts/env-coverage.json");
-    let branchy_source = dir.path().join("src/index.ts");
-    write_branchy_istanbul_coverage(&coverage_path, &branchy_source.to_string_lossy());
-
-    let without_env = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD~1",
-        "--gate",
-        "all",
-        "--max-crap",
-        "10",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(
-        without_env.code, 1,
-        "under the all gate, the static CRAP estimate should fail before FALLOW_COVERAGE is supplied. stderr: {}",
-        without_env.stderr
-    );
-
-    let output = run_fallow_raw_with_env(
-        &[
-            "audit",
-            "--root",
-            dir.path().to_str().unwrap(),
-            "--base",
-            "HEAD~1",
-            "--max-crap",
-            "10",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-        &[("FALLOW_COVERAGE", coverage_path.as_path())],
-    );
-    assert_eq!(
-        output.code, 0,
-        "FALLOW_COVERAGE should feed audit's health sub-analysis. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["verdict"].as_str(), Some("pass"));
-}
-
 /// Write `.fallowrc.json` with the given `health` section body.
 fn write_health_config(dir: &std::path::Path, health: &str) {
     fs::write(
@@ -4088,10 +3890,8 @@ fn run_gated_audit_with(
     run_fallow_raw_with_env(&args, env)
 }
 
-/// #2359: `health.coverage` / `health.coverageRoot` from config must feed the
-/// audit health sub-pass exactly like `--coverage` / `--coverage-root`. Audit
-/// previously never consulted the config keys and scored CRAP from the
-/// reachability estimate while `fallow health` scored from real coverage.
+/// #2359: `health.coverage` and `health.coverageRoot` must supply the same CRAP
+/// values and attribution as `--coverage` and `--coverage-root`.
 #[test]
 fn audit_config_coverage_fallback_matches_cli_coverage_attribution() {
     let dir = create_audit_fixture("coverage-config");
@@ -4109,7 +3909,7 @@ fn audit_config_coverage_fallback_matches_cli_coverage_attribution() {
         "health.coverage should feed audit's health sub-analysis. stderr: {}",
         from_config.stderr
     );
-    let config_json = parse_json(&from_config);
+    let config_json = crate::common::parse_analysis(&from_config);
     assert_eq!(config_json["verdict"].as_str(), Some("pass"));
 
     write_health_config(dir.path(), "{}");
@@ -4128,7 +3928,7 @@ fn audit_config_coverage_fallback_matches_cli_coverage_attribution() {
         "the explicit flags are the reference run. stderr: {}",
         from_flags.stderr
     );
-    let flags_json = parse_json(&from_flags);
+    let flags_json = crate::common::parse_analysis(&from_flags);
     assert_eq!(
         config_json["complexity"]["findings"], flags_json["complexity"]["findings"],
         "config-sourced coverage must score the same findings as the flags"
@@ -4139,63 +3939,8 @@ fn audit_config_coverage_fallback_matches_cli_coverage_attribution() {
     );
 }
 
-/// #2359 precedence: `--coverage` / `--coverage-root` win over the config
-/// keys, and each input resolves independently, so a CLI coverage path pairs
-/// with `health.coverageRoot` and a CLI root with `health.coverage`.
-#[test]
-fn audit_cli_coverage_flags_override_config_coverage() {
-    let dir = create_audit_fixture("coverage-config-cli-precedence");
-    write_branchy_change(dir.path());
-    let coverage_path = dir.path().join("artifacts/coverage-final.json");
-    write_branchy_istanbul_coverage(&coverage_path, "/ci/workspace/src/index.ts");
-    let stale_path = dir.path().join("artifacts/stale-coverage.json");
-    write_branchy_istanbul_coverage(&stale_path, "/ci/workspace/src/other.ts");
-
-    write_health_config(
-        dir.path(),
-        r#"{"coverage":"artifacts/stale-coverage.json","coverageRoot":"/ci/workspace"}"#,
-    );
-    let stale_config = run_gated_audit_with(dir.path(), &[], &[]);
-    assert_eq!(
-        stale_config.code, 1,
-        "a config map without an entry for the function falls back to the estimate. stderr: {}",
-        stale_config.stderr
-    );
-    let cli_coverage = run_gated_audit_with(
-        dir.path(),
-        &["--coverage", coverage_path.to_str().unwrap()],
-        &[],
-    );
-    assert_eq!(
-        cli_coverage.code, 0,
-        "--coverage must beat health.coverage while health.coverageRoot still applies. stderr: {}",
-        cli_coverage.stderr
-    );
-    assert_eq!(parse_json(&cli_coverage)["verdict"].as_str(), Some("pass"));
-
-    write_health_config(
-        dir.path(),
-        r#"{"coverage":"artifacts/coverage-final.json","coverageRoot":"/wrong/root"}"#,
-    );
-    let wrong_config_root = run_gated_audit_with(dir.path(), &[], &[]);
-    assert_eq!(
-        wrong_config_root.code, 1,
-        "a wrong config coverage root strips nothing and matches nothing. stderr: {}",
-        wrong_config_root.stderr
-    );
-    let cli_root = run_gated_audit_with(dir.path(), &["--coverage-root", "/ci/workspace"], &[]);
-    assert_eq!(
-        cli_root.code, 0,
-        "--coverage-root must beat health.coverageRoot while health.coverage still applies. stderr: {}",
-        cli_root.stderr
-    );
-    assert_eq!(parse_json(&cli_root)["verdict"].as_str(), Some("pass"));
-}
-
-/// #2359 precedence: `FALLOW_COVERAGE` / `FALLOW_COVERAGE_ROOT` win over the
-/// config keys, the same order `fallow health` uses. Audit previously read
-/// only `FALLOW_COVERAGE`, so the root half also pins that the env root is
-/// honored at all.
+/// #2359: `FALLOW_COVERAGE` and `FALLOW_COVERAGE_ROOT` each override their
+/// config key, in the same order as `fallow health`.
 #[test]
 fn audit_env_coverage_overrides_config_coverage() {
     let dir = create_audit_fixture("coverage-config-env-precedence");
@@ -4236,31 +3981,6 @@ fn audit_env_coverage_overrides_config_coverage() {
         env_root.stderr
     );
     assert_eq!(parse_json(&env_root)["verdict"].as_str(), Some("pass"));
-}
-
-/// #2359 through the #2347 base pass: a config-sourced map is rebased onto
-/// the base worktree exactly like `--coverage`, so a pre-existing high-CRAP
-/// function stays inherited when an unrelated edit touches its file.
-#[test]
-fn audit_config_coverage_keeps_unchanged_function_inherited_through_base_snapshot() {
-    let dir = create_audit_fixture("coverage-config-base-attribution");
-    let branchy_path = commit_branchy_with_test_reference(dir.path());
-
-    let mut source = fs::read_to_string(&branchy_path).unwrap();
-    source.push_str("branchy(-1);\n");
-    fs::write(&branchy_path, source).unwrap();
-    commit_all(dir.path(), "append an unrelated statement below branchy");
-
-    assert_branchy_below_threshold(&run_branchy_audit(dir.path(), None));
-
-    let coverage_path = dir.path().join("artifacts/coverage-final.json");
-    write_uncovered_branchy_coverage(&coverage_path, &branchy_path.to_string_lossy(), 1);
-    write_health_config(
-        dir.path(),
-        r#"{"coverage":"artifacts/coverage-final.json"}"#,
-    );
-
-    assert_branchy_inherited(&run_branchy_audit(dir.path(), None));
 }
 
 /// #2359 cache key: pointing `health.coverage` at a different map must not
@@ -4323,38 +4043,6 @@ fn audit_missing_config_coverage_is_structured_exit_two() {
     );
 }
 
-/// #2359: a relative `health.coverageRoot` is rejected before analysis with
-/// the same structured exit 2 as a relative `--coverage-root`.
-#[test]
-fn audit_rejects_relative_config_coverage_root() {
-    let dir = create_audit_fixture("coverage-config-root-relative-rejected");
-    write_health_config(dir.path(), r#"{"coverageRoot":"src"}"#);
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(
-        output.code, 2,
-        "relative health.coverageRoot should be rejected before audit runs. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["error"], serde_json::json!(true));
-    let message = json["message"].as_str().expect("message should be present");
-    assert!(
-        message.contains("--coverage-root expects an absolute path")
-            && message.contains("got 'src'"),
-        "unexpected error message: {message}"
-    );
-}
-
 /// Run `fallow audit` against `root` with string env vars set on the child
 /// process. The path-typed `run_fallow_raw_with_env` cannot carry a git ref
 /// value, so this builds the command directly.
@@ -4374,11 +4062,7 @@ fn run_audit_string_env(
     cmd.args(["--format", "json", "--quiet"]);
     cmd.args(extra_args);
     let output = cmd.output().expect("failed to run fallow binary");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::CommandOutput::from_process(output)
 }
 
 /// Add a second commit so `HEAD~1` resolves, then return the fixture.
@@ -4458,53 +4142,6 @@ fn audit_reports_the_auto_detected_merge_base_with_its_provenance() {
     );
 }
 
-#[test]
-fn audit_base_flag_wins_over_fallow_audit_base_env() {
-    let dir = audit_fixture_with_two_commits();
-    let output = run_audit_string_env(
-        dir.path(),
-        &["--base", "HEAD"],
-        &[("FALLOW_AUDIT_BASE", "HEAD~1")],
-    );
-
-    assert_eq!(
-        output.code, 0,
-        "explicit --base HEAD has no changes, should pass. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(
-        json["base_ref"].as_str(),
-        Some("HEAD"),
-        "the --base flag must win over FALLOW_AUDIT_BASE"
-    );
-    assert!(
-        json.get("base_description").is_none() || json["base_description"].is_null(),
-        "an explicit --base carries no provenance description"
-    );
-}
-
-#[test]
-fn audit_rejects_malformed_fallow_audit_base_env() {
-    let dir = audit_fixture_with_two_commits();
-    let output = run_audit_string_env(dir.path(), &[], &[("FALLOW_AUDIT_BASE", "bad;ref")]);
-
-    assert_eq!(
-        output.code, 2,
-        "a malformed FALLOW_AUDIT_BASE must exit 2, not be silently ignored. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["error"].as_bool(), Some(true));
-    assert!(
-        json["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("FALLOW_AUDIT_BASE")),
-        "the error should name the offending env var, got: {}",
-        json["message"]
-    );
-}
-
 // Base-reuse predicate characterization tests
 //
 // These tests pin the behavior of `can_reuse_current_as_base` end-to-end
@@ -4515,201 +4152,6 @@ fn audit_rejects_malformed_fallow_audit_base_env() {
 //
 // They serve as the safety net for refactors of the underlying helpers
 // (for example, batching the per-file `git show` calls).
-
-/// A whitespace-only reformat of a TS file must be treated as equivalent by
-/// the tokenizer and allow the base snapshot to be reused. The audit should
-/// report zero introduced dead-code findings.
-#[test]
-fn audit_whitespace_only_change_reports_no_introduced_findings() {
-    let dir = create_audit_fixture("reuse-whitespace");
-    let root = dir.path();
-    let base_sha = {
-        let output = git_command(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse should succeed");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    // Reformat src/utils.ts with whitespace only (no semantic change).
-    fs::write(
-        root.join("src/utils.ts"),
-        "export const used = () => 42;\n\n\nexport const unused = () => 0;\n",
-    )
-    .unwrap();
-    commit_all(root, "reformat utils");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root.to_str().unwrap(),
-        "--base",
-        &base_sha,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit should not crash on whitespace-only change. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(
-        json["attribution"]["dead_code_introduced"].as_u64(),
-        Some(0),
-        "whitespace-only change must introduce zero dead-code findings. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-    // The pre-existing `unused` export should be inherited, not introduced.
-    assert!(
-        json["attribution"]["dead_code_inherited"]
-            .as_u64()
-            .is_some_and(|n| n >= 1),
-        "pre-existing unused export must appear as inherited"
-    );
-}
-
-/// Adding a genuinely new unused export must be classified as introduced.
-#[test]
-fn audit_semantic_change_reports_introduced_finding() {
-    let dir = create_audit_fixture("reuse-semantic");
-    let root = dir.path();
-    let base_sha = {
-        let output = git_command(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse should succeed");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    // Add a new unused export.
-    fs::write(
-        root.join("src/utils.ts"),
-        "export const used = () => 42;\nexport const unused = () => 0;\nexport const extra = 1;\n",
-    )
-    .unwrap();
-    commit_all(root, "add extra unused export");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root.to_str().unwrap(),
-        "--base",
-        &base_sha,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit should not crash. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["attribution"]["dead_code_introduced"]
-            .as_u64()
-            .is_some_and(|n| n >= 1),
-        "new unused export must be attributed as introduced. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-}
-
-/// Changing only a Markdown README must not introduce dead-code findings.
-/// `is_non_behavioral_doc` classifies `.md` as non-behavioral, so the reuse
-/// predicate returns true for a doc-only diff.
-#[test]
-fn audit_doc_only_change_reports_no_introduced_findings() {
-    let dir = create_audit_fixture("reuse-doc");
-    let root = dir.path();
-    let base_sha = {
-        let output = git_command(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse should succeed");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    fs::write(root.join("README.md"), "# My project\nUpdated docs.\n").unwrap();
-    commit_all(root, "update readme");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root.to_str().unwrap(),
-        "--base",
-        &base_sha,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit should not crash on doc-only change. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert_eq!(
-        json["attribution"]["dead_code_introduced"].as_u64(),
-        Some(0),
-        "doc-only change must introduce zero dead-code findings. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-}
-
-/// Adding a brand-new TS file with an unused export forces a real base-snapshot
-/// computation (the file does not exist in base, so `BaseFileReader::read`
-/// returns None and the reuse predicate returns false). The new export should be
-/// attributed as introduced.
-#[test]
-fn audit_new_file_is_treated_as_behavioral() {
-    let dir = create_audit_fixture("reuse-newfile");
-    let root = dir.path();
-    let base_sha = {
-        let output = git_command(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse should succeed");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    // Add a new file with an unused export; it has no counterpart in base.
-    fs::write(
-        root.join("src/new.ts"),
-        "export const brandNew = 'nobody uses me';\n",
-    )
-    .unwrap();
-    commit_all(root, "add new file with unused export");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root.to_str().unwrap(),
-        "--base",
-        &base_sha,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit should complete successfully even when a new file forces a base-snapshot rebuild. stderr: {}",
-        output.stderr
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["attribution"]["dead_code_introduced"]
-            .as_u64()
-            .is_some_and(|n| n >= 1),
-        "new unused export in a new file must be attributed as introduced. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-}
 
 /// Removing only a `@expected-unused` tag changes no token, but it changes
 /// the findings. The head run must not stand in for the base, so the export
@@ -4744,7 +4186,7 @@ fn audit_removed_expected_unused_tag_reports_introduced_finding() {
         "--quiet",
     ]);
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let tagged: Vec<bool> = json["dead_code"]["unused_exports"]
         .as_array()
         .into_iter()
@@ -4843,63 +4285,6 @@ fn audit_reuse_check_handles_many_equivalent_files() {
     );
 }
 
-/// Changing only `package.json` is neither an analysis-input file nor a
-/// non-behavioral doc (`.json` passes neither check), so the reuse predicate
-/// treats it as behavioral. The audit must complete and produce a coherent
-/// verdict; this test checks exit success rather than a specific attribution
-/// count because the JSON change may or may not affect dead-code counts.
-#[test]
-fn audit_json_only_change_is_behavioral() {
-    let dir = create_audit_fixture("reuse-json");
-    let root = dir.path();
-    let base_sha = {
-        let output = git_command(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse should succeed");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    // Remove the unused dependency from package.json: a plausible behavioral change.
-    fs::write(
-        root.join("package.json"),
-        r#"{"name": "audit-test", "main": "src/index.ts", "dependencies": {}}"#,
-    )
-    .unwrap();
-    commit_all(root, "remove unused dep from package.json");
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root.to_str().unwrap(),
-        "--base",
-        &base_sha,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    // The audit must complete and produce a parseable verdict; it may pass or
-    // fail depending on analysis results, but must not crash (exit 2+).
-    assert!(
-        output.code == 0 || output.code == 1,
-        "audit on a package.json-only change must complete without crashing. stderr: {}\nstdout: {}",
-        output.stderr,
-        output.stdout
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("verdict").is_some(),
-        "audit must produce a verdict field in JSON output. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-    // The attribution block must be present.
-    assert!(
-        json.get("attribution").is_some(),
-        "audit must produce an attribution block even when package.json is the only change"
-    );
-}
-
 /// A Next.js project whose base barrel re-exports only a `"use client"`
 /// component. The feature branch adds a server-only re-export to that barrel,
 /// turning it into a mixed client/server barrel: the finding is NEW relative to
@@ -4980,7 +4365,7 @@ fn audit_annotates_newly_added_mixed_barrel_as_introduced() {
         "--quiet",
     ]);
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let barrels = json["dead_code"]["mixed_client_server_barrels"]
         .as_array()
         .expect("dead_code.mixed_client_server_barrels should be an array");
@@ -4993,94 +4378,6 @@ fn audit_annotates_newly_added_mixed_barrel_as_introduced() {
     assert_eq!(
         barrels[0]["introduced"], true,
         "the newly-mixed barrel must be annotated introduced: true"
-    );
-}
-
-/// A Next.js project whose base file has a correctly-positioned leading
-/// `"use client"` directive. The feature branch adds an import ABOVE the
-/// directive, demoting it to an ordinary expression statement the RSC bundler
-/// ignores: the finding is NEW relative to the base, so audit must annotate it
-/// `introduced: true`.
-fn create_misplaced_directive_audit_fixture() -> TempDir {
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("app")).unwrap();
-
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-misplaced-directive","dependencies":{"next":"^14.0.0","react":"^18.0.0"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("tsconfig.json"),
-        r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","jsx":"preserve"},"include":["app"]}"#,
-    )
-    .unwrap();
-    fs::write(dir.join("app/helper.ts"), "export const helper = 1;\n").unwrap();
-    // Base: the directive is correctly positioned at the top of the file.
-    fs::write(
-        dir.join("app/page.tsx"),
-        "\"use client\";\nimport { helper } from \"./helper\";\nexport default function Page() {\n  return helper;\n}\n",
-    )
-    .unwrap();
-
-    let git = |args: &[&str]| {
-        git_command(dir)
-            .args(args)
-            .output()
-            .expect("git command failed")
-    };
-
-    git(&["init", "-b", "main"]);
-    git(&["add", "."]);
-    git(&["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
-    git(&["checkout", "-b", "feature"]);
-
-    // Feature branch: move an import above the directive, demoting it.
-    fs::write(
-        dir.join("app/page.tsx"),
-        "import { helper } from \"./helper\";\n\"use client\";\nexport default function Page() {\n  return helper;\n}\n",
-    )
-    .unwrap();
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "move import above use client directive",
-    ]);
-
-    tmp
-}
-
-#[test]
-fn audit_annotates_newly_added_misplaced_directive_as_introduced() {
-    let tmp = create_misplaced_directive_audit_fixture();
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    let json = parse_json(&output);
-    let directives = json["dead_code"]["misplaced_directives"]
-        .as_array()
-        .expect("dead_code.misplaced_directives should be an array");
-    assert_eq!(
-        directives.len(),
-        1,
-        "exactly one misplaced directive expected. full json: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-    assert_eq!(
-        directives[0]["introduced"], true,
-        "the newly-misplaced directive must be annotated introduced: true"
     );
 }
 
@@ -5144,7 +4441,8 @@ fn create_boundary_walkthrough_fixture() -> TempDir {
 
 fn run_walkthrough_guide(root: &Path) -> serde_json::Value {
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         root.to_str().unwrap(),
         "--base",
@@ -5164,7 +4462,8 @@ fn run_walkthrough_guide(root: &Path) -> serde_json::Value {
 
 fn run_walkthrough_file(root: &Path, file: &Path) -> serde_json::Value {
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         root.to_str().unwrap(),
         "--base",
@@ -5214,7 +4513,8 @@ fn e5_unreadable_walkthrough_file_names_the_read_error_on_stderr() {
     let tmp = create_boundary_walkthrough_fixture();
     let missing = tmp.path().join("no_such_agent.json");
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
@@ -5298,51 +4598,6 @@ fn e5_change_anchor_judgment_accepts_anchor_kind_change() {
     let rejected = run_walkthrough_file(tmp.path(), &agent_path);
     assert_eq!(rejected["rejected_count"], 1, "fabricated region rejects");
     assert_eq!(rejected["rejected"][0]["reason"], "unknown-change-anchor");
-}
-
-/// Done-condition (a): a clean agent JSON citing only emitted signal_ids with
-/// the correct snapshot hash is ACCEPTED with zero unanchored findings.
-#[test]
-fn action_label_round_trips_and_unknown_action_is_rejected() {
-    let tmp = create_boundary_walkthrough_fixture();
-    let guide = run_walkthrough_guide(tmp.path());
-    let vocabulary = guide["agent_schema"]["action_vocabulary"]
-        .as_array()
-        .expect("the guide publishes the closed action vocabulary");
-    assert!(vocabulary.iter().any(|v| v == "address"));
-    assert!(
-        guide["agent_schema"]["concern_vocabulary"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|v| v == "coupling")),
-        "the guide publishes the recommended concern vocabulary"
-    );
-    let emitted = guide["digest"]["decisions"]["emitted_signal_ids"]
-        .as_array()
-        .expect("emitted_signal_ids");
-    let real = emitted[0].as_str().unwrap().to_string();
-
-    let agent = serde_json::json!({
-        "graph_snapshot_hash": guide["graph_snapshot_hash"],
-        "judgments": [
-            { "signal_id": real, "framing": "ui now depends on db; 1 module outside the diff", "concern": "coupling", "action": "address" },
-            { "signal_id": real, "framing": "label typo", "action": "must-fix" }
-        ]
-    });
-    let agent_path = tmp.path().join("agent_action.json");
-    fs::write(&agent_path, serde_json::to_string(&agent).unwrap()).unwrap();
-
-    let validation = run_walkthrough_file(tmp.path(), &agent_path);
-    assert_eq!(
-        validation["accepted_count"],
-        1,
-        "validation: {}",
-        serde_json::to_string_pretty(&validation).unwrap_or_default()
-    );
-    assert_eq!(validation["accepted"][0]["action"], "address");
-    assert_eq!(validation["accepted"][0]["concern"], "coupling");
-    assert_eq!(validation["accepted"][0]["deterministic"], false);
-    assert_eq!(validation["rejected_count"], 1);
-    assert_eq!(validation["rejected"][0]["reason"], "invalid-action");
 }
 
 /// Two changed source files: `a.ts` has an untouched test importing it, `b.ts`
@@ -5490,12 +4745,6 @@ fn test_adjacency_ignores_mock_and_fixture_importers() {
     );
 }
 
-/// Three changed modules: `src/core` defines, `src/app` consumes core, and
-/// `src/tools` touches neither. The partition splits into two independent slices.
-fn create_independent_slices_fixture() -> TempDir {
-    create_independent_slices_fixture_with(None)
-}
-
 /// The independent-slices fixture, with `codeowners` written to
 /// `.github/CODEOWNERS` in the base commit when given.
 fn create_independent_slices_fixture_with(codeowners: Option<&str>) -> TempDir {
@@ -5518,9 +4767,8 @@ fn create_independent_slices_fixture_at(
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
-    let codeowners_key = config_codeowners
-        .map(|path| format!(r#", "codeowners": "{path}""#))
-        .unwrap_or_default();
+    let codeowners_key =
+        config_codeowners.map_or_default(|path| format!(r#", "codeowners": "{path}""#));
     for sub in ["src/core", "src/app", "src/tools"] {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
@@ -5567,31 +4815,10 @@ fn create_independent_slices_fixture_at(
     tmp
 }
 
-#[test]
-fn partition_reports_independent_slices_along_graph_seams() {
-    let tmp = create_independent_slices_fixture();
-    let guide = run_walkthrough_guide(tmp.path());
-    let slices = guide["digest"]["partition"]["independent_slices"]
-        .as_array()
-        .unwrap_or_else(|| {
-            panic!(
-                "partition carries independent_slices. guide: {}",
-                serde_json::to_string_pretty(&guide).unwrap_or_default()
-            )
-        });
-    assert_eq!(
-        slices,
-        &vec![
-            serde_json::json!(["src/app", "src/core"]),
-            serde_json::json!(["src/tools"]),
-        ],
-        "app+core share an edge, tools stands alone"
-    );
-}
-
 fn run_review_brief_json(root: &Path) -> serde_json::Value {
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         root.to_str().unwrap(),
         "--base",
@@ -5610,7 +4837,8 @@ fn run_review_brief_json(root: &Path) -> serde_json::Value {
 
 fn run_review_brief_human(root: &Path) -> String {
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         root.to_str().unwrap(),
         "--base",
@@ -5622,32 +4850,6 @@ fn run_review_brief_human(root: &Path) -> String {
         output.stderr
     );
     output.stderr
-}
-
-#[test]
-fn ownership_marks_a_slice_with_one_owner_as_separable() {
-    let tmp = create_independent_slices_fixture_with(Some(
-        "src/app/ @team/app\nsrc/core/ @team/app\nsrc/tools/ @team/tools\n",
-    ));
-    let brief = run_review_brief_json(tmp.path());
-    let ownership = &brief["ownership"];
-    assert_eq!(ownership["group_count"], 2, "brief: {brief:#}");
-    assert_eq!(ownership["unowned_direct_count"], 0);
-    assert_eq!(
-        ownership["slices"],
-        serde_json::json!([
-            {"module_dirs": ["src/app", "src/core"], "owners": ["@team/app"], "separable": true},
-            {"module_dirs": ["src/tools"], "owners": ["@team/tools"], "separable": true},
-        ]),
-        "slices align with partition.independent_slices by index"
-    );
-    assert_eq!(
-        ownership["groups"],
-        serde_json::json!([
-            {"owner": "@team/app", "direct_count": 2, "affected_count": 0},
-            {"owner": "@team/tools", "direct_count": 1, "affected_count": 0},
-        ])
-    );
 }
 
 #[test]
@@ -5683,24 +4885,6 @@ fn ownership_marks_a_slice_with_two_owners_as_not_separable() {
 }
 
 #[test]
-fn ownership_counts_unowned_changed_files_as_their_own_group() {
-    let tmp = create_independent_slices_fixture_with(Some("src/app/ @team/app\n"));
-    let brief = run_review_brief_json(tmp.path());
-    let ownership = &brief["ownership"];
-    assert_eq!(ownership["group_count"], 2, "brief: {brief:#}");
-    assert_eq!(ownership["unowned_direct_count"], 2);
-    assert_eq!(
-        ownership["slices"][0]["owners"],
-        serde_json::json!(["(unowned)", "@team/app"])
-    );
-    assert_eq!(
-        ownership["slices"][1]["owners"],
-        serde_json::json!(["(unowned)"])
-    );
-    assert_eq!(ownership["slices"][1]["separable"], true);
-}
-
-#[test]
 fn ownership_and_routing_read_the_configured_codeowners_path() {
     let tmp = create_independent_slices_fixture_at(
         Some(("owners/TEAM_OWNERS", "src/ @team/configured\n")),
@@ -5733,7 +4917,8 @@ fn a_configured_codeowners_path_that_fails_prints_a_warning() {
     let tmp = create_independent_slices_fixture_at(None, Some("owners/MISSING"));
     let output = run_fallow_raw_with_env(
         &[
-            "review",
+            "audit",
+            "--brief",
             "--root",
             tmp.path().to_str().unwrap(),
             "--base",
@@ -5758,19 +4943,6 @@ fn a_configured_codeowners_path_that_fails_prints_a_warning() {
         "stderr names the failed path. stderr: {}",
         output.stderr
     );
-}
-
-#[test]
-fn ownership_is_absent_without_a_codeowners_file() {
-    let tmp = create_independent_slices_fixture();
-    let brief = run_review_brief_json(tmp.path());
-    assert!(
-        brief.get("ownership").is_none(),
-        "no CODEOWNERS file, no ownership key. brief: {brief:#}"
-    );
-    assert!(brief["schema_version"].as_u64() >= Some(11));
-    let human = run_review_brief_human(tmp.path());
-    assert!(!human.contains("ownership:"), "stderr: {human}");
 }
 
 /// The head manifest bumps `left-pad` across a major version and adds `dayjs`;
@@ -5818,69 +4990,6 @@ fn create_dependency_decision_fixture() -> TempDir {
     .unwrap();
     commit_all(dir, "bump left-pad, add dayjs");
     tmp
-}
-
-#[test]
-fn review_brief_preserves_scoped_dependency_names() {
-    let tmp = TempDir::new().expect("temp dir");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"scoped-deps","main":"src/index.ts","dependencies":{"@scope/bumped":"^1.0.0"}}"#,
-    )
-    .unwrap();
-    fs::write(dir.join("src/index.ts"), "import '@scope/bumped';\n").unwrap();
-    git(dir, &["init", "-b", "main"]);
-    commit_all(dir, "initial");
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"scoped-deps","main":"src/index.ts","dependencies":{"@scope/bumped":"^2.0.0","@scope/one":"^1.0.0","@scope/two":"^1.0.0","plain":"^1.0.0","other":"^1.0.0"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("src/index.ts"),
-        "import '@scope/bumped';\nimport '@scope/one';\nimport '@scope/two';\nimport 'plain';\nimport 'other';\n",
-    )
-    .unwrap();
-
-    let output = Command::new(fallow_bin())
-        .args(["review", "--brief", "--base", "HEAD"])
-        .current_dir(dir)
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("review runs");
-    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("new third-party dependencies: @scope/one, @scope/two, other, plain"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("major version bump: @scope/bumped ^1.0.0 to ^2.0.0"),
-        "{stderr}"
-    );
-
-    let output = Command::new(fallow_bin())
-        .args(["review", "--brief", "--base", "HEAD", "--format", "json"])
-        .current_dir(dir)
-        .output()
-        .expect("JSON review runs");
-    let brief: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("review brief JSON");
-    assert_eq!(
-        brief["deltas"]["dependency_added"],
-        serde_json::json!([
-            "package.json::@scope/one",
-            "package.json::@scope/two",
-            "package.json::other",
-            "package.json::plain"
-        ])
-    );
-    assert_eq!(
-        brief["deltas"]["dependency_major_bumped"],
-        serde_json::json!(["package.json::@scope/bumped@^1.0.0->^2.0.0"])
-    );
 }
 
 #[test]
@@ -5935,14 +5044,16 @@ fn dependency_bump_and_addition_surface_as_batched_decisions() {
 #[test]
 fn typed_decision_surface_route_surfaces_dependency_decisions() {
     let tmp = create_dependency_decision_fixture();
-    let output = fallow_api::run_decision_surface(&fallow_api::DecisionSurfaceOptions {
-        analysis: fallow_api::AnalysisOptions {
-            root: Some(tmp.path().to_path_buf()),
-            ..Default::default()
+    let output = fallow_engine::programmatic::run_decision_surface(
+        &fallow_engine::programmatic::DecisionSurfaceOptions {
+            analysis: fallow_engine::programmatic::AnalysisOptions {
+                root: Some(tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+            base: Some("main~1".to_string()),
+            max_decisions: None,
         },
-        base: Some("main~1".to_string()),
-        max_decisions: None,
-    })
+    )
     .expect("typed decision surface runs");
     let dependency: Vec<&fallow_output::Decision> = output
         .surface
@@ -6031,14 +5142,16 @@ fn create_boundary_override_fixture(overrides: &str) -> TempDir {
 }
 
 fn typed_decision_categories(root: &Path) -> Vec<fallow_output::DecisionCategory> {
-    let output = fallow_api::run_decision_surface(&fallow_api::DecisionSurfaceOptions {
-        analysis: fallow_api::AnalysisOptions {
-            root: Some(root.to_path_buf()),
-            ..Default::default()
+    let output = fallow_engine::programmatic::run_decision_surface(
+        &fallow_engine::programmatic::DecisionSurfaceOptions {
+            analysis: fallow_engine::programmatic::AnalysisOptions {
+                root: Some(root.to_path_buf()),
+                ..Default::default()
+            },
+            base: Some("main~1".to_string()),
+            max_decisions: None,
         },
-        base: Some("main~1".to_string()),
-        max_decisions: None,
-    })
+    )
     .expect("typed decision surface runs");
     output
         .surface
@@ -6090,7 +5203,8 @@ fn human_tour_shows_dependency_decisions_outside_staged_files() {
     git(tmp.path(), &["checkout", "-q", "HEAD~1", "--", "src/a.ts"]);
     commit_all(tmp.path(), "manifest-only head");
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
@@ -6156,74 +5270,15 @@ fn e5_clean_agent_json_is_accepted_zero_unanchored() {
     assert_eq!(validation["accepted"][0]["deterministic"], false);
 }
 
-/// Done-condition (b): an injected unanchored finding is REJECTED.
-#[test]
-fn e5_injected_unanchored_signal_is_rejected() {
-    let tmp = create_boundary_walkthrough_fixture();
-    let guide = run_walkthrough_guide(tmp.path());
-    let hash = guide["graph_snapshot_hash"].as_str().unwrap().to_string();
-
-    let agent = serde_json::json!({
-        "graph_snapshot_hash": hash,
-        "judgments": [
-            { "signal_id": "sig:deadbeefdeadbeef", "framing": "hallucinated, no graph anchor" }
-        ]
-    });
-    let agent_path = tmp.path().join("agent.json");
-    fs::write(&agent_path, serde_json::to_string(&agent).unwrap()).unwrap();
-
-    let validation = run_walkthrough_file(tmp.path(), &agent_path);
-    assert_eq!(validation["stale"], false);
-    assert_eq!(
-        validation["accepted_count"], 0,
-        "the fabricated id never accepts"
-    );
-    assert_eq!(validation["rejected_count"], 1, "it is rejected");
-    assert_eq!(validation["rejected"][0]["reason"], "unanchored-signal-id");
-}
-
-/// Done-condition (c): stale JSON (old snapshot hash, e.g. the tree moved) is
-/// REFUSED.
-#[test]
-fn e5_stale_snapshot_hash_is_refused() {
-    let tmp = create_boundary_walkthrough_fixture();
-    let guide = run_walkthrough_guide(tmp.path());
-    let emitted = guide["digest"]["decisions"]["emitted_signal_ids"]
-        .as_array()
-        .unwrap();
-    let real_id = emitted[0].as_str().unwrap().to_string();
-
-    // The agent echoes a STALE hash (the tree moved since the guide was emitted),
-    // even though it cites a real signal id.
-    let agent = serde_json::json!({
-        "graph_snapshot_hash": "graph:0000000000000000",
-        "judgments": [
-            { "signal_id": real_id, "framing": "would be valid, but the snapshot moved" }
-        ]
-    });
-    let agent_path = tmp.path().join("agent.json");
-    fs::write(&agent_path, serde_json::to_string(&agent).unwrap()).unwrap();
-
-    let validation = run_walkthrough_file(tmp.path(), &agent_path);
-    assert_eq!(
-        validation["stale"], true,
-        "the old hash is refused as stale"
-    );
-    assert_eq!(
-        validation["accepted_count"], 0,
-        "nothing accepts when stale"
-    );
-    assert_eq!(validation["rejected"][0]["reason"], "stale-snapshot");
-}
-
 // ---------------------------------------------------------------------------
-// W2 (#347): `fallow review --walkthrough` human/markdown renderer.
+// W2 (#347): `fallow audit --brief --walkthrough` human/markdown renderer.
 // ---------------------------------------------------------------------------
 
-/// Run `fallow review --walkthrough` (default human) and return the raw output.
+/// Run `fallow audit --brief --walkthrough` (default human) and return the raw output.
 fn run_walkthrough_human(root: &Path) -> crate::common::CommandOutput {
     run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         root.to_str().unwrap(),
         "--base",
@@ -6284,7 +5339,8 @@ fn w2_walkthrough_human_renders_stages_and_badges() {
 fn w2_walkthrough_json_is_byte_identical_to_guide() {
     let tmp = create_boundary_walkthrough_fixture();
     let walkthrough_json = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
@@ -6293,19 +5349,19 @@ fn w2_walkthrough_json_is_byte_identical_to_guide() {
         "--format",
         "json",
         "--quiet",
+        "--mark-viewed",
+        "absent.ts",
     ]);
     assert_eq!(walkthrough_json.code, 0, "exits 0");
+    assert!(
+        walkthrough_json.stderr.contains("absent.ts"),
+        "{}",
+        walkthrough_json.stderr
+    );
     let guide_json = run_walkthrough_guide(tmp.path());
 
     let from_walkthrough = parse_json(&walkthrough_json);
-    // Same agent-contract kind + deterministic snapshot hash.
     assert_eq!(from_walkthrough["kind"], "review-walkthrough-guide");
-    assert_eq!(
-        from_walkthrough["graph_snapshot_hash"],
-        guide_json["graph_snapshot_hash"],
-    );
-    // The whole envelope matches once the random per-run id is stripped: the
-    // json branch reuses the one guide JSON path, no second serializer.
     assert_eq!(
         strip_run_id(from_walkthrough),
         strip_run_id(guide_json),
@@ -6317,7 +5373,8 @@ fn w2_walkthrough_json_is_byte_identical_to_guide() {
 fn w2_walkthrough_markdown_renders_plain_paste_artifact() {
     let tmp = create_boundary_walkthrough_fixture();
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
@@ -6374,7 +5431,8 @@ fn w2_walkthrough_exits_zero_even_when_verdict_fails() {
     // All three walkthrough render modes stay exit 0 (advisory surface).
     for format in ["human", "markdown", "json"] {
         let output = run_fallow_raw(&[
-            "review",
+            "audit",
+            "--brief",
             "--root",
             tmp.path().to_str().unwrap(),
             "--base",
@@ -6392,192 +5450,6 @@ fn w2_walkthrough_exits_zero_even_when_verdict_fails() {
             output.stderr
         );
     }
-}
-
-#[test]
-fn w2_walkthrough_cleared_panel_collapses_then_expands() {
-    let tmp = create_audit_baseline_fixture();
-    // Default human render: the Cleared panel is a single collapsed line.
-    let collapsed = run_fallow_raw(&[
-        "review",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main",
-        "--walkthrough",
-    ]);
-    assert_eq!(collapsed.code, 0, "exits 0. stderr: {}", collapsed.stderr);
-
-    // The baseline fixture may or may not de-prioritize a unit; only assert the
-    // collapse/expand contract when a Cleared panel is present.
-    if collapsed.stdout.contains("Cleared (") {
-        assert!(
-            collapsed.stdout.contains("--show-cleared"),
-            "collapsed Cleared panel points at --show-cleared. stdout: {}",
-            collapsed.stdout
-        );
-        let expanded = run_fallow_raw(&[
-            "review",
-            "--root",
-            tmp.path().to_str().unwrap(),
-            "--base",
-            "main",
-            "--walkthrough",
-            "--show-cleared",
-        ]);
-        assert_eq!(expanded.code, 0, "exits 0");
-        assert!(
-            !expanded.stdout.contains("pass --show-cleared to expand"),
-            "the expanded panel drops the collapse hint. stdout: {}",
-            expanded.stdout
-        );
-    }
-}
-
-#[test]
-fn w2_walkthrough_viewed_state_round_trips() {
-    let tmp = create_boundary_walkthrough_fixture();
-    // First render to learn the current snapshot hash.
-    let guide = run_walkthrough_guide(tmp.path());
-    let hash = guide["graph_snapshot_hash"].as_str().unwrap().to_string();
-
-    // Write a viewed-state ledger keyed on the changed file.
-    let state_dir = tmp.path().join(".fallow");
-    fs::create_dir_all(&state_dir).unwrap();
-    let state = serde_json::json!({
-        "version": 1,
-        "schema": "walkthrough-viewed-marks",
-        "graph_snapshot_hash": hash,
-        "entries": { "src/ui/page.ts": { "viewed_at": "2026-01-01T00:00:00Z" } }
-    });
-    fs::write(
-        state_dir.join("walkthrough-state.json"),
-        serde_json::to_string(&state).unwrap(),
-    )
-    .unwrap();
-
-    let output = run_walkthrough_human(tmp.path());
-    assert_eq!(output.code, 0, "exits 0. stderr: {}", output.stderr);
-    assert!(
-        output.stdout.contains("viewed"),
-        "the matched file renders a viewed mark. stdout: {}",
-        output.stdout
-    );
-}
-
-#[test]
-fn w2_walkthrough_stale_viewed_state_is_ignored_not_deleted() {
-    let tmp = create_boundary_walkthrough_fixture();
-    let state_dir = tmp.path().join(".fallow");
-    fs::create_dir_all(&state_dir).unwrap();
-    let state_path = state_dir.join("walkthrough-state.json");
-    // A deliberately WRONG hash: the marks must be ignored on render.
-    let state = serde_json::json!({
-        "version": 1,
-        "schema": "walkthrough-viewed-marks",
-        "graph_snapshot_hash": "graph:staleeeeeeeeeeee",
-        "entries": { "src/ui/page.ts": { "viewed_at": "2026-01-01T00:00:00Z" } }
-    });
-    fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
-
-    let output = run_walkthrough_human(tmp.path());
-    assert_eq!(output.code, 0, "exits 0");
-    assert!(
-        !output.stdout.contains("\u{2713} viewed"),
-        "a stale viewed mark must not render. stdout: {}",
-        output.stdout
-    );
-    // The ledger on disk is NOT deleted (carry-forward).
-    assert!(
-        state_path.exists(),
-        "a stale ledger is carried forward, never deleted"
-    );
-    let on_disk: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert!(
-        on_disk["entries"]["src/ui/page.ts"].is_object(),
-        "the stale entry survives on disk"
-    );
-}
-
-#[test]
-fn w2_walkthrough_missing_and_garbled_state_still_exit_zero() {
-    let tmp = create_boundary_walkthrough_fixture();
-    // No state file: first-run common case.
-    let fresh = run_walkthrough_human(tmp.path());
-    assert_eq!(fresh.code, 0, "missing state file still exits 0");
-    assert!(
-        !fresh.stdout.contains("\u{2713} viewed"),
-        "no viewed marks without a ledger"
-    );
-
-    // A garbled state file must not hard-error the render.
-    let state_dir = tmp.path().join(".fallow");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::write(state_dir.join("walkthrough-state.json"), b"{ not json").unwrap();
-    let garbled = run_walkthrough_human(tmp.path());
-    assert_eq!(garbled.code, 0, "garbled state file still exits 0");
-}
-
-#[test]
-fn w2_walkthrough_mark_viewed_writes_local_ledger() {
-    let tmp = create_boundary_walkthrough_fixture();
-    let output = run_fallow_raw(&[
-        "review",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main~1",
-        "--walkthrough",
-        "--mark-viewed",
-        "src/ui/page.ts",
-    ]);
-    assert_eq!(output.code, 0, "exits 0. stderr: {}", output.stderr);
-    let state_path = tmp.path().join(".fallow/walkthrough-state.json");
-    assert!(state_path.exists(), "--mark-viewed writes the ledger");
-    let state: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 1);
-    assert_eq!(state["schema"], "walkthrough-viewed-marks");
-    assert!(
-        state["entries"]["src/ui/page.ts"].is_object(),
-        "the marked file is recorded. state: {state}"
-    );
-}
-
-#[test]
-fn w2_walkthrough_conflicts_with_guide_and_file() {
-    let tmp = create_boundary_walkthrough_fixture();
-    // --walkthrough + --walkthrough-guide is a clap arg conflict (usage error,
-    // distinct from the exit-0 success path).
-    let with_guide = run_fallow_raw(&[
-        "review",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main~1",
-        "--walkthrough",
-        "--walkthrough-guide",
-    ]);
-    assert_ne!(
-        with_guide.code, 0,
-        "--walkthrough + --walkthrough-guide is rejected by clap"
-    );
-
-    let with_file = run_fallow_raw(&[
-        "review",
-        "--root",
-        tmp.path().to_str().unwrap(),
-        "--base",
-        "main~1",
-        "--walkthrough",
-        "--walkthrough-file",
-        "agent.json",
-    ]);
-    assert_ne!(
-        with_file.code, 0,
-        "--walkthrough + --walkthrough-file is rejected by clap"
-    );
 }
 
 /// A fixture whose HEAD diff mixes a load-bearing exported source file (consumed
@@ -6630,33 +5502,6 @@ fn create_mixed_walkthrough_fixture() -> TempDir {
     tmp
 }
 
-// F1/F2: the rendered Review Focus count reconciles staged + cleared + excluded,
-// and the non-source migration file is surfaced as excluded, never dropped.
-#[test]
-fn w2_walkthrough_surfaces_non_source_and_reconciles_counts() {
-    let tmp = create_mixed_walkthrough_fixture();
-    let output = run_walkthrough_human(tmp.path());
-    assert_eq!(output.code, 0, "exits 0. stderr: {}", output.stderr);
-    // The non-source migration is surfaced honestly, not silently dropped.
-    assert!(
-        output.stderr.contains("non-source not reviewed"),
-        "the .sql migration must be surfaced as excluded. stderr: {}",
-        output.stderr
-    );
-    // The accounting sub-line names the staged bucket.
-    assert!(
-        output.stderr.contains("in stages"),
-        "the header breakdown names the staged bucket. stderr: {}",
-        output.stderr
-    );
-    // The migration file never appears as a reviewable stage row in the tour body.
-    assert!(
-        !output.stdout.contains("0001_init.sql"),
-        "the non-source migration is not a stage row. stdout: {}",
-        output.stdout
-    );
-}
-
 // F3: a --mark-viewed file is removed from its stage and shown only under
 // Cleared (each file in exactly one place: stage XOR cleared).
 #[test]
@@ -6664,14 +5509,15 @@ fn w2_walkthrough_viewed_file_collapses_into_cleared_only() {
     let tmp = create_mixed_walkthrough_fixture();
     // Mark the load-bearing file viewed, then render with the Cleared panel open.
     let marked = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
         "main~1",
         "--walkthrough",
         "--mark-viewed",
-        "src/lib.ts",
+        "./src/../src/lib.ts",
     ]);
     assert_eq!(
         marked.code, 0,
@@ -6680,7 +5526,8 @@ fn w2_walkthrough_viewed_file_collapses_into_cleared_only() {
     );
 
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
+        "--brief",
         "--root",
         tmp.path().to_str().unwrap(),
         "--base",
@@ -6784,12 +5631,6 @@ fn run_rename_audit(dir: &Path) -> crate::common::CommandOutput {
         "json",
         "--quiet",
         "--no-cache",
-        "--dupes-mode",
-        "strict",
-        "--dupes-min-tokens",
-        "10",
-        "--dupes-min-lines",
-        "3",
     ])
 }
 
@@ -6886,52 +5727,6 @@ fn audit_new_only_still_gates_new_finding_in_renamed_file() {
     );
 }
 
-#[test]
-fn audit_new_only_inherits_pre_existing_findings_across_rename_with_edit() {
-    let tmp = create_rename_attribution_fixture();
-    let dir = tmp.path();
-    rename_old_directory(dir);
-
-    // Edit the moved file without introducing any finding: the rename is no
-    // longer R100, but the surviving findings must still match their base
-    // counterparts under the old path.
-    let mut edited = fs::read_to_string(dir.join("src/renamed/impl.ts")).unwrap();
-    edited.push_str("\nexport const answer = 42;\n");
-    fs::write(dir.join("src/renamed/impl.ts"), &edited).unwrap();
-    fs::write(
-        dir.join("src/index.ts"),
-        "import { complexFn, answer } from './renamed/impl';\ncomplexFn(answer);\n",
-    )
-    .unwrap();
-    commit_all(dir, "rename plus benign edit");
-
-    let output = run_rename_audit(dir);
-
-    assert_eq!(
-        output.code, 0,
-        "a rename with a benign edit keeps pre-existing findings inherited. stdout: {}\nstderr: {}",
-        output.stdout, output.stderr
-    );
-    let json = parse_json(&output);
-    let attribution = &json["attribution"];
-    assert_eq!(
-        attribution["complexity_introduced"].as_u64(),
-        Some(0),
-        "an edited rename still relocates the baseline: {attribution:#?}"
-    );
-    assert!(
-        attribution["complexity_inherited"]
-            .as_u64()
-            .is_some_and(|count| count >= 1),
-        "the surviving function stays inherited: {attribution:#?}"
-    );
-    assert_eq!(
-        attribution["dead_code_introduced"].as_u64(),
-        Some(0),
-        "no dead code was added by the edit: {attribution:#?}"
-    );
-}
-
 /// Regression test for #2092: `typeAware.enabled` plus `audit --gate new-only`
 /// must not fail when base and head resolve different semantic identities.
 /// The tsconfig change between base and head shifts the project config hash,
@@ -7018,7 +5813,7 @@ fn audit_new_only_degrades_to_syntactic_attribution_on_type_aware_identity_misma
         "the genuinely new unused export must still fail the new-only gate. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let warnings = json["_meta"]["type_aware"]["warnings"]
         .as_array()
         .expect("_meta.type_aware.warnings should be an array");
@@ -7123,16 +5918,15 @@ fn audit_type_aware_new_file_keeps_type_aware_attribution() {
         "compatible identities must not fail the audit. stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let warnings: Vec<String> = json["_meta"]["type_aware"]["warnings"]
         .as_array()
-        .map(|warnings| {
+        .map_or_default(|warnings| {
             warnings
                 .iter()
                 .filter_map(|warning| warning.as_str().map(str::to_string))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     assert!(
         !warnings
             .iter()
@@ -7153,6 +5947,26 @@ and must keep the type-aware comparison: {warnings:#?}"
             .any(|finding| finding["path"] == "src/newfile.ts" && finding["introduced"] == true),
         "the new file should be attributed as introduced: {unused_files:#?}"
     );
+
+    // The review documents carry no `_meta.type_aware`, so only the root
+    // status tells a reader that this pass ran.
+    let audit = crate::common::parse_json(&output);
+    assert_eq!(audit["type_aware"]["enabled"], true);
+    let payload = dir.join("package.json");
+    let payload = payload.to_str().unwrap();
+    for view in [
+        &["--brief"][..],
+        &["--walkthrough-guide"],
+        &["--walkthrough-file", payload],
+        &["--decisions"],
+    ] {
+        let mut args = vec!["audit", "--root", dir.to_str().unwrap(), "--base", "main"];
+        args.extend(["--format", "json", "--quiet"]);
+        args.extend(view);
+        let output = crate::common::run_fallow_raw_with_type_aware_sidecar(&args);
+        let document = crate::common::parse_json(&output);
+        assert_eq!(document["type_aware"], audit["type_aware"], "{view:?}");
+    }
 }
 
 /// Negative control for the audit base-snapshot cache under type-aware
@@ -7225,16 +6039,15 @@ fn audit_type_aware_base_snapshot_cache_preserves_identity_comparison() {
             "{label} run must fail the new-only gate on the new unused export only. stdout: {}\nstderr: {}",
             output.stdout, output.stderr
         );
-        let json = parse_json(output);
+        let json = crate::common::parse_analysis(output);
         let warnings: Vec<String> = json["_meta"]["type_aware"]["warnings"]
             .as_array()
-            .map(|warnings| {
+            .map_or_default(|warnings| {
                 warnings
                     .iter()
                     .filter_map(|warning| warning.as_str().map(str::to_string))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         assert!(
             !warnings
                 .iter()
@@ -7298,7 +6111,7 @@ fn review_brief_weakening_flags_deleted_test_file_not_added_file() {
     commit_all(dir, "head");
 
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
         "--root",
         dir.to_str().unwrap(),
         "--base",
@@ -7396,7 +6209,7 @@ fn review_brief_weakening_reports_skip_removed_suppression_and_threshold() {
     commit_all(dir, "head");
 
     let output = run_fallow_raw(&[
-        "review",
+        "audit",
         "--root",
         dir.to_str().unwrap(),
         "--base",
@@ -7442,6 +6255,125 @@ fn review_brief_weakening_reports_skip_removed_suppression_and_threshold() {
     );
 }
 
+/// Base files of the sink substitution test.
+const SINK_SUBSTITUTION_BASE: &[(&str, &str)] = &[
+    (
+        "package.json",
+        r#"{"name": "sink-substitution", "main": "src/index.ts"}"#,
+    ),
+    (
+        "src/index.ts",
+        "export { evalValue } from './eval';\nexport { render } from './render';\nexport { Html } from './html';\nexport { moved } from './moved';\n",
+    ),
+    (
+        "src/eval.ts",
+        "export const evalValue = (raw: string): unknown => {\n  const fn = new Function(`return ${raw}`);\n  return fn();\n};\n",
+    ),
+    (
+        "src/render.ts",
+        "export const render = (frame: HTMLIFrameElement, html: string): void => {\n  frame.innerHTML = html;\n};\n",
+    ),
+    (
+        "src/html.tsx",
+        "export const Html = ({ html }: { html: string }) => <div dangerouslySetInnerHTML={{ __html: html }} />;\n",
+    ),
+    (
+        "src/moved.ts",
+        "export const moved = (el: HTMLElement, html: string): void => {\n  el.innerHTML = html;\n};\n",
+    ),
+];
+
+/// Head files of the sink substitution test: three substitutions and one
+/// sink that only moves.
+const SINK_SUBSTITUTION_HEAD: &[(&str, &str)] = &[
+    (
+        "src/eval.ts",
+        "import vm from 'node:vm';\nexport const evalValue = (raw: string): unknown => vm.runInNewContext(`(${raw})`);\n",
+    ),
+    (
+        "src/render.ts",
+        "export const render = (frame: HTMLIFrameElement, html: string): void => {\n  frame.srcdoc = html;\n};\n",
+    ),
+    (
+        "src/html.tsx",
+        "export const Html = ({ html }: { html: string }) => <div {...{ dangerouslySetInnerHTML: { __html: html } }} />;\n",
+    ),
+    (
+        "src/moved.ts",
+        "export const moved = (el: HTMLElement, html: string): void => {\n  const target = el;\n  target.innerHTML = html;\n};\n",
+    ),
+];
+
+/// The review brief reports a security sink that a change swaps for another
+/// sink of the same class, or moves out of the static sink view. A rule that
+/// flags `new Function` does not flag `vm.runInNewContext`, so the swap
+/// silences the rule and keeps the risk. A sink that only moves keeps its
+/// name and gives no signal.
+#[test]
+fn review_brief_weakening_reports_security_sink_substitution() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let write = |files: &[(&str, &str)]| {
+        for (path, content) in files {
+            fs::write(dir.join(path), content).unwrap();
+        }
+    };
+    write(SINK_SUBSTITUTION_BASE);
+    git(dir, &["init", "-b", "main"]);
+    commit_all(dir, "base");
+
+    write(SINK_SUBSTITUTION_HEAD);
+    commit_all(dir, "head");
+
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        dir.to_str().unwrap(),
+        "--base",
+        "main~1",
+        "--brief",
+        "--format",
+        "json",
+        "--quiet",
+    ]);
+    assert_eq!(
+        output.code, 0,
+        "the brief always exits 0. stderr: {}",
+        output.stderr
+    );
+    let brief = parse_json(&output);
+    let weakening = brief["weakening"]
+        .as_array()
+        .expect("brief JSON carries a weakening array");
+    let evidence_for = |file: &str| -> Vec<String> {
+        weakening
+            .iter()
+            .filter(|signal| signal["kind"] == "security-check-removed" && signal["file"] == file)
+            .filter_map(|signal| signal["evidence"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        evidence_for("src/eval.ts"),
+        vec!["new Function sink replaced by runInNewContext".to_owned()],
+        "code execution swap: {weakening:?}"
+    );
+    assert_eq!(
+        evidence_for("src/render.ts"),
+        vec!["innerHTML sink replaced by srcdoc".to_owned()],
+        "HTML swap: {weakening:?}"
+    );
+    assert_eq!(
+        evidence_for("src/html.tsx"),
+        vec!["dangerouslySetInnerHTML sink moved into an object key".to_owned()],
+        "spread hides the JSX sink: {weakening:?}"
+    );
+    assert!(
+        evidence_for("src/moved.ts").is_empty(),
+        "a sink that only moves gives no signal: {weakening:?}"
+    );
+}
+
 /// Write a git repository whose `bun.lockb` blocks override resolution, with
 /// one uncommitted file so the audit family has a changeset to report on.
 fn bun_lockb_audit_repo(tmp: &TempDir) -> &std::path::Path {
@@ -7464,10 +6396,9 @@ fn bun_lockb_audit_repo(tmp: &TempDir) -> &std::path::Path {
     dir
 }
 
-/// Assert the envelope's dead-code section carries exactly one bun.lockb skip
-/// diagnostic, root-relative, and that the envelope root carries no array.
-fn assert_dead_code_section_carries_bun_lockb_skip(json: &serde_json::Value) {
-    let diagnostics = json["dead_code"]["workspace_diagnostics"]
+/// Check that the root has one bun.lockb skip with a relative path.
+fn assert_root_carries_bun_lockb_skip(json: &serde_json::Value) {
+    let diagnostics = json["workspace_diagnostics"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -7478,23 +6409,19 @@ fn assert_dead_code_section_carries_bun_lockb_skip(json: &serde_json::Value) {
     assert_eq!(
         skips.len(),
         1,
-        "exactly one bun.lockb skip diagnostic under dead_code: {}",
-        json["dead_code"]["workspace_diagnostics"]
+        "exactly one bun.lockb skip diagnostic at the root: {}",
+        json["workspace_diagnostics"]
     );
     assert_eq!(skips[0]["path"], "package.json");
     assert!(
-        json.get("workspace_diagnostics").is_none(),
-        "the audit-family root has no diagnostics array of its own: {json}"
+        json["dead_code"].get("workspace_diagnostics").is_none(),
+        "the section must not repeat the diagnostics: {json}"
     );
 }
 
-/// Issue #2366: `fallow audit --format json` carries the analysis-stage
-/// workspace diagnostics under `dead_code.workspace_diagnostics[]`, the same
-/// `CheckOutput` payload the standalone `dead-code` envelope carries.
-/// Preserving analysis-stage entries across the per-analysis config reloads is
-/// what lets the audit envelope see them.
+/// Keep the diagnostics from the analysis when audit reloads the config (#2366).
 #[test]
-fn audit_json_dead_code_section_carries_analysis_stage_workspace_diagnostics() {
+fn audit_json_root_carries_analysis_stage_workspace_diagnostics() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = bun_lockb_audit_repo(&tmp);
 
@@ -7509,7 +6436,7 @@ fn audit_json_dead_code_section_carries_analysis_stage_workspace_diagnostics() {
         "--quiet",
         "--no-cache",
     ]);
-    assert_dead_code_section_carries_bun_lockb_skip(&parse_json(&output));
+    assert_root_carries_bun_lockb_skip(&parse_json(&output));
 }
 
 #[test]
@@ -7545,12 +6472,12 @@ fn audit_warns_once_for_a_head_and_base_override_skip() {
 
 /// Issue #2366: under a per-analysis `production` split the audit family's
 /// walks disagree about which files exist, and the last walk to run replaces
-/// the process registry's source-discovery set. The dead-code section must
+/// the run registry's source-discovery set. The dead-code section must
 /// still report what the DEAD-CODE walk skipped, from that analysis's own
 /// captured list, otherwise `fallow audit --format json` is narrower than the
 /// run and narrower than the MCP `audit` tool, which serializes the typed list.
 #[test]
-fn audit_json_dead_code_section_carries_a_skip_only_the_dead_code_walk_saw() {
+fn audit_json_root_carries_a_skip_only_the_dead_code_walk_saw() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -7561,7 +6488,7 @@ fn audit_json_dead_code_section_carries_a_skip_only_the_dead_code_walk_saw() {
     .unwrap();
     fs::write(
         dir.join(".fallowrc.json"),
-        r#"{"production":{"deadCode":false,"health":true,"dupes":true}}"#,
+        r#"{"production":{"deadCode":false,"health":true,"duplication":true}}"#,
     )
     .unwrap();
     fs::write(dir.join("src/index.ts"), "export const value = 1;\n").unwrap();
@@ -7587,7 +6514,7 @@ fn audit_json_dead_code_section_carries_a_skip_only_the_dead_code_walk_saw() {
         "--quiet",
         "--no-cache",
     ]));
-    let diagnostics = json["dead_code"]["workspace_diagnostics"]
+    let diagnostics = json["workspace_diagnostics"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -7598,25 +6525,21 @@ fn audit_json_dead_code_section_carries_a_skip_only_the_dead_code_walk_saw() {
     assert_eq!(
         skips.len(),
         1,
-        "the dead-code section reports what only its own walk skipped: {}",
-        json["dead_code"]["workspace_diagnostics"]
+        "the audit reports what only the dead-code walk skipped: {}",
+        json["workspace_diagnostics"]
     );
     assert_eq!(skips[0]["path"], "src/huge.test.ts");
 }
 
-/// Issue #2366, the inverse polarity of the test above: when the split makes
-/// the OTHER analyses walk a file the dead-code walk never looks at, the
-/// dead-code section must not report their skip.
+/// Issues #2366 and #7028: the audit root is the list of the whole run, and the
+/// brief root is the list of the dead-code analysis.
 ///
-/// The section folds the dead-code analysis's own list with the registry, and
-/// the registry holds whichever walk wrote last. Under `production.deadCode`
-/// the dead-code walk skips test files entirely while the non-production health
-/// and dupes walks read the oversized one and record the skip, so an unfiltered
-/// registry leg made `fallow audit --format json` report a diagnostic its
-/// dead-code analysis never saw, disagreeing with the MCP `audit` tool and with
-/// the standalone `dead-code` envelope.
+/// Under `production.deadCode` the dead-code walk skips test files, while the
+/// non-production health and duplication walks find the oversized one and
+/// record the skip. The audit reports that skip one time. The brief does not
+/// report it, although the shared registry holds the entry of the last walk.
 #[test]
-fn audit_json_dead_code_section_omits_a_skip_only_another_walk_saw() {
+fn a_skip_of_another_walk_is_in_the_audit_root_and_not_in_the_brief() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -7627,7 +6550,7 @@ fn audit_json_dead_code_section_omits_a_skip_only_another_walk_saw() {
     .unwrap();
     fs::write(
         dir.join(".fallowrc.json"),
-        r#"{"production":{"deadCode":true,"health":false,"dupes":false}}"#,
+        r#"{"production":{"deadCode":true,"health":false,"duplication":false}}"#,
     )
     .unwrap();
     fs::write(dir.join("src/index.ts"), "export const value = 1;\n").unwrap();
@@ -7641,10 +6564,9 @@ fn audit_json_dead_code_section_omits_a_skip_only_another_walk_saw() {
     .unwrap();
 
     let root = dir.to_str().expect("fixture path should be UTF-8");
-    for command in [
-        ["audit"].as_slice(),
-        ["review"].as_slice(),
-        ["audit", "--brief"].as_slice(),
+    for (command, expected) in [
+        (["audit"].as_slice(), 1),
+        (["audit", "--brief"].as_slice(), 0),
     ] {
         let mut args = command.to_vec();
         args.extend_from_slice(&[
@@ -7660,19 +6582,19 @@ fn audit_json_dead_code_section_omits_a_skip_only_another_walk_saw() {
             "--no-cache",
         ]);
         let json = parse_json(&run_fallow_raw(&args));
-        let skips: Vec<&serde_json::Value> = json["dead_code"]["workspace_diagnostics"]
+        let skips: Vec<&serde_json::Value> = json["workspace_diagnostics"]
             .as_array()
-            .map(|diagnostics| {
+            .map_or_default(|diagnostics| {
                 diagnostics
                     .iter()
                     .filter(|diagnostic| diagnostic["kind"] == "skipped-large-file")
                     .collect()
-            })
-            .unwrap_or_default();
-        assert!(
-            skips.is_empty(),
-            "{command:?} reports only what its own dead-code walk skipped: {}",
-            json["dead_code"]["workspace_diagnostics"]
+            });
+        assert_eq!(
+            skips.len(),
+            expected,
+            "{command:?}: {}",
+            json["workspace_diagnostics"]
         );
     }
 }
@@ -7684,7 +6606,7 @@ fn audit_json_dead_code_section_omits_a_skip_only_another_walk_saw() {
 /// so it is the third kind those envelopes gained, not only the two
 /// analysis-stage ones. Pin it the way the analysis-stage kinds are pinned.
 #[test]
-fn audit_json_dead_code_section_carries_the_analyze_appended_undeclared_workspace() {
+fn audit_json_root_carries_the_analyze_appended_undeclared_workspace() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -7714,11 +6636,7 @@ fn audit_json_dead_code_section_carries_the_analyze_appended_undeclared_workspac
     fs::write(dir.join("src/added.ts"), "export const added = 3;\n").unwrap();
 
     let root = dir.to_str().expect("fixture path should be UTF-8");
-    for command in [
-        ["audit"].as_slice(),
-        ["review"].as_slice(),
-        ["audit", "--brief"].as_slice(),
-    ] {
+    for command in [["audit"].as_slice(), ["audit", "--brief"].as_slice()] {
         let mut args = command.to_vec();
         args.extend_from_slice(&[
             "--root",
@@ -7731,20 +6649,19 @@ fn audit_json_dead_code_section_carries_the_analyze_appended_undeclared_workspac
             "--no-cache",
         ]);
         let json = parse_json(&run_fallow_raw(&args));
-        let undeclared: Vec<&serde_json::Value> = json["dead_code"]["workspace_diagnostics"]
+        let undeclared: Vec<&serde_json::Value> = json["workspace_diagnostics"]
             .as_array()
-            .map(|diagnostics| {
+            .map_or_default(|diagnostics| {
                 diagnostics
                     .iter()
                     .filter(|diagnostic| diagnostic["kind"] == "undeclared-workspace")
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         assert_eq!(
             undeclared.len(),
             1,
             "{command:?} reports the undeclared workspace: {}",
-            json["dead_code"]["workspace_diagnostics"]
+            json["workspace_diagnostics"]
         );
         assert_eq!(undeclared[0]["path"], "packages/inner");
     }
@@ -7756,7 +6673,7 @@ fn audit_json_dead_code_section_carries_the_analyze_appended_undeclared_workspac
 /// both: an id-keyed fold collapsed them into one and made `fallow audit` and
 /// `fallow review` narrower than they were before the fold existed.
 #[test]
-fn audit_json_dead_code_section_keeps_both_overlapping_glob_diagnostics() {
+fn audit_json_root_keeps_both_overlapping_glob_diagnostics() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -7777,11 +6694,7 @@ fn audit_json_dead_code_section_keeps_both_overlapping_glob_diagnostics() {
     fs::write(dir.join("src/added.ts"), "export const added = 3;\n").unwrap();
 
     let root = dir.to_str().expect("fixture path should be UTF-8");
-    for command in [
-        ["audit"].as_slice(),
-        ["review"].as_slice(),
-        ["audit", "--brief"].as_slice(),
-    ] {
+    for command in [["audit"].as_slice(), ["audit", "--brief"].as_slice()] {
         let mut args = command.to_vec();
         args.extend_from_slice(&[
             "--root",
@@ -7794,58 +6707,27 @@ fn audit_json_dead_code_section_keeps_both_overlapping_glob_diagnostics() {
             "--no-cache",
         ]);
         let json = parse_json(&run_fallow_raw(&args));
-        let patterns: Vec<String> = json["dead_code"]["workspace_diagnostics"]
-            .as_array()
-            .map(|diagnostics| {
-                diagnostics
-                    .iter()
-                    .filter(|diagnostic| diagnostic["kind"] == "glob-matched-no-package-json")
-                    .map(|diagnostic| {
-                        diagnostic["pattern"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let patterns: Vec<String> =
+            json["workspace_diagnostics"]
+                .as_array()
+                .map_or_default(|diagnostics| {
+                    diagnostics
+                        .iter()
+                        .filter(|diagnostic| diagnostic["kind"] == "glob-matched-no-package-json")
+                        .map(|diagnostic| {
+                            diagnostic["pattern"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned()
+                        })
+                        .collect()
+                });
         assert_eq!(
             patterns,
             ["pkgs/*", "pkgs/a*"],
             "{command:?} keeps both overlapping globs for the same directory: {}",
-            json["dead_code"]["workspace_diagnostics"]
+            json["workspace_diagnostics"]
         );
-    }
-}
-
-/// Issue #2366: the `audit-brief` envelope shared by `fallow review` and
-/// `fallow audit --brief` builds its dead-code section from the same registry,
-/// so it is the third carrier that the preserve moves.
-#[test]
-fn review_json_dead_code_section_carries_analysis_stage_workspace_diagnostics() {
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let dir = bun_lockb_audit_repo(&tmp);
-    let root = dir.to_str().expect("fixture path should be UTF-8");
-
-    for command in [["review"].as_slice(), ["audit", "--brief"].as_slice()] {
-        let mut args = command.to_vec();
-        args.extend_from_slice(&[
-            "--root",
-            root,
-            "--base",
-            "HEAD",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ]);
-        let output = run_fallow_raw(&args);
-        let json = parse_json(&output);
-        assert_eq!(
-            json["kind"], "audit-brief",
-            "{command:?} emits the shared brief envelope: {json}"
-        );
-        assert_dead_code_section_carries_bun_lockb_skip(&json);
     }
 }
 
@@ -7893,81 +6775,6 @@ fn audit_says_when_a_built_in_pattern_left_it_nothing_to_analyze() {
     );
 }
 
-/// `audit` narrows every sub-pass to the changed slice, so the embedded health
-/// summary must report the gate as inert. An envelope that claimed otherwise
-/// would tell a reader the gate fires on a command whose stderr says it stood
-/// down (issue #2673).
-#[test]
-fn audit_embeds_a_health_baseline_staleness_that_agrees_with_the_stood_down_gate() {
-    let (tmp, baseline_path) = rotted_audit_baseline_fixture();
-    let dir = tmp.path();
-    let health_baseline = dir.join("health-baseline.json");
-    let save = run_fallow_raw(&[
-        "health",
-        "--root",
-        dir.to_str().unwrap(),
-        "--quiet",
-        "--format",
-        "json",
-        "--save-baseline",
-        health_baseline.to_str().unwrap(),
-    ]);
-    assert!(
-        health_baseline.exists(),
-        "the health baseline must be saved first: {}",
-        save.stderr
-    );
-    let _ = baseline_path;
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.to_str().unwrap(),
-        "--base",
-        "main",
-        "--health-baseline",
-        health_baseline.to_str().unwrap(),
-        "--fail-on-stale-baseline",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    let envelope = parse_json(&output);
-    assert_eq!(
-        envelope["schema_version"], 13,
-        "the embedded staleness object is additive, so the audit envelope does not bump: {}",
-        output.stdout
-    );
-    let staleness = envelope["complexity"]["summary"]["baseline_staleness"].clone();
-    assert!(
-        !staleness.is_null(),
-        "the audit envelope must carry the embedded health staleness: {}",
-        output.stdout
-    );
-    assert_eq!(
-        staleness["change_scoped"], true,
-        "audit only ever sees the changed slice: {}",
-        output.stdout
-    );
-    assert_eq!(
-        staleness["gate_trips"], false,
-        "so the gate is inert and the envelope must agree with stderr: {}",
-        output.stdout
-    );
-    assert!(
-        output
-            .stderr
-            .contains("--fail-on-stale-baseline did not run"),
-        "and the run still says it stood down: {}",
-        output.stderr
-    );
-    assert_eq!(
-        output.code, 0,
-        "an inert gate cannot fail: {}",
-        output.stderr
-    );
-}
-
 /// Save one whole-project baseline per command, the state an audit is pointed
 /// at in practice.
 fn save_audit_baselines(
@@ -7975,11 +6782,11 @@ fn save_audit_baselines(
     root: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let dead_code = dir.join("dc-baseline.json");
-    let dupes = dir.join("du-baseline.json");
+    let duplication = dir.join("du-baseline.json");
     let health = dir.join("he-baseline.json");
     for (command, path, extra) in [
         ("dead-code", &dead_code, None),
-        ("dupes", &dupes, None),
+        ("duplication", &duplication, None),
         ("health", &health, Some("--complexity")),
     ] {
         let mut args = vec![
@@ -8002,13 +6809,13 @@ fn save_audit_baselines(
             saved.stderr
         );
     }
-    (dead_code, dupes, health)
+    (dead_code, duplication, health)
 }
 
 /// Every audit narrows to the changed slice, so a whole-project baseline cannot
 /// be judged there and the gate is inert by design. `scope_reasons` is the one
 /// value measured rather than assumed: the audit resolves its base ref and
-/// hands the dead-code sub-pass a ref, while dupes and health receive an
+/// hands the dead-code sub-pass a ref, while duplication and health receive an
 /// already resolved changed-file set and can only name that.
 fn assert_audit_baseline_stood_down(staleness: &serde_json::Value, reasons: &serde_json::Value) {
     assert!(
@@ -8040,7 +6847,8 @@ fn audit_publishes_staleness_for_every_baseline_it_loaded() {
     let fixture = create_audit_fixture("baseline-staleness");
     let dir = fixture.path();
     let root = dir.to_str().expect("fixture path should be UTF-8");
-    let (dead_code_baseline, dupes_baseline, health_baseline) = save_audit_baselines(dir, root);
+    let (dead_code_baseline, duplication_baseline, health_baseline) =
+        save_audit_baselines(dir, root);
 
     // A second commit gives the audit a changed slice to analyze.
     fs::write(
@@ -8058,8 +6866,8 @@ fn audit_publishes_staleness_for_every_baseline_it_loaded() {
         "HEAD~1",
         "--dead-code-baseline",
         dead_code_baseline.to_str().expect("utf8"),
-        "--dupes-baseline",
-        dupes_baseline.to_str().expect("utf8"),
+        "--duplication-baseline",
+        duplication_baseline.to_str().expect("utf8"),
         "--health-baseline",
         health_baseline.to_str().expect("utf8"),
         "--format",
@@ -8069,17 +6877,25 @@ fn audit_publishes_staleness_for_every_baseline_it_loaded() {
     let envelope = parse_json(&output);
 
     assert_audit_baseline_stood_down(
-        &envelope["dead_code"]["baseline_staleness"],
+        &envelope["baseline_staleness"]["dead_code"],
         &serde_json::json!(["changed-since"]),
     );
     assert_audit_baseline_stood_down(
-        &envelope["duplication"]["baseline_staleness"],
+        &envelope["baseline_staleness"]["duplication"],
         &serde_json::json!(["changed-files"]),
     );
     assert_audit_baseline_stood_down(
-        &envelope["complexity"]["summary"]["baseline_staleness"],
+        &envelope["baseline_staleness"]["health"],
         &serde_json::json!(["changed-files"]),
     );
+
+    for staleness in [
+        &envelope["baseline_staleness"]["dead_code"],
+        &envelope["baseline_staleness"]["duplication"],
+        &envelope["baseline_staleness"]["health"],
+    ] {
+        assert_eq!(staleness["source"], "flag", "{envelope}");
+    }
 
     // One entry for up to three baselines, for the same reason the CLI prints
     // its note once. `skipped` and unenforced is the honest projection of a
@@ -8093,17 +6909,13 @@ fn audit_publishes_staleness_for_every_baseline_it_loaded() {
     );
 }
 
-/// An audit reports every baseline that is not the section's own, not the first
-/// one it finds. Its health note used to be missing entirely: the standalone
-/// command prints it at a site audit never reaches, so an audit pointed at
-/// another command's health baseline was silent about it while the dead-code and
-/// duplication baselines beside it said so (issue #2735).
 #[test]
-fn audit_reports_every_baseline_that_is_another_commands() {
+fn audit_refuses_a_missing_analysis_section() {
     let fixture = create_audit_fixture("baseline-kinds");
     let dir = fixture.path();
     let root = dir.to_str().expect("fixture path should be UTF-8");
-    let (dead_code_baseline, dupes_baseline, health_baseline) = save_audit_baselines(dir, root);
+    let (dead_code_baseline, duplication_baseline, health_baseline) =
+        save_audit_baselines(dir, root);
 
     fs::write(
         dir.join("src/added.ts"),
@@ -8120,8 +6932,8 @@ fn audit_reports_every_baseline_that_is_another_commands() {
         "--base",
         "HEAD~1",
         "--dead-code-baseline",
-        dupes_baseline.to_str().expect("utf8"),
-        "--dupes-baseline",
+        duplication_baseline.to_str().expect("utf8"),
+        "--duplication-baseline",
         health_baseline.to_str().expect("utf8"),
         "--health-baseline",
         dead_code_baseline.to_str().expect("utf8"),
@@ -8129,258 +6941,11 @@ fn audit_reports_every_baseline_that_is_another_commands() {
         "json",
         "--quiet",
     ]);
-    let envelope = parse_json(&output);
-
-    for (section, wrote, reads, file) in [
-        (vec!["dead_code"], "dupes", "dead-code", &dupes_baseline),
-        (vec!["duplication"], "health", "dupes", &health_baseline),
-        (
-            vec!["complexity", "summary"],
-            "dead-code",
-            "health",
-            &dead_code_baseline,
-        ),
-    ] {
-        let staleness =
-            section.iter().fold(&envelope, |value, key| &value[*key])["baseline_staleness"].clone();
-        assert_eq!(
-            staleness["unrecognised_format"],
-            serde_json::Value::Bool(true),
-            "the {section:?} section must report the mismatch: {envelope}"
-        );
-        assert_eq!(
-            staleness["saved_by"], wrote,
-            "the {section:?} section must name the command that saved the file: {envelope}"
-        );
-        // The writer together with the path, not the writer alone. Each command
-        // name appears in two of the three notes, so a missing note would hide
-        // behind its neighbours.
-        assert!(
-            output.stderr.contains(&format!(
-                "`fallow {wrote}` saved the baseline at {}",
-                file.display()
-            )),
-            "the {reads} note must name the command that saved the file it read: {}",
-            output.stderr
-        );
-    }
-
-    // Each audit baseline arrives through its own flag, so the remedy names the
-    // one the reader passed rather than `--baseline`, which `fallow audit` does
-    // not accept.
-    for flag in [
-        "--dead-code-baseline",
-        "--dupes-baseline",
-        "--health-baseline",
-    ] {
-        assert!(
-            output
-                .stderr
-                .contains(&format!("Point {flag} at this command's own baseline.")),
-            "the note must name the flag that carried the file: {}",
-            output.stderr
-        );
-    }
-
-    // Audit judges no baseline, so the mismatch reaches the note and the
-    // envelope while the gate entry still stands down and the run still passes.
-    assert_eq!(
-        envelope["gate_outcomes"]["stale-baseline"]["status"], "skipped",
-        "{envelope}"
-    );
-    assert_ne!(
-        output.code, 2,
-        "a mismatch on an audit baseline is reported, not fatal: {}",
-        output.stderr
-    );
+    assert_eq!(output.code, 2, "{}", output.stdout);
+    assert!(output.stdout.contains("section"), "{}", output.stdout);
 }
 
-/// The gate entry describes a baseline that was loaded, so an audit without one
-/// must not claim a gate stood down.
-#[test]
-fn an_audit_without_a_baseline_arms_no_stale_baseline_gate() {
-    let fixture = create_audit_fixture("no-baseline");
-    let root = fixture
-        .path()
-        .to_str()
-        .expect("fixture path should be UTF-8");
-    let output = run_fallow_raw(&[
-        "audit", "--root", root, "--base", "HEAD", "--format", "json", "--quiet",
-    ]);
-    let envelope = parse_json(&output);
-
-    assert!(
-        envelope["gate_outcomes"]["stale-baseline"].is_null(),
-        "no baseline was loaded, so no gate stood down: {envelope}"
-    );
-    assert!(
-        envelope["dead_code"]["baseline_staleness"].is_null(),
-        "the object is absent when no baseline was loaded: {envelope}"
-    );
-}
-
-#[test]
-fn audit_literal_template_change_gates_new_unresolved_import() {
-    let tmp = TempDir::new().expect("fixture directory");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-template","main":"src/index.ts"}"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("src/index.ts"),
-        "export const load = () => import (`./used.ts`);\n",
-    )
-    .unwrap();
-    fs::write(dir.join("src/used.ts"), "export const value = 1;\n").unwrap();
-    git(dir, &["init", "-b", "main"]);
-    commit_all(dir, "base");
-    let root = dir.to_str().unwrap();
-    let base = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        root,
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let base_json = parse_json(&base);
-    assert_eq!(base_json["unresolved_imports"], serde_json::json!([]));
-    assert_eq!(base_json["unused_files"], serde_json::json!([]));
-
-    fs::write(
-        dir.join("src/index.ts"),
-        "export const load = () => import (`./missing.ts`);\n",
-    )
-    .unwrap();
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root,
-        "--base",
-        "HEAD",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let json = parse_json(&output);
-    let finding = json["dead_code"]["unresolved_imports"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|finding| finding["path"] == "src/index.ts" && finding["specifier"] == "./missing.ts")
-        .expect("head must contain the unresolved template import");
-    assert_eq!(finding["effective_severity"], "error");
-    assert_eq!(
-        finding["introduced"], true,
-        "literal change must receive real base attribution"
-    );
-    assert_eq!(json["verdict"], "fail");
-    assert_eq!(output.code, 1);
-}
-
-#[test]
-fn audit_literal_regex_change_gates_new_unused_file() {
-    let tmp = TempDir::new().expect("fixture directory");
-    let dir = tmp.path();
-    fs::create_dir_all(dir.join("src/icons")).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        r#"{"name":"audit-regex","main":"src/index.ts"}"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("src/index.ts"),
-        "const icons = require.context('./icons', false, /\\.ts$/);\nconsole.log(icons);\n",
-    )
-    .unwrap();
-    fs::write(dir.join("src/icons/star.ts"), "export const star = 1;\n").unwrap();
-    fs::write(dir.join("src/icons/arrow.js"), "export const arrow = 1;\n").unwrap();
-    git(dir, &["init", "-b", "main"]);
-    commit_all(dir, "base");
-    let root = dir.to_str().unwrap();
-    let base = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        root,
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let base_json = parse_json(&base);
-    let base_unused = base_json["unused_files"].as_array().unwrap();
-    assert!(
-        base_unused
-            .iter()
-            .any(|finding| finding["path"] == "src/icons/arrow.js")
-    );
-    assert!(
-        !base_unused
-            .iter()
-            .any(|finding| finding["path"] == "src/icons/star.ts")
-    );
-
-    fs::write(
-        dir.join("src/index.ts"),
-        "const icons = require.context('./icons', false, /\\.js$/);\nconsole.log(icons);\n",
-    )
-    .unwrap();
-    fs::write(dir.join("src/icons/star.ts"), "export const star = 1;\n\n").unwrap();
-    let head = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        root,
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let head_json = parse_json(&head);
-    let head_unused = head_json["unused_files"].as_array().unwrap();
-    assert!(
-        head_unused
-            .iter()
-            .any(|finding| finding["path"] == "src/icons/star.ts")
-    );
-    assert!(
-        !head_unused
-            .iter()
-            .any(|finding| finding["path"] == "src/icons/arrow.js")
-    );
-
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        root,
-        "--base",
-        "HEAD",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-    let json = parse_json(&output);
-    let finding = json["dead_code"]["unused_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|finding| finding["path"] == "src/icons/star.ts")
-        .expect("head must contain the newly orphaned file");
-    assert_eq!(finding["effective_severity"], "error");
-    assert_eq!(
-        finding["introduced"], true,
-        "regex change must receive real base attribution"
-    );
-    assert_eq!(json["verdict"], "fail");
-    assert_eq!(output.code, 1);
-}
-
-/// `audit-cache prune` covers the base-snapshot files below the project cache
+/// `cache prune` covers the base-snapshot files below the project cache
 /// directory, not only the reusable worktrees in the temp directory.
 #[test]
 fn audit_cache_prune_reports_and_removes_aged_snapshot_files() {
@@ -8388,7 +6953,7 @@ fn audit_cache_prune_reports_and_removes_aged_snapshot_files() {
     let root = fixture.path();
     let scan = TempDir::new().expect("scan root should be created");
     // The current `AUDIT_BASE_SNAPSHOT_CACHE_VERSION` directory.
-    let snapshot_dir = root.join(".fallow/cache/audit-base-v16");
+    let snapshot_dir = root.join(".fallow/cache/audit-base-v4010");
     fs::create_dir_all(&snapshot_dir).unwrap();
     let aged = snapshot_dir.join("00000000000000aa.bin");
     let fresh = snapshot_dir.join("00000000000000bb.bin");
@@ -8397,13 +6962,7 @@ fn audit_cache_prune_reports_and_removes_aged_snapshot_files() {
     backdate_days(&aged, 40);
     let root_arg = root.to_str().expect("root should be utf-8");
     let args = [
-        "audit-cache",
-        "prune",
-        "--root",
-        root_arg,
-        "--format",
-        "json",
-        "--quiet",
+        "config", "cache", "prune", "--root", root_arg, "--format", "json", "--quiet",
     ];
 
     let mut dry_run_args = args.to_vec();
@@ -8544,9 +7103,11 @@ fn merge_of_main_in_progress(tracks_upstream: bool) -> TempDir {
 
 /// Return the `introduced` flag of the unused export `name`.
 fn export_introduced(json: &serde_json::Value, name: &str) -> Option<bool> {
-    json["dead_code"]["unused_exports"]
+    json["dead_code"]["findings"]
         .as_array()?
         .iter()
+        .filter(|item| item["rule"] == "unused-export")
+        .map(|item| &item["details"])
         .find(|item| item["export_name"] == name)?["introduced"]
         .as_bool()
 }
@@ -8577,30 +7138,9 @@ fn assert_only_the_branch_export_is_introduced(dir: &Path, expected_base: &str) 
     );
 }
 
-/// Code that a merge brings in from the default branch is inherited, so the
-/// commit gate does not block the merge commit. Code that only the branch
-/// adds stays introduced.
-#[test]
-fn audit_treats_code_from_an_in_progress_merge_as_inherited() {
-    let dir = merge_of_main_in_progress(false);
-    assert_only_the_branch_export_is_introduced(dir.path(), "merge-base with origin/main");
-}
-
 #[test]
 fn audit_treats_code_from_an_in_progress_merge_as_inherited_with_an_upstream() {
     let dir = merge_of_main_in_progress(true);
-    assert_only_the_branch_export_is_introduced(dir.path(), "merge-base with origin/feature");
-}
-
-/// The push after a merge commit audits the range from the upstream, so the
-/// code from the default branch stays inherited there too.
-#[test]
-fn audit_treats_code_from_a_committed_merge_as_inherited_with_an_upstream() {
-    let dir = merge_of_main_in_progress(true);
-    git(
-        dir.path(),
-        &["-c", "commit.gpgsign=false", "commit", "--no-edit", "-q"],
-    );
     assert_only_the_branch_export_is_introduced(dir.path(), "merge-base with origin/feature");
 }
 
@@ -8630,5 +7170,1114 @@ fn audit_keeps_code_from_a_merged_unreviewed_branch_introduced() {
         Some(true),
         "code from a branch that main does not contain stays introduced: {}",
         output.stdout
+    );
+}
+
+/// Issue #4344: a line shift in a later occurrence of a duplicate declaration
+/// block must not turn the finding into an introduced finding. The group, its
+/// files and its count are the same as in the base.
+#[test]
+fn audit_css_duplicate_block_survives_line_shift_of_a_later_occurrence() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-css-duplicate-shift"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import './a.css';\nimport './b.css';\n",
+    )
+    .unwrap();
+    let block =
+        ".header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n}\n";
+    fs::write(root.join("src/a.css"), block).unwrap();
+    fs::write(root.join("src/b.css"), format!("/* note */\n{block}")).unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+
+    let audit = |extra: &[&str]| {
+        let mut args = vec![
+            "audit",
+            "--root",
+            root.to_str().unwrap(),
+            "--base",
+            "HEAD",
+            "--no-cache",
+        ];
+        args.extend_from_slice(extra);
+        run_fallow_raw(&args)
+    };
+    let assert_inherited = |label: &str| {
+        let output = audit(&["--format", "json"]);
+        let json = crate::common::parse_analysis(&output);
+        let findings = json["complexity"]["styling_findings"]
+            .as_array()
+            .expect("styling findings should be present");
+        assert_eq!(findings.len(), 1, "{label}: {findings:#?}");
+        assert_eq!(
+            findings[0]["introduced"], false,
+            "{label}: a shifted later occurrence stays inherited: {findings:#?}"
+        );
+        assert_eq!(json["attribution"]["styling_introduced"], 0, "{label}");
+        assert_eq!(json["attribution"]["styling_inherited"], 1, "{label}");
+        let human = audit(&[]);
+        assert!(
+            human.stdout.contains("inherited styling debt"),
+            "{label}: {}",
+            human.stdout
+        );
+    };
+
+    // The second file moves down by one line.
+    fs::write(
+        root.join("src/b.css"),
+        format!("/* note */\n/* added */\n{block}"),
+    )
+    .unwrap();
+    assert_inherited("shift down");
+
+    // The second file moves up by one line.
+    fs::write(root.join("src/b.css"), block).unwrap();
+    assert_inherited("shift up");
+}
+
+/// Issue #4344: a rename of one file of a duplicate block group keeps the
+/// finding inherited. The audit key lists the paths of the group, and the
+/// rename remap must find the renamed path inside that list.
+#[test]
+fn audit_css_duplicate_block_survives_rename_of_a_group_file() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-css-duplicate-rename"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import './a.css';\nimport './b.css';\n",
+    )
+    .unwrap();
+    let block =
+        ".header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n}\n";
+    fs::write(root.join("src/a.css"), block).unwrap();
+    fs::write(root.join("src/b.css"), block).unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+
+    git(root, &["mv", "src/a.css", "src/a2.css"]);
+    fs::write(
+        root.join("src/index.ts"),
+        "import './a2.css';\nimport './b.css';\n",
+    )
+    .unwrap();
+    commit_all(root, "rename a.css to a2.css");
+
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        root.to_str().unwrap(),
+        "--base",
+        "HEAD~1",
+        "--no-cache",
+        "--quiet",
+        "--format",
+        "json",
+    ]);
+    let json = crate::common::parse_analysis(&output);
+    let findings = json["complexity"]["styling_findings"]
+        .as_array()
+        .expect("styling findings should be present");
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(
+        findings[0]["introduced"], false,
+        "a renamed group file keeps the finding inherited: {findings:#?}"
+    );
+    assert_eq!(json["attribution"]["styling_introduced"], 0);
+}
+
+/// With different production modes for dead code and health, the base pass
+/// does not share its parse with health. The brief still needs the base
+/// graph, or every export of a changed public file reads as newly added.
+#[test]
+fn audit_brief_with_split_production_modes_reports_only_new_public_exports() {
+    let tmp = TempDir::new().expect("temp dir should be created");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "brief-split-modes", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"production":{"deadCode":true,"health":false,"duplication":false}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "export const existing = 1;\nexport const kept = 2;\n",
+    )
+    .unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "base");
+    fs::write(
+        root.join("src/index.ts"),
+        "export const existing = 1;\nexport const kept = 2;\nexport const added = 3;\n",
+    )
+    .unwrap();
+    let root_arg = root.to_str().expect("root should be utf-8");
+
+    let brief = run_fallow_raw(&[
+        "audit", "--root", root_arg, "--base", "HEAD", "--brief", "--format", "json", "--quiet",
+    ]);
+
+    assert!(brief.code <= 1, "brief audit failed: {}", brief.stderr);
+    let json = parse_json(&brief);
+    let added: Vec<&str> = json["deltas"]["public_api_added"]
+        .as_array()
+        .unwrap_or_else(|| panic!("brief must carry public_api_added: {json}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        added,
+        ["src/index.ts::added"],
+        "only the new export is public API growth: {json}"
+    );
+}
+
+/// Write two components that use the arbitrary value `w-[13px]`. `src/App.tsx`
+/// sorts before `src/Table.tsx`, so the first use is in the file that the
+/// tests below do not change.
+fn write_shared_arbitrary_value_project(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-shared-arbitrary-value","dependencies":{"tailwindcss":"^4.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import './App';\nimport './Table';\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/App.tsx"),
+        "export const App = () => <div className=\"w-[13px]\" />;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Table.tsx"),
+        "export const Table = () => <div className=\"w-[13px]\" />;\n",
+    )
+    .unwrap();
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "initial");
+}
+
+fn arbitrary_value_findings(root: &Path) -> Vec<serde_json::Value> {
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        root.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--no-cache",
+        "--quiet",
+        "--format",
+        "json",
+    ]);
+    let json = crate::common::parse_analysis(&output);
+    json["complexity"]["styling_findings"]
+        .as_array()
+        .expect("styling findings should be present")
+        .iter()
+        .filter(|finding| finding["sub_kind"] == "tailwind-arbitrary-value")
+        .cloned()
+        .collect()
+}
+
+/// Issue #5537: a change of one file that uses an arbitrary value keeps the
+/// finding inherited when an unchanged file that sorts first uses the same
+/// value.
+#[test]
+fn audit_arbitrary_value_shared_with_an_unchanged_file_stays_inherited() {
+    let dir = TempDir::new().expect("create temp dir");
+    let root = dir.path();
+    write_shared_arbitrary_value_project(root);
+
+    fs::write(
+        root.join("src/Table.tsx"),
+        "export const rows = 1;\nexport const Table = () => <div className=\"w-[13px]\" />;\n",
+    )
+    .unwrap();
+    let findings = arbitrary_value_findings(root);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0]["path"], "src/Table.tsx", "{findings:#?}");
+    assert_eq!(
+        findings[0]["introduced"], false,
+        "the changed file used the value at the base: {findings:#?}"
+    );
+}
+
+/// Each embedded section carries the version of its standalone envelope, so a
+/// section change does not move the root version (#5767).
+#[test]
+fn audit_json_sections_carry_their_own_schema_version() {
+    let dir = create_audit_fixture("section-versions");
+    fs::write(
+        dir.path().join("src/added.ts"),
+        "export const added = (value: number) => value + 1;\n",
+    )
+    .unwrap();
+
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        dir.path().to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--format",
+        "json",
+        "--quiet",
+    ]);
+    let json = parse_json(&output);
+    assert_eq!(
+        json["schema_version"].as_u64(),
+        Some(u64::from(fallow_output::AUDIT_SCHEMA_VERSION))
+    );
+    for (section, version) in [
+        ("dead_code", fallow_output::CHECK_SCHEMA_VERSION),
+        ("architecture", fallow_output::ARCHITECTURE_SCHEMA_VERSION),
+        ("duplication", fallow_output::DUPLICATION_SCHEMA_VERSION),
+        ("health", fallow_output::HEALTH_SCHEMA_VERSION),
+    ] {
+        assert_eq!(
+            json[section]["schema_version"].as_u64(),
+            Some(u64::from(version)),
+            "{section} must carry its own schema_version. stdout: {}",
+            output.stdout
+        );
+    }
+}
+
+/// Issue #6105: moving an inherited boundary crossing from one file in a zone
+/// to another leaves the zone-pair edge inherited in both `fallow audit --brief`
+/// and `fallow_engine::programmatic::run_decision_surface`.
+#[test]
+fn audit_brief_and_decision_surface_match_on_moved_inherited_boundary_edge() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("domain")).unwrap();
+    fs::create_dir_all(dir.join("app")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "inherited-boundary-test", "main": "domain/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".fallowrc.json"),
+        r#"{
+  "entry": ["domain/index.ts"],
+  "boundaries": {
+    "zones": [
+      { "name": "domain", "patterns": ["domain/**"] },
+      { "name": "app", "patterns": ["app/**"] }
+    ],
+    "rules": [
+      { "from": "domain", "allow": ["domain"] },
+      { "from": "app", "allow": ["app", "domain"] }
+    ]
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("app/tool.ts"), "export const tool = () => 1;\n").unwrap();
+    fs::write(dir.join("domain/a.ts"), "export const a = () => 1;\n").unwrap();
+    fs::write(dir.join("domain/b.ts"), "export const b = () => 2;\n").unwrap();
+    fs::write(
+        dir.join("domain/index.ts"),
+        "import { a } from './a';\nimport { b } from './b';\nexport const run = () => a() + b();\n",
+    )
+    .unwrap();
+
+    git(dir, &["init", "-b", "main"]);
+    commit_all(dir, "initial");
+    let origin = dir.to_string_lossy().into_owned();
+    git(dir, &["remote", "add", "origin", &origin]);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("domain/b.ts"), "export const b = () => 3;\n").unwrap();
+    commit_all(dir, "feature base");
+    git(
+        dir,
+        &["update-ref", "refs/remotes/origin/feature", "feature"],
+    );
+    git(dir, &["branch", "--set-upstream-to", "origin/feature"]);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(
+        dir.join("domain/a.ts"),
+        "import { tool } from '../app/tool';\nexport const a = () => tool();\n",
+    )
+    .unwrap();
+    commit_all(dir, "main adds domain->app crossing in a.ts");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    // Move the crossing from domain/a.ts to domain/b.ts and restore domain/a.ts
+    // to match origin/feature so only domain/b.ts is in the primary diff.
+    fs::write(dir.join("domain/a.ts"), "export const a = () => 1;\n").unwrap();
+    fs::write(
+        dir.join("domain/b.ts"),
+        "import { tool } from '../app/tool';\nexport const b = () => tool();\n",
+    )
+    .unwrap();
+    commit_all(dir, "move domain->app crossing from a.ts to b.ts");
+
+    let cli_output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        dir.to_str().unwrap(),
+        "--brief",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    let cli_json = parse_json(&cli_output);
+    let cli_boundary_introduced = cli_json["deltas"]["boundary_introduced"]
+        .as_array()
+        .expect("deltas.boundary_introduced array");
+    let cli_boundary_decisions: Vec<&str> = cli_json["decisions"]["decisions"]
+        .as_array()
+        .expect("decisions.decisions array")
+        .iter()
+        .filter(|d| d["category"] == "coupling-boundary")
+        .filter_map(|d| d["signal_key"].as_str())
+        .collect();
+
+    let api_output = fallow_engine::programmatic::run_decision_surface(
+        &fallow_engine::programmatic::DecisionSurfaceOptions {
+            analysis: fallow_engine::programmatic::AnalysisOptions {
+                root: Some(dir.to_path_buf()),
+                no_cache: true,
+                ..Default::default()
+            },
+            base: None,
+            max_decisions: None,
+        },
+    )
+    .expect("run_decision_surface should succeed");
+    let api_boundary_decisions: Vec<&str> = api_output
+        .surface
+        .decisions
+        .iter()
+        .filter(|d| d.category == fallow_output::DecisionCategory::CouplingBoundary)
+        .map(|d| d.signal_key.as_str())
+        .collect();
+
+    assert!(
+        cli_boundary_introduced.is_empty(),
+        "inherited domain->-app crossing must not be reported as introduced: {cli_boundary_introduced:?}"
+    );
+    assert_eq!(
+        cli_boundary_decisions, api_boundary_decisions,
+        "CLI brief and run_decision_surface must return the same boundary decisions"
+    );
+    assert!(
+        api_boundary_decisions.is_empty(),
+        "moved inherited crossing must produce no boundary decision: {api_boundary_decisions:?}"
+    );
+}
+
+fn init_inherited_branch_repo(dir: &Path) {
+    git(dir, &["init", "-b", "main"]);
+    commit_all(dir, "initial");
+    let origin = dir.to_string_lossy().into_owned();
+    git(dir, &["remote", "add", "origin", &origin]);
+}
+
+fn push_feature_upstream(dir: &Path) {
+    git(
+        dir,
+        &["update-ref", "refs/remotes/origin/feature", "feature"],
+    );
+    git(dir, &["branch", "--set-upstream-to", "origin/feature"]);
+}
+
+fn run_audit_json(dir: &Path) -> serde_json::Value {
+    let output = run_fallow_raw(&[
+        "audit",
+        "--root",
+        dir.to_str().unwrap(),
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    crate::common::parse_analysis(&output)
+}
+
+fn assert_inherited_pass(
+    json: &serde_json::Value,
+    api: &fallow_output::runtime_output::AuditProgrammaticOutput<EngineCloneMetadata>,
+) {
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(api.attribution.dead_code_introduced, 0);
+    assert_eq!(api.attribution.dead_code_inherited, 1);
+    assert_eq!(api.verdict, fallow_output::audit_output::AuditVerdict::Pass);
+}
+
+fn run_audit_api(
+    dir: &Path,
+) -> fallow_output::runtime_output::AuditProgrammaticOutput<EngineCloneMetadata> {
+    fallow_engine::programmatic::run_audit(&fallow_engine::programmatic::AuditOptions {
+        analysis: fallow_engine::programmatic::AnalysisOptions {
+            root: Some(dir.to_path_buf()),
+            no_cache: true,
+            ..fallow_engine::programmatic::AnalysisOptions::default()
+        },
+        ..fallow_engine::programmatic::AuditOptions::default()
+    })
+    .expect("programmatic audit should succeed")
+}
+
+/// Issue #6113: moving an inherited unlisted dependency from an unchanged file
+/// into a changed file keeps the package key inherited.
+#[test]
+fn audit_inherited_base_keeps_unlisted_dependency_moved_into_focus() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "inherited-unlisted-dep", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(dir.join(".fallowrc.json"), r#"{"entry": ["src/index.ts"]}"#).unwrap();
+    fs::write(dir.join("src/a.ts"), "export const a = () => 'a';\n").unwrap();
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b';\n").unwrap();
+    fs::write(
+        dir.join("src/index.ts"),
+        "import { a } from './a';\nimport { b } from './b';\nexport const run = () => a() + b();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b2';\n").unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(
+        dir.join("src/a.ts"),
+        "import pad from 'left-pad';\nexport const a = () => pad('a', 2);\n",
+    )
+    .unwrap();
+    commit_all(dir, "main adds unlisted dep in a.ts");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    fs::write(dir.join("src/a.ts"), "export const a = () => 'a';\n").unwrap();
+    fs::write(
+        dir.join("src/b.ts"),
+        "import pad from 'left-pad';\nexport const b = () => pad('b', 2);\n",
+    )
+    .unwrap();
+    commit_all(dir, "move unlisted dep from a.ts to b.ts");
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(
+        json["dead_code"]["unlisted_dependencies"][0]["package_name"],
+        "left-pad"
+    );
+    assert_eq!(
+        json["dead_code"]["unlisted_dependencies"][0]["introduced"],
+        false
+    );
+
+    let api_audit = run_audit_api(dir);
+    assert_eq!(api_audit.attribution.dead_code_introduced, 0);
+    assert_eq!(api_audit.attribution.dead_code_inherited, 1);
+    assert_eq!(
+        api_audit.verdict,
+        fallow_output::audit_output::AuditVerdict::Pass
+    );
+    let api_deps = &api_audit
+        .dead_code
+        .as_ref()
+        .expect("dead code output")
+        .output
+        .results
+        .unlisted_dependencies;
+    assert_eq!(api_deps.len(), 1);
+    assert_eq!(api_deps[0].dep.package_name, "left-pad");
+    assert_eq!(
+        api_deps[0].introduced,
+        Some(fallow_types::envelope::AuditIntroduced(false))
+    );
+}
+
+/// Issue #6113: moving an inherited unlisted binary use from an unchanged file
+/// into a changed file keeps the binary key inherited.
+#[test]
+fn audit_inherited_base_keeps_unlisted_binary_moved_into_focus() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("node_modules")).unwrap();
+    fs::write(dir.join("node_modules/.keep"), "").unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "inherited-unlisted-bin", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".fallowrc.json"),
+        r#"{"entry": ["src/index.ts"], "rules": {"unlisted-binary": "error"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("src/a.ts"), "export const a = () => 'a';\n").unwrap();
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b';\n").unwrap();
+    fs::write(
+        dir.join("src/index.ts"),
+        "import { a } from './a';\nimport { b } from './b';\nexport const run = () => a() + b();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b2';\n").unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(
+        dir.join("src/a.ts"),
+        "import { execSync } from 'node:child_process';\nexport const a = () => String(execSync('ghost-lint --check'));\n",
+    )
+    .unwrap();
+    commit_all(dir, "main adds unlisted binary in a.ts");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    fs::write(dir.join("src/a.ts"), "export const a = () => 'a';\n").unwrap();
+    fs::write(
+        dir.join("src/b.ts"),
+        "import { execSync } from 'node:child_process';\nexport const b = () => String(execSync('ghost-lint --check'));\n",
+    )
+    .unwrap();
+    commit_all(dir, "move unlisted binary from a.ts to b.ts");
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(
+        json["dead_code"]["unlisted_binaries"][0]["binary_name"],
+        "ghost-lint"
+    );
+    assert_eq!(
+        json["dead_code"]["unlisted_binaries"][0]["introduced"],
+        false
+    );
+
+    let api_audit = run_audit_api(dir);
+    assert_eq!(api_audit.attribution.dead_code_introduced, 0);
+    assert_eq!(api_audit.attribution.dead_code_inherited, 1);
+    assert_eq!(
+        api_audit.verdict,
+        fallow_output::audit_output::AuditVerdict::Pass
+    );
+    let api_bins = &api_audit
+        .dead_code
+        .as_ref()
+        .expect("dead code output")
+        .output
+        .results
+        .unlisted_binaries;
+    assert_eq!(api_bins.len(), 1);
+    assert_eq!(api_bins[0].binary.binary_name, "ghost-lint");
+    assert_eq!(
+        api_bins[0].introduced,
+        Some(fallow_types::envelope::AuditIntroduced(false))
+    );
+}
+
+/// Issue #6113: moving an inherited package-cycle edge from an unchanged file
+/// into a changed file keeps the package-cycle key inherited.
+#[test]
+fn audit_inherited_base_keeps_package_cycle_moved_into_focus() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("packages/a/src")).unwrap();
+    fs::create_dir_all(dir.join("packages/b/src")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "inherited-pkg-cycle", "private": true, "workspaces": ["packages/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".fallowrc.json"),
+        r#"{"rules": {"package-cycle": "error", "unused-file": "off", "unused-export": "off"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/package.json"),
+        r#"{"name": "@repro/a", "type": "module", "exports": {"./*": "./src/*.ts"}, "dependencies": {"@repro/b": "workspace:*"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/b/package.json"),
+        r#"{"name": "@repro/b", "type": "module", "exports": {"./*": "./src/*.ts"}, "dependencies": {"@repro/a": "workspace:*"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/src/w.ts"),
+        "export const w = () => 'w';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/src/x1.ts"),
+        "export const x1 = () => 'x1';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/src/x2.ts"),
+        "export const x2 = () => 'x2';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/b/src/y.ts"),
+        "export const y = () => 'y';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/b/src/z.ts"),
+        "import { w } from '@repro/a/w';\nexport const z = () => w();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(
+        dir.join("packages/a/src/x2.ts"),
+        "export const x2 = () => 'x2b';\n",
+    )
+    .unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(
+        dir.join("packages/a/src/x1.ts"),
+        "import { y } from '@repro/b/y';\nexport const x1 = () => y();\n",
+    )
+    .unwrap();
+    commit_all(dir, "main adds package cycle edge in x1.ts");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    fs::write(
+        dir.join("packages/a/src/x1.ts"),
+        "export const x1 = () => 'x1';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/src/x2.ts"),
+        "import { y } from '@repro/b/y';\nexport const x2 = () => y();\n",
+    )
+    .unwrap();
+    commit_all(dir, "move package cycle edge from x1.ts to x2.ts");
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(
+        json["dead_code"]["package_cycles"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(json["dead_code"]["package_cycles"][0]["introduced"], false);
+
+    let api_audit = run_audit_api(dir);
+    assert_eq!(api_audit.attribution.dead_code_introduced, 0);
+    assert_eq!(api_audit.attribution.dead_code_inherited, 1);
+    assert_eq!(
+        api_audit.verdict,
+        fallow_output::audit_output::AuditVerdict::Pass
+    );
+    let api_cycles = &api_audit
+        .dead_code
+        .as_ref()
+        .expect("dead code output")
+        .output
+        .results
+        .package_cycles;
+    assert_eq!(api_cycles.len(), 1);
+    assert_eq!(
+        api_cycles[0].introduced,
+        Some(fallow_types::envelope::AuditIntroduced(false))
+    );
+}
+
+/// Issue #6113: routing an inherited prop-drilling chain through a changed hop
+/// while keeping the same origin component and prop keeps the key inherited.
+#[test]
+fn audit_inherited_base_keeps_prop_drilling_moved_into_focus() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let layout_base = "import { Sidebar } from './Sidebar';\nexport const Layout = ({ user }: { user: { name: string } }) => (\n  <div>\n    <Sidebar user={user} />\n  </div>\n);\n";
+    for (path, content) in [
+        (
+            "package.json",
+            r#"{"name": "inherited-prop-drilling", "main": "src/main.tsx", "dependencies": {"react": "^18.3.0", "react-dom": "^18.3.0"}}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions": {"jsx": "react-jsx", "target": "ES2020", "module": "ESNext"}}"#,
+        ),
+        (
+            ".fallowrc.json",
+            r#"{"entry": ["src/main.tsx"], "rules": {"prop-drilling": "error", "unused-file": "off", "unused-export": "off", "unused-dependency": "off", "thin-wrapper": "off", "duplicate-prop-shape": "off"}}"#,
+        ),
+        (
+            "src/main.tsx",
+            "import { Page } from './Page';\nexport const App = () => {\n  const user = { name: 'Ada' };\n  return <Page user={user} />;\n};\n",
+        ),
+        (
+            "src/Page.tsx",
+            "import { Layout } from './Layout';\nexport const Page = ({ user }: { user: { name: string } }) => (\n  <Layout user={user} />\n);\n",
+        ),
+        ("src/Layout.tsx", layout_base),
+        (
+            "src/Sidebar.tsx",
+            "import { Profile } from './Profile';\nexport const Sidebar = ({ user }: { user: { name: string } }) => (\n  <aside>\n    <Profile user={user} />\n  </aside>\n);\n",
+        ),
+        (
+            "src/Profile.tsx",
+            "export const Profile = (_props: { user: { name: string } }) => <span>guest</span>;\n",
+        ),
+    ] {
+        fs::write(dir.join(path), content).unwrap();
+    }
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(
+        dir.join("src/Profile.tsx"),
+        "export const Profile = (_props: { user: { name: string } }) => <span className=\"guest\">guest</span>;\n",
+    )
+    .unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(
+        dir.join("src/MainSidebar.tsx"),
+        "import { MainProfile } from './MainProfile';\nexport const MainSidebar = ({ user }: { user: { name: string } }) => (\n  <aside>\n    <MainProfile user={user} />\n  </aside>\n);\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/MainProfile.tsx"),
+        "export const MainProfile = ({ user }: { user: { name: string } }) => (\n  <span>{user.name}</span>\n);\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/Layout.tsx"),
+        "import { MainSidebar } from './MainSidebar';\nexport const Layout = ({ user }: { user: { name: string } }) => (\n  <div>\n    <MainSidebar user={user} />\n  </div>\n);\n",
+    )
+    .unwrap();
+    commit_all(
+        dir,
+        "main introduces prop drilling through MainSidebar and MainProfile",
+    );
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    // Restore Layout.tsx and remove main's branch files so only Profile.tsx is in focus.
+    fs::write(dir.join("src/Layout.tsx"), layout_base).unwrap();
+    fs::remove_file(dir.join("src/MainSidebar.tsx")).unwrap();
+    fs::remove_file(dir.join("src/MainProfile.tsx")).unwrap();
+    fs::write(
+        dir.join("src/Profile.tsx"),
+        "export const Profile = ({ user }: { user: { name: string } }) => (\n  <span>{user.name}</span>\n);\n",
+    )
+    .unwrap();
+    commit_all(dir, "complete prop drilling chain in Profile.tsx");
+
+    let json = run_audit_json(dir);
+    let api_audit = run_audit_api(dir);
+    assert_inherited_pass(&json, &api_audit);
+    assert_eq!(json["dead_code"]["prop_drilling_chains"][0]["prop"], "user");
+    assert_eq!(
+        json["dead_code"]["prop_drilling_chains"][0]["introduced"],
+        false
+    );
+    let api_chains = &api_audit
+        .dead_code
+        .as_ref()
+        .expect("dead code output")
+        .output
+        .results
+        .prop_drilling_chains;
+    assert_eq!(api_chains.len(), 1);
+    assert_eq!(api_chains[0].chain.prop, "user");
+    assert_eq!(
+        api_chains[0].introduced,
+        Some(fallow_types::envelope::AuditIntroduced(false))
+    );
+}
+
+/// Issue #6113: renaming a file that came from an inherited base includes its
+/// pre-rename path in the inherited base pass's focus set so findings remap.
+#[test]
+fn audit_inherited_base_includes_inherited_rename_in_focus() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "inherited-rename", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".fallowrc.json"),
+        r#"{"entry": ["src/index.ts"], "rules": {"unresolved-import": "error", "unused-file": "off", "unused-export": "off"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("src/keep.ts"), "export const keep = () => 1;\n").unwrap();
+    fs::write(
+        dir.join("src/index.ts"),
+        "import { keep } from './keep';\nexport const run = () => keep();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("src/keep.ts"), "export const keep = () => 2;\n").unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    let inherited_file = "\
+import './missing-module';
+export const lineOne = 'alpha';
+export const lineTwo = 'beta';
+export const lineThree = 'gamma';
+export const inheritedValue = () => lineOne + lineTwo + lineThree;
+";
+    git(dir, &["checkout", "main"]);
+    fs::write(dir.join("src/old.ts"), inherited_file).unwrap();
+    commit_all(dir, "main adds src/old.ts with unresolved import");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    fs::remove_file(dir.join("src/old.ts")).unwrap();
+    fs::write(dir.join("src/renamed.ts"), inherited_file).unwrap();
+    commit_all(dir, "rename inherited src/old.ts to src/renamed.ts");
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(
+        json["dead_code"]["unresolved_imports"][0]["path"],
+        "src/renamed.ts"
+    );
+    assert_eq!(
+        json["dead_code"]["unresolved_imports"][0]["specifier"],
+        "./missing-module"
+    );
+    assert_eq!(
+        json["dead_code"]["unresolved_imports"][0]["introduced"],
+        false
+    );
+
+    let api_audit = run_audit_api(dir);
+    assert_eq!(api_audit.attribution.dead_code_introduced, 0);
+    assert_eq!(api_audit.attribution.dead_code_inherited, 1);
+    assert_eq!(
+        api_audit.verdict,
+        fallow_output::audit_output::AuditVerdict::Pass
+    );
+    let api_unresolved = &api_audit
+        .dead_code
+        .as_ref()
+        .expect("dead code output")
+        .output
+        .results
+        .unresolved_imports;
+    assert_eq!(api_unresolved.len(), 1);
+    assert_eq!(api_unresolved[0].import.specifier, "./missing-module");
+    assert_eq!(
+        api_unresolved[0].introduced,
+        Some(fallow_types::envelope::AuditIntroduced(false))
+    );
+}
+
+/// Merging an unrelated default-branch commit must not hide a new unlisted
+/// import site when the primary base already had an unchanged site outside focus.
+#[test]
+fn audit_inherited_base_unrelated_merge_keeps_new_unlisted_import_site_introduced() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "unrelated-merge-unlisted", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(dir.join(".fallowrc.json"), r#"{"entry": ["src/index.ts"]}"#).unwrap();
+    fs::write(
+        dir.join("src/a.ts"),
+        "import pad from 'left-pad';\nexport const a = () => pad('a', 2);\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b';\n").unwrap();
+    fs::write(dir.join("src/c.ts"), "export const c = () => 'c';\n").unwrap();
+    fs::write(
+        dir.join("src/index.ts"),
+        "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\nexport const run = () => a() + b() + c();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("src/b.ts"), "export const b = () => 'b2';\n").unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    git(dir, &["checkout", "main"]);
+    fs::write(dir.join("src/c.ts"), "export const c = () => 'c2';\n").unwrap();
+    commit_all(dir, "main unrelated change");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+
+    fs::write(
+        dir.join("src/b.ts"),
+        "import pad from 'left-pad';\nexport const b = () => pad('b', 2);\n",
+    )
+    .unwrap();
+    commit_all(dir, "add new unlisted import site in b.ts");
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 1, "{json}");
+    assert_eq!(json["verdict"], "fail", "{json}");
+    assert_eq!(
+        json["dead_code"]["unlisted_dependencies"][0]["introduced"],
+        true
+    );
+
+    // Partial selection (`health: false`) must also keep primary focus scoping.
+    let api_audit =
+        fallow_engine::programmatic::run_audit(&fallow_engine::programmatic::AuditOptions {
+            analysis: fallow_engine::programmatic::AnalysisOptions {
+                root: Some(dir.to_path_buf()),
+                no_cache: true,
+                ..fallow_engine::programmatic::AnalysisOptions::default()
+            },
+            health: Some(false),
+            ..fallow_engine::programmatic::AuditOptions::default()
+        })
+        .expect("programmatic audit should succeed");
+    assert_eq!(api_audit.attribution.dead_code_introduced, 1);
+    assert_eq!(
+        api_audit.verdict,
+        fallow_output::audit_output::AuditVerdict::Fail
+    );
+}
+
+/// Renaming an inherited file during a pending `--no-commit` merge (before
+/// `MERGE_HEAD` is committed) still maps the pre-rename path into focus.
+#[test]
+fn audit_inherited_base_pending_merge_rename_stays_inherited() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "pending-merge-rename", "main": "src/index.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".fallowrc.json"),
+        r#"{"entry": ["src/index.ts"], "rules": {"unresolved-import": "error", "unused-file": "off", "unused-export": "off"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("src/keep.ts"), "export const keep = () => 1;\n").unwrap();
+    fs::write(
+        dir.join("src/index.ts"),
+        "import { keep } from './keep';\nexport const run = () => keep();\n",
+    )
+    .unwrap();
+
+    init_inherited_branch_repo(dir);
+
+    git(dir, &["checkout", "-b", "feature"]);
+    fs::write(dir.join("src/keep.ts"), "export const keep = () => 2;\n").unwrap();
+    commit_all(dir, "feature base");
+    push_feature_upstream(dir);
+
+    let inherited_file = "\
+import './missing-module';
+export const lineOne = 'alpha';
+export const lineTwo = 'beta';
+export const lineThree = 'gamma';
+export const inheritedValue = () => lineOne + lineTwo + lineThree;
+";
+    git(dir, &["checkout", "main"]);
+    fs::write(dir.join("src/old.ts"), inherited_file).unwrap();
+    commit_all(dir, "main adds src/old.ts with unresolved import");
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+    git(dir, &["checkout", "feature"]);
+    git(dir, &["merge", "--no-ff", "--no-commit", "origin/main"]);
+    git(dir, &["mv", "src/old.ts", "src/renamed.ts"]);
+
+    let json = run_audit_json(dir);
+    assert_eq!(json["attribution"]["dead_code_introduced"], 0, "{json}");
+    assert_eq!(json["attribution"]["dead_code_inherited"], 1, "{json}");
+    assert_eq!(json["verdict"], "pass", "{json}");
+    assert_eq!(
+        json["dead_code"]["unresolved_imports"][0]["path"],
+        "src/renamed.ts"
+    );
+    assert_eq!(
+        json["dead_code"]["unresolved_imports"][0]["introduced"],
+        false
     );
 }

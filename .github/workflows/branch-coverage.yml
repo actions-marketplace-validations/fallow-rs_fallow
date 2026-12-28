@@ -44,32 +44,46 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
           components: llvm-tools-preview
           cache-key: branch-coverage-${{ env.NIGHTLY_TOOLCHAIN }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '26'
 
       - name: Install type-aware sidecar dependencies
         run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov
 
       - name: Build CLI binary for e2e tests
         run: cargo +"$NIGHTLY_TOOLCHAIN" build -p fallow-cli
 
+      # The MCP tests sign a private installation of both executables.
+      # Building the unit test harness for a binary does not build the executable.
+      - name: Build extensions for the MCP tests
+        run: cargo +"$NIGHTLY_TOOLCHAIN" build --locked --workspace --bin fallow-connect --bin fallow-coverage
+
       - name: Run tests with branch coverage
         env:
           FALLOW_BIN: ${{ github.workspace }}/target/debug/fallow
+          # Pool raw profiles in 8 files per binary signature instead of one file per PID.
+          # Without pooling, spawned test processes exhaust runner disk space.
+          LLVM_PROFILE_FILE_NAME: fallow-%8m.profraw
         run: |
           mkdir -p coverage
-          cargo +"$NIGHTLY_TOOLCHAIN" llvm-cov --workspace --branch --lcov --output-path coverage/lcov.info
+          # The MCP tests look for the extensions next to their own binary.
+          # The clean step removes them, so it runs before the copy.
+          cargo +"$NIGHTLY_TOOLCHAIN" llvm-cov clean --workspace
+          mkdir -p target/llvm-cov-target/debug
+          cp target/debug/fallow-connect target/debug/fallow-coverage target/llvm-cov-target/debug/
+          cargo +"$NIGHTLY_TOOLCHAIN" llvm-cov --no-clean --workspace --branch --lcov --output-path coverage/lcov.info
 
       - name: Report coverage
         run: |

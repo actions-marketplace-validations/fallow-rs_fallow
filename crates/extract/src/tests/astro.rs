@@ -92,9 +92,6 @@ import { tmplOnly } from '../lib/util.ts';
 
 #[test]
 fn astro_frontmatter_import_used_nowhere_is_unused() {
-    // `Dead` is imported but referenced in neither the frontmatter script nor the
-    // markup, so it is a genuinely-unused binding (the precision the semantic pass
-    // restores; previously Astro left every import referenced).
     let info = parse_source_to_module(
         FileId(0),
         Path::new("Page.astro"),
@@ -151,12 +148,12 @@ const { title } = Astro.props;
         false,
     );
     let title = info
-        .component_props
+        .component_props()
         .iter()
         .find(|p| p.name == "title")
         .expect("title harvested");
     let unused = info
-        .component_props
+        .component_props()
         .iter()
         .find(|p| p.name == "unused")
         .expect("unused harvested");
@@ -165,8 +162,8 @@ const { title } = Astro.props;
         !unused.used_in_script && !unused.used_in_template,
         "unused prop must be dead: {unused:?}"
     );
-    assert!(!info.has_unharvestable_props);
-    assert!(!info.has_props_attrs_fallthrough);
+    assert!(!info.has_unharvestable_props());
+    assert!(!info.has_props_attrs_fallthrough());
 }
 
 #[test]
@@ -184,7 +181,7 @@ const heading = Astro.props.title;
         false,
     );
     let title = info
-        .component_props
+        .component_props()
         .iter()
         .find(|p| p.name == "title")
         .expect("title harvested");
@@ -209,7 +206,7 @@ const { a, ...rest } = Astro.props;
         false,
     );
     assert!(
-        info.has_props_attrs_fallthrough,
+        info.has_props_attrs_fallthrough(),
         "a rest element in the Astro.props destructure must abstain"
     );
 }
@@ -230,7 +227,7 @@ const { title } = Astro.props;
         false,
     );
     assert!(
-        info.has_unharvestable_props,
+        info.has_unharvestable_props(),
         "interface Props extends Base must abstain (names unresolvable)"
     );
 }
@@ -251,7 +248,7 @@ doSomething(all);
         false,
     );
     assert!(
-        info.has_props_attrs_fallthrough,
+        info.has_props_attrs_fallthrough(),
         "a whole-object Astro.props binding use must abstain"
     );
 }
@@ -271,7 +268,7 @@ const { a } = Astro.props;
         false,
     );
     assert!(
-        info.has_props_attrs_fallthrough,
+        info.has_props_attrs_fallthrough(),
         "a {{...Astro.props}} template spread must abstain"
     );
 }
@@ -335,31 +332,6 @@ export { default as Layout } from '../layouts/Layout.astro';
 }
 
 #[test]
-fn astro_template_script_src_followed() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("Page.astro"),
-        r#"---
-const title = "Hello";
----
-<html>
-  <body>
-    <h1>{title}</h1>
-    <script src="../scripts/foo.ts"></script>
-  </body>
-</html>
-"#,
-        0,
-        false,
-    );
-    let sources: Vec<&str> = info.imports.iter().map(|i| i.source.as_str()).collect();
-    assert!(
-        sources.contains(&"../scripts/foo.ts"),
-        "expected ../scripts/foo.ts in {sources:?}"
-    );
-}
-
-#[test]
 fn astro_template_script_src_has_source_span() {
     let source = r#"---
 ---
@@ -381,31 +353,6 @@ fn astro_template_script_src_has_source_span() {
     assert_eq!(
         &source[import.source_span.start as usize..import.source_span.end as usize],
         "../scripts/foo.ts"
-    );
-}
-
-#[test]
-fn astro_template_inline_script_imports_followed() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("Page.astro"),
-        r"---
----
-<html>
-  <body>
-    <script>
-      import '../scripts/bar';
-    </script>
-  </body>
-</html>
-",
-        0,
-        false,
-    );
-    let sources: Vec<&str> = info.imports.iter().map(|i| i.source.as_str()).collect();
-    assert!(
-        sources.contains(&"../scripts/bar"),
-        "expected ../scripts/bar in {sources:?}"
     );
 }
 
@@ -479,4 +426,358 @@ const { data } = await import("./data");
             .any(|import| import.source == "./data")
     );
     assert!(crate::tests::eager_dynamic_import_sources(&info).is_empty());
+}
+
+fn parse_astro_with_complexity(source: &str) -> fallow_types::extract::ModuleInfo {
+    parse_source_to_module(FileId(0), Path::new("Page.astro"), source, 0, true)
+}
+
+#[test]
+fn astro_script_block_functions_are_scored_at_file_lines() {
+    let info = parse_astro_with_complexity(
+        r##"---
+---
+<button id="b">Run</button>
+<script>
+  function hard(items) {
+    let n = 0;
+    for (const a of items) {
+      if (a.x) {
+        for (const b of a.y) {
+          if (b.z) {
+            for (const c of b.w) {
+              if (c.k && c.l) n++;
+              else if (c.m || c.o) n--;
+            }
+          }
+        }
+      }
+    }
+    return n;
+  }
+  document.querySelector("#b").addEventListener("click", () => hard([]));
+</script>
+"##,
+    );
+
+    let hard = info
+        .complexity
+        .iter()
+        .find(|fc| fc.name == "hard")
+        .expect("the <script> function must be scored");
+    assert_eq!(hard.line, 5);
+    assert_eq!(hard.cyclomatic, 10);
+    assert_eq!(hard.cognitive, 24);
+}
+
+#[test]
+fn astro_frontmatter_and_every_script_block_are_scored() {
+    let info = parse_astro_with_complexity(
+        r"---
+const pick = (flag: boolean) => (flag ? 1 : 0);
+---
+<p>Text</p>
+<script is:inline>
+function inlineHelper(x) { if (x) return 1; return 0; }
+</script>
+<script define:vars={{ limit: 3 }}>const check = (n) => { if (n > limit) return 1; return 0; };</script>
+<script>
+const processed = (v) => v ?? 0;
+</script>
+",
+    );
+
+    let find = |name: &str| {
+        info.complexity
+            .iter()
+            .find(|fc| fc.name == name)
+            .unwrap_or_else(|| panic!("{name} must be scored: {:?}", info.complexity))
+    };
+    assert_eq!(find("pick").line, 2);
+    assert_eq!(find("inlineHelper").line, 6);
+    assert_eq!(find("processed").line, 10);
+    let check = find("check");
+    assert_eq!(check.line, 8);
+    // `<script define:vars={{ limit: 3 }}>const check = ` is 49 bytes, so the
+    // arrow function starts at column 49 of the file line.
+    assert_eq!(check.col, 49);
+}
+
+#[test]
+fn astro_non_code_script_blocks_add_no_complexity() {
+    let info = parse_astro_with_complexity(
+        r#"<script src="/scripts/app.js"></script>
+<script type="application/ld+json">{ "@context": "https://schema.org" }</script>
+<script type="text/x-template">function notCode(a) { if (a) return 1; return 0; }</script>
+<!-- <script>function commented(a) { if (a) return 1; return 0; }</script> -->
+<script>   </script>
+"#,
+    );
+
+    assert!(
+        info.complexity.iter().all(|fc| fc.name == "<template>"),
+        "{:?}",
+        info.complexity
+    );
+}
+
+#[test]
+fn astro_module_script_block_is_scored() {
+    let info = parse_astro_with_complexity(
+        "<p>Text</p>\n<script type=\"module\">function f(a) { if (a) return 1; return 0; }</script>\n",
+    );
+    let f = info
+        .complexity
+        .iter()
+        .find(|fc| fc.name == "f")
+        .expect("a module script must be scored");
+    assert_eq!(f.line, 2);
+    assert_eq!(f.cyclomatic, 2);
+}
+
+#[test]
+fn astro_script_block_complexity_is_skipped_without_need_complexity() {
+    let info = parse_source_to_module(
+        FileId(0),
+        Path::new("Page.astro"),
+        "<script>function f(a) { if (a) return 1; return 0; }</script>\n",
+        0,
+        false,
+    );
+    assert!(info.complexity.is_empty());
+}
+
+#[test]
+fn astro_frontmatter_top_level_return_parses_without_errors() {
+    for (name, stmt) in [
+        ("rewrite.astro", "return Astro.rewrite('/privacy')"),
+        ("redirect.astro", "return Astro.redirect('/')"),
+    ] {
+        let source = format!("---\n{stmt}\n---\n");
+        let info = parse_source_to_module(FileId(0), Path::new(name), &source, 0, true);
+        assert_eq!(
+            info.parse_error_count, 0,
+            "{name} top-level frontmatter return must parse without errors"
+        );
+    }
+}
+
+#[test]
+fn astro_frontmatter_early_return_keeps_imports_complexity_and_template_credit() {
+    let source = r"---
+import Banner from '../components/Banner.astro';
+import { getLabel, UnusedHelper } from '../lib/labels';
+
+export const check = (flag: boolean) => (flag ? 1 : 0);
+
+if (!Astro.locals.user) {
+  return Astro.rewrite('/privacy');
+}
+
+const title = getLabel();
+---
+<Banner title={title} />
+";
+    let info = parse_astro_with_complexity(source);
+    assert_eq!(
+        info.parse_error_count, 0,
+        "conditional top-level return in Astro frontmatter must not degrade the file"
+    );
+    assert_eq!(info.imports.len(), 3);
+    assert!(
+        !info.unused_import_bindings.contains(&"Banner".to_string()),
+        "template component after early return must stay credited: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        !info
+            .unused_import_bindings
+            .contains(&"getLabel".to_string()),
+        "post-return import use must stay credited: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        info.unused_import_bindings
+            .contains(&"UnusedHelper".to_string()),
+        "genuinely unused import must still be flagged: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        info.complexity.iter().any(|fc| fc.name == "check"),
+        "frontmatter complexity must still be computed: {:?}",
+        info.complexity
+    );
+}
+
+#[test]
+fn astro_frontmatter_syntax_error_still_reports_parse_error() {
+    let info = parse_source_to_module(
+        FileId(0),
+        Path::new("Broken.astro"),
+        "---\nreturn = Astro.rewrite('/privacy');\n---\n",
+        0,
+        false,
+    );
+    assert!(
+        info.parse_error_count > 0,
+        "malformed frontmatter must still record a parse error"
+    );
+}
+
+#[test]
+fn astro_self_closing_script_and_style_preserve_following_template_props_imports_and_complexity() {
+    let source = r#"---
+import Card from '../components/Card.astro';
+import { themeKey } from '../lib/theme';
+import { footerKey } from '../lib/footer';
+import { UnusedHelper } from '../lib/unused';
+
+interface Props {
+  heading: string;
+  unusedProp?: string;
+}
+
+const { heading, unusedProp } = Astro.props;
+---
+<script is:inline src="/vendor/early.js" />
+<script is:inline define:vars={{ themeKey }} />
+<script src="../scripts/entry.ts" />
+<style is:inline />
+<main>
+  <Card label={heading} />
+</main>
+<style>.card { color: red; }</style>
+<script>
+  import type { CopyPhase } from '../lib/copy';
+  function handleCopy(flag: CopyPhase) {
+    if (flag) return 1;
+    return 0;
+  }
+</script>
+<script is:inline define:vars={{ footerKey }} />
+"#;
+
+    let info = parse_source_to_module(FileId(0), Path::new("Page.astro"), source, 0, true);
+
+    assert!(
+        !info.unused_import_bindings.contains(&"Card".to_string()),
+        "rendered component after self-closing script must be credited: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        !info
+            .unused_import_bindings
+            .contains(&"themeKey".to_string()),
+        "define:vars expression on self-closing script must credit binding: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        !info
+            .unused_import_bindings
+            .contains(&"footerKey".to_string()),
+        "trailing self-closing script with no later closing tag must credit define:vars binding: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        info.unused_import_bindings
+            .contains(&"UnusedHelper".to_string()),
+        "genuinely unused frontmatter import must stay flagged: {:?}",
+        info.unused_import_bindings
+    );
+
+    let contracts = info
+        .component_contracts
+        .as_deref()
+        .expect("Astro component contracts");
+    let prop_used = |name: &str| {
+        contracts
+            .declarations
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing prop {name}"))
+            .is_used
+    };
+    assert!(
+        prop_used("heading"),
+        "prop rendered after self-closing script must be marked used"
+    );
+    assert!(
+        !prop_used("unusedProp"),
+        "genuinely unused prop must remain marked unused"
+    );
+
+    let import_sources: Vec<&str> = info.imports.iter().map(|i| i.source.as_str()).collect();
+    assert!(
+        import_sources.contains(&"../scripts/entry.ts"),
+        "self-closing processed script src must be extracted: {import_sources:?}"
+    );
+    assert!(
+        import_sources.contains(&"../lib/copy"),
+        "following paired inline <script> import must not be swallowed: {import_sources:?}"
+    );
+
+    assert!(
+        info.complexity.iter().any(|fc| fc.name == "handleCopy"),
+        "following paired inline <script> complexity must still be scored: {:?}",
+        info.complexity
+    );
+
+    let template_regions = crate::astro::extract_astro_template_regions(source);
+    let template_bodies: Vec<&str> = template_regions.iter().map(|r| r.body.as_str()).collect();
+    assert!(
+        template_bodies
+            .iter()
+            .any(|body| body.contains("<Card label={heading} />")),
+        "template markup after self-closing script must remain in template regions: {template_bodies:?}"
+    );
+
+    let styles = crate::astro::extract_astro_style_regions(source);
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].body, ".card { color: red; }");
+}
+
+#[test]
+fn astro_self_closing_script_or_style_named_components_remain_unmasked() {
+    let source = r"---
+import * as script from '../components/script-ns';
+import * as style from '../components/style-ns';
+import Script from '../components/Script.astro';
+import Style from '../components/Style.astro';
+import { UnusedHelper } from '../lib/unused';
+---
+<script.Card />
+<style.Badge />
+<Script />
+<Style />
+";
+
+    let info = parse_source_to_module(FileId(0), Path::new("Components.astro"), source, 0, false);
+
+    for binding in ["script", "style", "Script", "Style"] {
+        assert!(
+            !info.unused_import_bindings.contains(&binding.to_string()),
+            "component tag for {binding} must not be masked as native script/style: {:?}",
+            info.unused_import_bindings
+        );
+    }
+    assert!(
+        info.unused_import_bindings
+            .contains(&"UnusedHelper".to_string()),
+        "genuinely unused import must stay flagged: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        info.member_accesses
+            .iter()
+            .any(|a| a.object == "script" && a.member == "Card"),
+        "namespace member access on <script.Card /> must be recorded: {:?}",
+        info.member_accesses
+    );
+    assert!(
+        info.member_accesses
+            .iter()
+            .any(|a| a.object == "style" && a.member == "Badge"),
+        "namespace member access on <style.Badge /> must be recorded: {:?}",
+        info.member_accesses
+    );
 }

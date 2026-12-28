@@ -119,7 +119,7 @@ impl PackageChangeScope {
 
     /// Authored workspace keys and their refs. A key is project-relative and
     /// uses the path that discovery reports, also for a symlinked workspace.
-    pub fn configured_baselines(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn configured_baselines(&self) -> impl Iterator<Item = (&str, &str)> {
         self.workspaces.values().filter_map(|baseline| {
             if let WorkspaceBaseline::Changed { key, reference, .. } = baseline {
                 Some((key.as_str(), reference.as_str()))
@@ -149,7 +149,7 @@ impl PackageChangeScope {
         let root = canonical_root(root)?;
         let mut packages = BTreeMap::new();
         // A key names a workspace root exactly as discovery reports it, which
-        // is also what `fallow list --workspaces` prints. A symlinked
+        // is also what `fallow project workspaces` prints. A symlinked
         // workspace is therefore mapped under its link path, and a symlink
         // that discovery does not report is not an alias for a workspace.
         let mut roots_by_key = BTreeMap::new();
@@ -251,7 +251,7 @@ impl PackageChangeScope {
 
     /// Whether a finding owner path belongs to this mixed scope.
     #[must_use]
-    pub(crate) fn includes(&self, path: &Path) -> bool {
+    fn includes(&self, path: &Path) -> bool {
         let absolute = self.absolute_path(path);
         match self.owner_absolute(&absolute) {
             Some(WorkspaceBaseline::Changed { files, .. }) => files.contains(&absolute),
@@ -310,25 +310,11 @@ fn workspace_key(workspace_root: &Path, authored_root: &Path, root: &Path) -> Op
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     use fallow_types::output_dead_code::{UnresolvedCatalogReferenceFinding, UnusedFileFinding};
     use fallow_types::results::{AnalysisResults, UnresolvedCatalogReference, UnusedFile};
 
-    fn git(root: &Path, args: &[&str]) {
-        let mut command = Command::new("git");
-        crate::changed_files::clear_ambient_git_env(&mut command);
-        let output = command
-            .args(args)
-            .current_dir(root)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    use crate::git_fixture::fixture_git as git;
 
     fn commit(root: &Path, message: &str) {
         git(
@@ -517,7 +503,7 @@ mod tests {
     }
 
     /// Discovery reports a symlinked workspace under its link path, and
-    /// `fallow list --workspaces` prints that path. The map accepts it.
+    /// `fallow project workspaces` prints that path. The map accepts it.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_workspace_is_mapped_under_its_discovered_root() {

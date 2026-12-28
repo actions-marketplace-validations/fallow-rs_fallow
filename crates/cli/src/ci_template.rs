@@ -1,3 +1,7 @@
+use crate::exit_codes::exit_invalid_input;
+use crate::setup_hooks::symlink_guard::refusal_message;
+use fallow_engine::saved_file::base_in_path_spelling;
+use fallow_io::path_guard::lexically_normalized;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,6 +13,18 @@ struct VendoredFile {
 }
 
 const GITLAB_TEMPLATE: &str = include_str!("../templates/ci/gitlab-ci.yml");
+
+/// The rows of the input table that the CI wrappers check before a run. Each
+/// row has the Action input, the GitLab variable, the type of the value and
+/// the commands that use it.
+pub fn input_rules() -> impl Iterator<Item = &'static str> {
+    GITLAB_TEMPLATE
+        .split_once("<<'INPUT_RULES'\n")
+        .map_or("", |(_, rows)| rows)
+        .lines()
+        .map(str::trim)
+        .take_while(|row| *row != "INPUT_RULES")
+}
 
 const GITLAB_FILES: &[VendoredFile] = &[
     VendoredFile {
@@ -31,6 +47,16 @@ const GITLAB_FILES: &[VendoredFile] = &[
         content: include_str!("../templates/ci/scripts/gitlab_common.sh"),
         executable: true,
     },
+    VendoredFile {
+        path: "ci/scripts/mutation.sh",
+        content: include_str!("../templates/ci/scripts/mutation.sh"),
+        executable: true,
+    },
+    VendoredFile {
+        path: "ci/scripts/mutation_common.sh",
+        content: include_str!("../templates/ci/scripts/mutation_common.sh"),
+        executable: true,
+    },
 ];
 
 pub struct GitlabTemplateOptions {
@@ -43,25 +69,63 @@ pub fn run_gitlab_template(opts: &GitlabTemplateOptions) -> ExitCode {
         return vendor_gitlab_files(dir, opts.force);
     }
 
-    print!("{GITLAB_TEMPLATE}");
+    crate::report::sink::write_stdout_str(GITLAB_TEMPLATE);
     ExitCode::SUCCESS
 }
 
 fn vendor_gitlab_files(root: &Path, force: bool) -> ExitCode {
+    if let Some((path, link)) = outside_link(root) {
+        errln!(
+            "Error: {}",
+            refusal_message(&display_path(root, &path), &display_path(root, &link))
+        );
+        return exit_invalid_input();
+    }
     for file in GITLAB_FILES {
         let path = root.join(file.path);
         if let Err(err) = write_vendored_file(&path, file.content, file.executable, force) {
-            eprintln!("Error: failed to write {}: {err}", path.display());
-            return ExitCode::from(2);
+            errln!("Error: failed to write {}: {err}", path.display());
+            return exit_invalid_input();
         }
     }
 
-    println!(
+    crate::report::sink::stdoutln!(
         "Vendored GitLab CI integration to {} ({} files)",
         root.display(),
         GITLAB_FILES.len()
     );
     ExitCode::SUCCESS
+}
+
+/// The first vendored file whose path goes through a symlink that resolves
+/// outside its base, with that symlink. A vendor directory below the working
+/// directory is checked from the working directory, so a link at or above
+/// the vendor directory counts, also when the vendor directory does not exist
+/// yet. A vendor directory outside the working directory comes from the user,
+/// so only the entries below it are checked. When the working directory
+/// cannot be read, the first file is refused.
+fn outside_link(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let Ok(cwd) = std::env::current_dir() else {
+        let path = root.join(GITLAB_FILES[0].path);
+        return Some((path.clone(), path));
+    };
+    let vendor = lexically_normalized(&cwd.join(root));
+    let (base, vendor) = if let Some(base) = base_in_path_spelling(&cwd, &vendor) {
+        (base, vendor)
+    } else {
+        root.symlink_metadata().ok()?;
+        (root.to_path_buf(), root.to_path_buf())
+    };
+    GITLAB_FILES.iter().find_map(|file| {
+        let checked = vendor.join(file.path);
+        fallow_io::path_guard::outside_link(&base, &checked)
+            .map(|link| (root.join(file.path), link))
+    })
+}
+
+fn display_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
 }
 
 fn write_vendored_file(
@@ -128,6 +192,10 @@ mod tests {
         // comment.sh and review.sh both `source` gitlab_common.sh, so a vendored
         // pipeline that omits it breaks at runtime.
         assert!(dir.path().join("ci/scripts/gitlab_common.sh").is_file());
+        // FALLOW_MUTATION runs mutation.sh, and mutation.sh and comment.sh
+        // source mutation_common.sh.
+        assert!(dir.path().join("ci/scripts/mutation.sh").is_file());
+        assert!(dir.path().join("ci/scripts/mutation_common.sh").is_file());
     }
 
     #[test]
@@ -139,8 +207,77 @@ mod tests {
 
         let code = vendor_gitlab_files(dir.path(), false);
 
-        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(code, exit_invalid_input());
         assert_eq!(std::fs::read_to_string(path).expect("read"), "custom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vendoring_does_not_create_a_file_through_a_dangling_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let planted = outside.path().join("pipeline.yml");
+        std::fs::create_dir(dir.path().join("ci")).expect("mkdir");
+        std::os::unix::fs::symlink(&planted, dir.path().join("ci/gitlab-ci.yml")).expect("symlink");
+
+        let code = vendor_gitlab_files(dir.path(), false);
+
+        assert_eq!(code, exit_invalid_input());
+        assert!(!planted.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_vendoring_does_not_overwrite_a_linked_file_outside_the_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let target = outside.path().join("script");
+        std::fs::write(&target, "keep\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("ci/scripts")).expect("mkdir");
+        std::os::unix::fs::symlink(&target, dir.path().join("ci/scripts/comment.sh"))
+            .expect("symlink");
+
+        let code = vendor_gitlab_files(dir.path(), true);
+
+        assert_eq!(code, exit_invalid_input());
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "keep\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vendoring_does_not_write_into_a_linked_directory_outside_the_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("ci")).expect("symlink");
+
+        let code = vendor_gitlab_files(dir.path(), false);
+
+        assert_eq!(code, exit_invalid_input());
+        assert!(!outside.path().join("gitlab-ci.yml").exists());
+    }
+
+    #[test]
+    fn vendoring_creates_a_missing_vendor_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("new/vendor");
+
+        let code = vendor_gitlab_files(&target, false);
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(target.join("ci/gitlab-ci.yml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vendoring_writes_through_a_link_inside_the_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("shared")).expect("mkdir");
+        std::os::unix::fs::symlink("shared", dir.path().join("ci")).expect("symlink");
+
+        let code = vendor_gitlab_files(dir.path(), false);
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(dir.path().join("shared/gitlab-ci.yml").is_file());
     }
 
     #[test]

@@ -1,0 +1,227 @@
+{
+  "kind": "mutation",
+  "protocol_version": 1,
+  "schema_version": 1,
+  "id_epoch": 2,
+  "version": "3.58.0",
+  "elapsed_ms": 4293,
+  "completion": {
+    "status": "complete",
+    "reasons": []
+  },
+  "kill_matrix": {
+    "status": "unavailable",
+    "reasons": [
+      "kill-matrix-disabled"
+    ],
+    "tests": [],
+    "candidates": [],
+    "coverage_without_kills": []
+  },
+  "scope": {
+    "kind": "all"
+  },
+  "runner": {
+    "name": "vitest",
+    "version": "4.1.12",
+    "protocol_version": 2,
+    "runtime": {
+      "name": "node",
+      "version": "v26.15.0"
+    },
+    "concurrency": 2,
+    "worker_modes": {
+      "isolated": {
+        "runs": 2,
+        "duration_ms": 1212
+      },
+      "shared": {
+        "runs": 0,
+        "duration_ms": 0
+      },
+      "reused": {
+        "runs": 0,
+        "duration_ms": 0
+      },
+      "checks": {
+        "requests": 0,
+        "duration_ms": 0,
+        "timeouts": 0
+      }
+    }
+  },
+  "cache": {
+    "hits": 0,
+    "stored": 2,
+    "dry_run_hits": 0,
+    "dry_run_misses": 1,
+    "dry_run_miss_reasons": {
+      "no-entry": 1
+    },
+    "dry_run_stored": 1,
+    "not_keyed": [
+      "dynamic-imports",
+      "file-reads"
+    ],
+    "reach_selection": {
+      "mode": "on",
+      "source": "default",
+      "dropped": 0,
+      "dropped_files": [],
+      "kept": {
+        "no-record": 1
+      },
+      "recorded": 1,
+      "violations": []
+    }
+  },
+  "summary": {
+    "counts": {
+      "total": 2,
+      "killed": 2,
+      "timeout": 0,
+      "survived": 0,
+      "no_coverage": 0,
+      "runtime_error": 0,
+      "flaky": 0,
+      "pruned": 0,
+      "pending": 0,
+      "equivalent": 0,
+      "compile_error": 0,
+      "not_killed_by_target": 0
+    },
+    "score": 1.0,
+    "coverage": 1.0,
+    "sampled_out": 0,
+    "mutant_time_capped": 0,
+    "clock_timeouts": 0
+  },
+  "mutants": [
+    {
+      "mutant_id": "c8aebf1fbede6b61",
+      "file": "src/math.js",
+      "line": 1,
+      "column": 36,
+      "span": [
+        35,
+        40
+      ],
+      "operator": "return-value",
+      "function": "add",
+      "function_line": 1,
+      "function_span": [
+        7,
+        43
+      ],
+      "rank": 1,
+      "change": {
+        "from": "<expression>",
+        "to": "undefined"
+      },
+      "status": "killed",
+      "killed_by": "src/math.test.js::add low",
+      "killing_tests": [],
+      "kill_matrix_complete": false,
+      "covering_tests": [
+        "src/math.test.js::add low"
+      ],
+      "duration_ms": 662,
+      "failure_kind": "assertion"
+    },
+    {
+      "mutant_id": "0e0fb1acc9036f97",
+      "file": "src/math.js",
+      "line": 1,
+      "column": 38,
+      "span": [
+        37,
+        38
+      ],
+      "operator": "arithmetic-operator",
+      "function": "add",
+      "function_line": 1,
+      "function_span": [
+        7,
+        43
+      ],
+      "rank": 2,
+      "change": {
+        "from": "+",
+        "to": "-"
+      },
+      "status": "killed",
+      "killed_by": "src/math.test.js::add low",
+      "killing_tests": [],
+      "kill_matrix_complete": false,
+      "covering_tests": [
+        "src/math.test.js::add low"
+      ],
+      "duration_ms": 550,
+      "failure_kind": "assertion"
+    }
+  ],
+  "functions": [
+    {
+      "file": "src/math.js",
+      "name": "add",
+      "line": 1,
+      "end_line": 1,
+      "span": [
+        7,
+        43
+      ],
+      "in_diff": false,
+      "cyclomatic": 1,
+      "counts": {
+        "total": 2,
+        "killed": 2,
+        "timeout": 0,
+        "survived": 0,
+        "no_coverage": 0,
+        "runtime_error": 0,
+        "flaky": 0,
+        "pruned": 0,
+        "pending": 0,
+        "equivalent": 0,
+        "compile_error": 0,
+        "not_killed_by_target": 0
+      },
+      "score": 1.0
+    }
+  ],
+  "no_test_files": false,
+  "baseline_failures": [],
+  "skipped_files": [],
+  "unmatched_paths": [],
+  "unloaded_paths": [],
+  "worktree": {
+    "checked": false,
+    "allow_dirty": true,
+    "changed_paths": []
+  },
+  "errors": [],
+  "timings": {
+    "plan_ms": 278,
+    "setup_ms": 664,
+    "dry_run_ms": 790,
+    "mutants_ms": 2557,
+    "retry_ms": 0,
+    "retry_wide_worker_ms": 0,
+    "overlay_ms": 0,
+    "typecheck_ms": 0
+  },
+  "files": [
+    {
+      "path": "src/math.js",
+      "source_sha256": "218c58a806283beec4bc754896c92113ef39d4a05e3d009a66051fcf5910d4fc",
+      "static_test_files": [
+        "src/math.test.js"
+      ]
+    }
+  ],
+  "exit_code": 0,
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  }
+}

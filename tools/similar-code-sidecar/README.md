@@ -5,8 +5,8 @@ capability. It uses Candle's native Rust JinaBERT implementation and does not
 embed a JavaScript model runtime.
 
 The protocol and model provenance come from
-`crates/api/similar-code-protocol.json`. Wire protocol v2 and embedding
-semantics v1 pin
+`crates/similar/similar-code-protocol.json`. Wire protocol v2 and embedding
+semantics v2 pin
 `jinaai/jina-embeddings-v2-base-code` revision
 `516f4baf13dec4ddddda8631e019b5737c8bc250`, 768 dimensions, mean pooling,
 L2 normalization, and Apache-2.0 licensing.
@@ -31,7 +31,7 @@ An `embed-functions` request is one JSON line:
 {
   "operation": "embed-functions",
   "protocol_version": 2,
-  "embedding_semantics_version": 1,
+  "embedding_semantics_version": 2,
   "model_revision": "516f4baf13dec4ddddda8631e019b5737c8bc250",
   "dimensions": 768,
   "max_tokens": 1024,
@@ -44,6 +44,12 @@ error information when a source, function, batch, or time budget limits work.
 Functions longer than the pinned 1024-token model budget are truncated and
 marked in the vector and completion metadata. Pooling is attention-mask-aware.
 Batch size is deliberately fixed at one to bound peak memory.
+
+Inference runs in F32 on the CPU. On macOS, every build links the Accelerate
+framework through the `accelerate` feature of `candle-core`, set as a
+macOS-only dependency in `Cargo.toml`. Linux and Windows builds use the
+default Candle CPU path. A change to this build setup changes the vectors, so
+it needs a bump of `embedding_semantics_version`.
 
 ## Privacy and cache
 
@@ -82,21 +88,16 @@ npm run conformance:semantic-clones:candle -- \
 The baseline contains only model provenance, similarities, and selection
 decisions. It contains no fixture source or embedding vectors.
 
-The temporary `audit-allowlist.json` owns only these advisories and expires
+The temporary `audit-allowlist.json` owns only this advisory and expires
 automatically:
 
 - `RUSTSEC-2024-0436` (`paste` 1.0.15 is unmaintained). Remove it as soon as
   released Candle, gemm, and tokenizers versions remove both remaining `paste`
   dependency chains.
-- `RUSTSEC-2026-0367`, `RUSTSEC-2026-0368`, and `RUSTSEC-2026-0369` (`zip`
-  8.6.0 extraction flaws). Candle 0.11.0 requires `zip` 8.6.0 and only reads
-  archive entries. The sidecar loads only safetensors, so it never extracts a
-  ZIP archive. Remove them as soon as a released `candle-core` depends on
-  `zip` 9.0.0 or later.
 
-`scripts/check-similar-code-sidecar-audit.mjs` checks each entry and its
+`scripts/check-similar-code-sidecar-audit.mjs` checks the entry and its
 reverse dependency edges. The `cargo audit` step in the release validation
-workflow ignores exactly these advisory IDs. That workflow runs before the
+workflow ignores exactly this advisory ID. That workflow runs before the
 release dispatch and again inside the release workflow. After you remove an
 entry, rerun conformance, the platform build matrix, the audit, license
 checks, and the release binary size gate.

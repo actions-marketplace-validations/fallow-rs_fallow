@@ -1,5 +1,6 @@
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,7 +20,7 @@ const MUTATION_LIB = fileURLToPath(
 
 /** The Vitest majors that the suite runs against, and their npm package names. */
 export const VITEST_MAJORS = [
-  { packageName: "vitest", version: "5.0.5" },
+  { packageName: "vitest", version: "5.1.2" },
   { packageName: "vitest4", version: "4.1.12" },
 ];
 
@@ -61,6 +62,33 @@ export async function pause(): Promise<void> {
 
 export function shout(text: string): string {
   return (__fallow_m_a("m6") ? (null) : (__fallow_m_c("m6"), (text))).toUpperCase();
+}
+
+export function spin(limit: number): number {
+  let count = 0;
+  while ((__fallow_m_a("m12") ? (count < limit) : (__fallow_m_c("m12"), (count < limit)))) {
+    count = (__fallow_m_a("m11") ? (count) : (__fallow_m_c("m11"), (count + 1)));
+  }
+  return count;
+}
+
+export function drain(limit: number): number {
+  const step = (__fallow_m_a("m13") ? (0) : (__fallow_m_c("m13"), (1)));
+  let count = 0;
+  while ((__fallow_m_a("m14") ? (count < limit) : (__fallow_m_c("m14"), (count < limit)))) {
+    count += step;
+  }
+  return count;
+}
+
+export function wallSpin(): number {
+  if (__fallow_m_a("m15")) {
+    const error = new Error("Test timed out in 200ms: the mutant run still evaluated instrumented code after the loop budget");
+    error.name = "FallowMutationWallLoopTimeout";
+    throw error;
+  }
+  __fallow_m_c("m15");
+  return 1;
 }
 
 export const READY = (__fallow_m_a("m7") ? ((() => { throw new Error("load failure"); })()) : (__fallow_m_c("m7"), (true)));
@@ -109,8 +137,35 @@ const PATH_MAP = {
   "src/unused.ts": "files/src/unused.ts",
 };
 
+const INSTRUMENTED_STORE = `// @ts-nocheck
+${PRELUDE}
+export const store: { value?: number } = (globalThis.fallowStore ??= {});
+
+export function reset(): void {
+  if ((__fallow_m_a("m30") ? (false) : (__fallow_m_c("m30"), (true)))) delete store.value;
+}
+`;
+
+const INSTRUMENTED_REUSE = `// @ts-nocheck
+${PRELUDE}
+const memo = new Map();
+
+export function double(value: number): number {
+  if (!memo.has(value)) memo.set(value, (__fallow_m_a("m40") ? (value * 3) : (__fallow_m_c("m40"), (value * 2))));
+  return memo.get(value);
+}
+
+export function stays(): number {
+  if ((__fallow_m_a("m41") ? (true) : (__fallow_m_c("m41"), (false)))) process.kill(process.pid, "SIGKILL");
+  if (__fallow_m_a("m42")) process.exit(1);
+  return 1;
+}
+`;
+
 /** The optional run files, each with its path-map key. */
 const OPTIONAL_FILES = {
+  reuse: { source: "src/reuse.ts", text: INSTRUMENTED_REUSE },
+  store: { source: "src/store.ts", text: INSTRUMENTED_STORE },
   components: { source: "src/Badge.vue", text: INSTRUMENTED_BADGE },
   commonjs: { source: "require/shipping.cjs", text: INSTRUMENTED_SHIPPING },
 };
@@ -151,7 +206,17 @@ export const createFixtureProject = ({
   fixture = "vitest-basic",
   components = false,
   commonjs = false,
+  store = false,
+  reuse = false,
 } = {}) => {
+  const installed = join(PACKAGE_ROOT, "node_modules", packageName);
+  // Without this check the symlink below dangles, and each test then fails
+  // with a runner-not-found error that does not name the missing install.
+  if (fixture === "vitest-basic" && !existsSync(join(installed, "package.json"))) {
+    throw new Error(
+      `${packageName} is not installed at ${installed}. Run: npm ci --prefix tools/mutation-runner`,
+    );
+  }
   const workspace = mkdtempSync(join(tmpdir(), `fallow-mutation-${fixture}-`));
   const root = join(workspace, "project");
   const runDir = join(workspace, "run");
@@ -161,13 +226,9 @@ export const createFixtureProject = ({
   });
   if (fixture === "vitest-basic") {
     mkdirSync(join(root, "node_modules"));
-    symlinkSync(
-      join(PACKAGE_ROOT, "node_modules", packageName),
-      join(root, "node_modules", "vitest"),
-      "dir",
-    );
+    symlinkSync(installed, join(root, "node_modules", "vitest"), "dir");
   }
-  const { runFiles, pathMap } = fixtureFiles({ components, commonjs });
+  const { runFiles, pathMap } = fixtureFiles({ components, commonjs, store, reuse });
   for (const [path, text] of Object.entries(runFiles)) write(runDir, path, text);
   return {
     root,

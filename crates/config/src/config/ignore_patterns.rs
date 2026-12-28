@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use globset::{GlobSet, GlobSetBuilder};
 
 use super::compile_path_glob;
-use super::resolution::{DEFAULT_IGNORE_PATTERNS, normalize_user_glob_pattern};
+use super::glob_validation::normalize_path_pattern;
+use super::resolution::DEFAULT_IGNORE_PATTERNS;
 
 /// Path components that a `!` exception can never lift.
 pub const UNLIFTABLE_IGNORE_SEGMENTS: &[&str] = &["node_modules", ".git"];
@@ -24,7 +25,7 @@ const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
 
 /// What one `!` exception can reach, read from its literal segments. Used to
 /// decide which hidden directories the walk must open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExceptionScope {
     /// The leading segments of the pattern that have no glob syntax.
     prefix: PathBuf,
@@ -81,9 +82,9 @@ impl ExceptionScope {
 /// same answer.
 #[derive(Debug, Clone, Default)]
 pub struct IgnorePatternSet {
-    patterns: GlobSet,
-    exceptions: GlobSet,
-    exception_scopes: Vec<ExceptionScope>,
+    patterns: Arc<GlobSet>,
+    exceptions: Arc<GlobSet>,
+    exception_scopes: Arc<[ExceptionScope]>,
     user: Option<Arc<UserPatternUsage>>,
 }
 
@@ -125,9 +126,9 @@ impl IgnorePatternSet {
             }
         }
         Self {
-            patterns,
-            exceptions: builder.build().unwrap_or_default(),
-            exception_scopes,
+            patterns: Arc::new(patterns),
+            exceptions: Arc::new(builder.build().unwrap_or_default()),
+            exception_scopes: exception_scopes.into(),
             user: None,
         }
     }
@@ -144,6 +145,19 @@ impl IgnorePatternSet {
             })
         });
         self
+    }
+
+    /// Whether `other` has the globs of this set: the same number of ignore
+    /// globs and exceptions, the same exception scopes and the same project
+    /// globs. A clone of a set is the same set. The compiled globs have no
+    /// stable text form, so the check compares the shape and the sources.
+    #[must_use]
+    pub fn same_globs(&self, other: &Self) -> bool {
+        let user = |set: &Self| set.user.as_deref().map(|user| user.patterns.clone());
+        self.patterns.len() == other.patterns.len()
+            && self.exceptions.len() == other.exceptions.len()
+            && self.exception_scopes == other.exception_scopes
+            && user(self) == user(other)
     }
 
     /// Number of the project's own globs at the front of the set.
@@ -285,10 +299,10 @@ pub(super) fn compile_ignore_patterns(ignore_patterns: &[String]) -> (IgnorePatt
     let mut exceptions: Vec<&str> = Vec::new();
     for pattern in ignore_patterns {
         if let Some(body) = pattern.strip_prefix('!') {
-            exceptions.push(normalize_user_glob_pattern(body));
+            exceptions.push(normalize_path_pattern(body));
             continue;
         }
-        let normalized = normalize_user_glob_pattern(pattern);
+        let normalized = normalize_path_pattern(pattern);
         ignore_builder.add(
             compile_path_glob(normalized)
                 .expect("ignorePatterns entry was validated at config load time"),
@@ -348,6 +362,31 @@ mod tests {
         }
         IgnorePatternSet::new(builder.build().expect("valid set"), &[])
             .with_user_patterns(user.iter().map(|pattern| (*pattern).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_used_clone_has_the_same_globs() {
+        let ignores = user_set(&["gen/**"], &["**/dist/**"]);
+        let clone = ignores.clone();
+        assert!(clone.excludes("gen/a.ts"));
+        assert!(ignores.same_globs(&clone));
+        assert!(!ignores.same_globs(&user_set(&["src/**"], &["**/dist/**"])));
+        assert!(!ignores.same_globs(&user_set(&["gen/**"], &[])));
+        assert!(!set(&["a/**"], &["a/keep/**"]).same_globs(&set(&["a/**"], &[])));
+    }
+
+    /// Source discovery clones the set into the walker filter. A deep clone of
+    /// a `GlobSet` copies every glob and its tokens (issue #5839).
+    #[test]
+    fn a_clone_shares_the_compiled_globs() {
+        let ignores = set(&["gen/**"], &["gen/keep/**"]);
+        let clone = ignores.clone();
+        assert!(Arc::ptr_eq(&ignores.patterns, &clone.patterns));
+        assert!(Arc::ptr_eq(&ignores.exceptions, &clone.exceptions));
+        assert!(Arc::ptr_eq(
+            &ignores.exception_scopes,
+            &clone.exception_scopes
+        ));
     }
 
     #[test]
