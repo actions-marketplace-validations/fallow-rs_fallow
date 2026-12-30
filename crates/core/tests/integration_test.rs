@@ -86,6 +86,8 @@ mod config_glob_star_segment;
 mod config_required_dependencies;
 #[path = "integration_test/config_workers.rs"]
 mod config_workers;
+#[path = "integration_test/config_working_directory.rs"]
+mod config_working_directory;
 #[path = "integration_test/contract_consumers.rs"]
 mod contract_consumers;
 #[path = "integration_test/copied_script_source.rs"]
@@ -567,6 +569,8 @@ mod ci_action_command_inputs;
 mod ci_bun_file_runner;
 #[path = "integration_test/ci_working_directory.rs"]
 mod ci_working_directory;
+#[path = "integration_test/command_file_credits.rs"]
+mod command_file_credits;
 #[path = "integration_test/in_operator_member_probe.rs"]
 mod in_operator_member_probe;
 #[path = "integration_test/inheritance_members.rs"]

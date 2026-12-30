@@ -503,6 +503,7 @@ fn merge_results_covers_all_fields() {
     assert_eq!(target.writes_outside_transaction.len(), 1);
     assert_eq!(target.unrendered_components.len(), 1);
     assert_eq!(target.unused_component_props.len(), 1);
+    assert_eq!(target.unused_return_keys[0].key.key_name, "sorted");
     assert_eq!(
         target.constant_parameters[0].parameter.parameter_name,
         "compact"
@@ -537,6 +538,10 @@ fn assert_component_and_semantic_fields(target: &EditorAnalysisResults) {
     assert_eq!(target.duplicate_prop_shapes.len(), 1);
     assert_eq!(target.active_suppressions.len(), 1);
     assert_eq!(target.semantic_framework_contracts.len(), 1);
+    assert!(matches!(
+        &target.generated_files,
+        fallow_types::results::GeneratedFiles::Headers(paths) if paths.contains(Path::new("/f.ts"))
+    ));
     assert!(target.semantic_reachable_files.contains(Path::new("/f.ts")));
     assert!(target.semantic_test_side_files.contains(Path::new("/t.ts")));
     assert_eq!(target.security_unresolved_callee_sites, 3);
@@ -922,6 +927,8 @@ pub fn merge_test_source_with_all_fields() -> EditorAnalysisResults {
         }],
         signature_backed_types: Vec::new(),
         analysis_dependency_credits: Vec::new(),
+        unresolved_import_facts: Vec::new(),
+        unread_sources: fallow_types::trace::UnreadSources::default(),
         private_type_leaks: vec![super::editor_results::PrivateTypeLeakFinding::with_actions(
             super::editor_results::PrivateTypeLeak {
                 path: "/f.ts".into(),
@@ -1157,6 +1164,15 @@ pub fn merge_test_source_with_all_fields() -> EditorAnalysisResults {
                 },
             ),
         ],
+        unused_return_keys: vec![fallow_types::results::UnusedReturnKeyFinding::with_actions(
+            fallow_types::results::UnusedReturnKey {
+                path: "/stats.ts".into(),
+                function_name: "getStats".to_string(),
+                key_name: "sorted".to_string(),
+                line: 4,
+                col: 2,
+            },
+        )],
         constant_parameters: vec![
             super::editor_results::ConstantParameterFinding::with_actions(
                 super::editor_results::ConstantParameter {
@@ -1436,6 +1452,9 @@ pub fn merge_test_source_with_all_fields() -> EditorAnalysisResults {
             hooks: super::editor_results::ReactHookSummary::default(),
             props: Vec::new(),
         }],
+        generated_files: fallow_types::results::GeneratedFiles::Headers(std::sync::Arc::new(
+            std::iter::once("/f.ts".into()).collect(),
+        )),
         semantic_reachable_files: std::iter::once("/f.ts".into()).collect(),
         semantic_test_side_files: std::iter::once("/t.ts".into()).collect(),
         semantic_framework_contracts: vec![fallow_types::semantic::SemanticFrameworkContract {

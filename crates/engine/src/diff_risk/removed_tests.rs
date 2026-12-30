@@ -231,33 +231,47 @@ pub(super) fn detect_removed_tests(root: &Path, files: &[FileTexts], raw: &mut V
         head_cases: usize,
         base_asserts: usize,
         head_asserts: usize,
+        base_ordinary_asserts: usize,
+        head_ordinary_asserts: usize,
         explained: bool,
         assertions_led: bool,
     }
     let removed_names = RemovedNames::collect(root, files);
-    let counts: Vec<Counts<'_>> = files
+    let test_files: Vec<(&str, &str, &str)> = files
         .iter()
         .filter(|file| is_js_test_code(root, &file.rel))
         .map(|file| {
-            let base = file.base.as_deref().unwrap_or("");
-            let head = file.head.as_deref().unwrap_or("");
-            Counts {
-                rel: &file.rel,
-                base_cases: text::test_case_count(base),
-                head_cases: text::test_case_count(head),
-                base_asserts: text::assertion_count(base),
-                head_asserts: text::assertion_count(head),
-                explained: removed_names.explain(base, head),
-                assertions_led: {
-                    let (asserts, code) = text::removed_assertion_lines(base, head);
-                    asserts * 2 >= code
-                },
-            }
+            (
+                file.rel.as_str(),
+                file.base.as_deref().unwrap_or(""),
+                file.head.as_deref().unwrap_or(""),
+            )
         })
         .collect();
-    let total = |pick: fn(&Counts<'_>) -> usize| counts.iter().map(pick).sum::<usize>();
+    let file_counts = text::diff_file_test_counts(&test_files);
+    let counts: Vec<Counts<'_>> = test_files
+        .into_iter()
+        .zip(file_counts)
+        .map(|((rel, base, head), file_counts)| Counts {
+            rel,
+            base_cases: file_counts.base_cases,
+            head_cases: file_counts.head_cases,
+            base_asserts: file_counts.base_asserts,
+            head_asserts: file_counts.head_asserts,
+            base_ordinary_asserts: file_counts.base_ordinary_asserts,
+            head_ordinary_asserts: file_counts.head_ordinary_asserts,
+            explained: removed_names.explain(base, head),
+            assertions_led: {
+                let (asserts, code) = text::removed_assertion_lines(base, head);
+                asserts * 2 >= code
+            },
+        })
+        .collect();
+    let total =
+        |pick: fn(&Counts<'_>) -> usize| counts.iter().map(pick).fold(0, usize::saturating_add);
     let cases_dropped = total(|c| c.head_cases) < total(|c| c.base_cases);
-    let asserts_dropped = total(|c| c.head_asserts) < total(|c| c.base_asserts);
+    let asserts_dropped = total(|c| c.head_asserts) < total(|c| c.base_asserts)
+        && total(|c| c.head_ordinary_asserts) < total(|c| c.base_ordinary_asserts);
     for count in counts.iter().filter(|count| !count.explained) {
         if cases_dropped && count.head_cases < count.base_cases {
             let evidence = format!("test cases: {} -> {}", count.base_cases, count.head_cases);
@@ -275,6 +289,7 @@ pub(super) fn detect_removed_tests(root: &Path, files: &[FileTexts], raw: &mut V
             && count.assertions_led
             && count.head_cases >= count.base_cases
             && count.head_asserts < count.base_asserts
+            && count.head_ordinary_asserts < count.base_ordinary_asserts
         {
             let evidence = format!(
                 "assertions: {} -> {}",
@@ -334,6 +349,22 @@ mod tests {
     const ERRORS_HEAD: &str = "export const ERR_A = 'a';\n";
     const ERRORS_TEST_BASE: &str = "test('ERR_A', () => {\n  expect(ERR_A).toBe('a');\n});\ntest('ERR_GONE', () => {\n  expect(ERR_GONE).toBe('gone');\n});\n";
     const ERRORS_TEST_HEAD: &str = "test('ERR_A', () => {\n  expect(ERR_A).toBe('a');\n});\n";
+
+    #[test]
+    fn removing_a_describe_each_row_removes_every_test_in_that_row() {
+        let path = "src/numbers.test.ts";
+        let base = r"
+            describe.each([1, 2])('suite %i', x => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            });
+        ";
+        let head = base.replace("[1, 2]", "[1]");
+        assert_eq!(
+            removed_test_findings(&[file(path, base, &head)]),
+            pairs(&[(path, "test cases: 4 -> 2")])
+        );
+    }
 
     #[test]
     fn tests_removed_with_the_source_name_they_cover_are_not_reported() {
@@ -542,5 +573,181 @@ mod tests {
             removed_test_findings_in(root.path(), &files),
             pairs(&[("src/__tests__/button.test.tsx", "test cases: 1 -> 0")])
         );
+    }
+
+    #[test]
+    fn converting_tests_to_literal_each_table_and_removing_rows() {
+        let separate = "it('one', () => expect(double(1)).toBe(2));\nit('two', () => expect(double(2)).toBe(4));\n";
+        let two_rows =
+            "it.each([[1, 2], [2, 4]])('double %i', (x, y) => expect(double(x)).toBe(y));\n";
+        let three_rows = "it.each([[1, 2], [2, 4], [3, 6]])('double %i', (x, y) => expect(double(x)).toBe(y));\n";
+        assert!(
+            removed_test_findings(&[file("src/double.test.ts", separate, two_rows)]).is_empty()
+        );
+        assert_eq!(
+            removed_test_findings(&[file("src/double.test.ts", three_rows, two_rows)]),
+            pairs(&[("src/double.test.ts", "test cases: 3 -> 2")])
+        );
+    }
+
+    #[test]
+    fn refactoring_literal_each_table_to_uncountable_form_does_not_report_weakening() {
+        let literal = "it.each([1, 2, 3])('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+        let extracted_const = "const rows = [1, 2, 3];\nit.each(rows)('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+        let spread =
+            "it.each([1, 2, 3, ...more])('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+        let tagged_template = "it.each`\n  n\n  ${1}\n  ${2}\n  ${3}\n`('case $n', ({ n }) => expect(n).toBeGreaterThan(0));\n";
+        let skip_if =
+            "it.skipIf(skip).each([1, 2, 3])('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+        let named_callback = "const check = (n: number) => expect(n).toBeGreaterThan(0);\nit.each([1, 2, 3])('case %i', check);\n";
+        let local_helper = "const check = (n: number) => expect(n).toBeGreaterThan(0);\nit.each([1, 2, 3])('case %i', (n) => check(n));\n";
+        let describe_each = "describe.each([1, 2, 3])('suite %i', (n) => {\n  it('case', () => expect(n).toBeGreaterThan(0));\n});\n";
+        let for_of_loop =
+            "for (const n of [1, 2, 3]) {\n  it('case', () => expect(n).toBeGreaterThan(0));\n}\n";
+        let for_each_loop =
+            "[1, 2, 3].forEach((n) => {\n  it('case', () => expect(n).toBeGreaterThan(0));\n});\n";
+        let stored_table = "const cases = it.each([1, 2, 3]);\ncases('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+
+        for head in [
+            extracted_const,
+            spread,
+            tagged_template,
+            skip_if,
+            named_callback,
+            local_helper,
+            describe_each,
+            for_of_loop,
+            for_each_loop,
+            stored_table,
+        ] {
+            assert!(
+                removed_test_findings(&[file("src/cases.test.ts", literal, head)]).is_empty(),
+                "expected no weakening for:\n{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_literal_each_table_across_files_with_unknown_table_does_not_report_weakening() {
+        let literal = "it.each([1, 2, 3])('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+        let dynamic = "it.each(rows)('other %i', (n) => expect(n).toBeDefined());\n";
+        let extracted = "const rows = [1, 2, 3];\nit.each(rows)('case %i', (n) => expect(n).toBeGreaterThan(0));\n";
+
+        let move_to_dynamic_file = [
+            file("src/a.test.ts", literal, ""),
+            file("src/b.test.ts", dynamic, &format!("{dynamic}{literal}")),
+        ];
+        assert!(removed_test_findings(&move_to_dynamic_file).is_empty());
+
+        let move_and_extract = [
+            file("src/a.test.ts", literal, ""),
+            file("src/b.test.ts", "", extracted),
+        ];
+        assert!(removed_test_findings(&move_and_extract).is_empty());
+    }
+
+    #[test]
+    fn parameterized_suite_row_removal_and_uncountable_refactors() {
+        let path = "src/suite.test.ts";
+        let three_rows = r"
+            describe.each([1, 2, 3])('suite %i', (x) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            });
+        ";
+        let two_rows = three_rows.replace("[1, 2, 3]", "[1, 2]");
+        assert_eq!(
+            removed_test_findings(&[file(path, three_rows, &two_rows)]),
+            pairs(&[(path, "test cases: 6 -> 4")])
+        );
+
+        let extracted_const = r"
+            const rows = [1, 2, 3];
+            describe.each(rows)('suite %i', (x) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            });
+        ";
+        let named_callback = r"
+            const registerSuite = (x: number) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            };
+            describe.each([1, 2, 3])('suite %i', registerSuite);
+        ";
+        let helper_callback = r"
+            const registerSuite = (x: number) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            };
+            describe.each([1, 2, 3])('suite %i', (x) => registerSuite(x));
+        ";
+        let partial_helper = r"
+            const more = (x: number) => {
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            };
+            describe.each([1, 2, 3])('suite %i', (x) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                more(x);
+            });
+        ";
+        let nested_describe_helper = r"
+            const more = (x: number) => {
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            };
+            describe.each([1, 2, 3])('suite %i', (x) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                describe('nested', () => more(x));
+            });
+        ";
+        let named_nested_describe = r"
+            const more = () => {
+                it('integer', () => expect(Number.isInteger(1)).toBe(true));
+            };
+            describe.each([1, 2, 3])('suite %i', (x) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                describe('nested', more);
+            });
+        ";
+        let plain_describes_with_helper = r"
+            const registerSuite = (x: number) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            };
+            describe('suite 1', () => registerSuite(1));
+            describe('suite 2', () => registerSuite(2));
+            describe('suite 3', () => registerSuite(3));
+        ";
+        let spread = three_rows.replace("[1, 2, 3]", "[1, 2, 3, ...more]");
+        let skip_if = three_rows.replace("describe.each", "describe.skipIf(skip).each");
+        let tagged_template = r"
+            describe.each`
+                x
+                ${1}
+                ${2}
+                ${3}
+            `('suite $x', ({ x }) => {
+                it('positive', () => expect(x).toBeGreaterThan(0));
+                it('integer', () => expect(Number.isInteger(x)).toBe(true));
+            });
+        ";
+
+        for head in [
+            extracted_const,
+            named_callback,
+            helper_callback,
+            partial_helper,
+            nested_describe_helper,
+            named_nested_describe,
+            plain_describes_with_helper,
+            &spread,
+            &skip_if,
+            tagged_template,
+        ] {
+            assert!(
+                removed_test_findings(&[file(path, three_rows, head)]).is_empty(),
+                "expected no weakening for:\n{head}"
+            );
+        }
     }
 }

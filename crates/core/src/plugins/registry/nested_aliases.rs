@@ -5,7 +5,7 @@ use std::path::Path;
 use fallow_graph::resolve::ScopedPathAlias;
 use rustc_hash::FxHashSet;
 
-use super::{AggregatedPluginResult, CheckedAliasPrefix, PluginResult, config_scope};
+use super::{AggregatedPluginResult, CheckedAliasPrefix, PluginResult, nested_package_dir};
 use crate::plugins::config_parser::path_to_config_string;
 
 /// The aliases of the nested configs of one plugin run.
@@ -14,7 +14,8 @@ use crate::plugins::config_parser::path_to_config_string;
 /// can map the same prefix to their own directories, so each alias applies to
 /// the files of the package that declares it. A file outside that package, for
 /// example a shared source file that the app bundles, can still use the alias
-/// when no config of the root declares the prefix.
+/// when no config of the root declares the prefix. The resolver does not use
+/// that alias for a package that the importing package declares.
 #[derive(Default)]
 pub(super) struct NestedConfigAliases {
     aliases: Vec<NestedAlias>,
@@ -44,7 +45,7 @@ impl NestedConfigAliases {
             self.push(alias, true, &plugin_result.checked_alias_prefixes);
         }
         if !plugin_result.path_aliases.is_empty() {
-            let package_scope = config_scope::nearest_package_dir(config_path, root)
+            let package_scope = nested_package_dir(config_path, root)
                 .and_then(|dir| Some(path_to_config_string(dir.strip_prefix(root).ok()?)));
             if let Some(scope) = package_scope {
                 for (prefix, replacement) in std::mem::take(&mut plugin_result.path_aliases) {
@@ -52,6 +53,7 @@ impl NestedConfigAliases {
                         scope: scope.clone(),
                         prefix,
                         replacement,
+                        fallback_scope: None,
                     };
                     self.push(alias, false, &plugin_result.checked_alias_prefixes);
                 }
@@ -87,7 +89,7 @@ impl NestedConfigAliases {
     /// alias of the root keeps its prefix. For a prefix that only nested
     /// configs declare, the last config gives the alias of the other files, and
     /// a missing target reports there too when the prefix is checked.
-    pub(super) fn merge_into(self, result: &mut AggregatedPluginResult) {
+    pub(super) fn merge_into(mut self, result: &mut AggregatedPluginResult) {
         let mut shared: Vec<(String, String)> = Vec::new();
         for nested in &self.aliases {
             let ScopedPathAlias {
@@ -116,6 +118,20 @@ impl NestedConfigAliases {
                 prefix: prefix.clone(),
             })
             .collect();
+        for ScopedPathAlias {
+            prefix,
+            replacement,
+            fallback_scope,
+            ..
+        } in self.aliases.iter_mut().map(|nested| &mut nested.alias)
+        {
+            if shared
+                .iter()
+                .any(|(shared_prefix, target)| shared_prefix == prefix && target == replacement)
+            {
+                *fallback_scope = Some(String::new());
+            }
+        }
         result.path_aliases.extend(shared);
         result
             .scoped_path_aliases

@@ -27,6 +27,7 @@
 //! finding that stays in the report.
 
 use crate::results::ConstantParameterFinding;
+use crate::results::UnusedReturnKeyFinding;
 use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -501,6 +502,7 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         unused_component_props,
         absent_component_props,
         constant_parameters,
+        unused_return_keys,
         unused_component_emits,
         unused_component_inputs,
         unused_component_outputs,
@@ -533,9 +535,12 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         export_usages: _,
         signature_backed_types: _,
         analysis_dependency_credits: _,
+        unresolved_import_facts: _,
+        unread_sources: _,
         entry_point_summary: _,
         render_fan_in: _,
         react_component_intel: _,
+        generated_files: _,
         semantic_reachable_files: _,
         semantic_test_side_files: _,
         semantic_framework_contracts: _,
@@ -597,6 +602,7 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
     visitor.visit(unused_component_props);
     visitor.visit(absent_component_props);
     visitor.visit(constant_parameters);
+    visitor.visit(unused_return_keys);
     visitor.visit(unused_component_emits);
     visitor.visit(unused_component_inputs);
     visitor.visit(unused_component_outputs);
@@ -1226,6 +1232,16 @@ identified!(
         f.parameter.parameter_name.clone(),
     ],
     position: |g| (g.parameter.line, g.parameter.col, 0),
+);
+identified!(
+    UnusedReturnKeyFinding,
+    token: |_t| "unused-return-key",
+    parts: |f, p| vec![
+        p.key(&f.key.path),
+        f.key.function_name.clone(),
+        f.key.key_name.clone(),
+    ],
+    position: |g| (g.key.line, g.key.col, 0),
 );
 identified!(
     AbsentComponentPropFinding,

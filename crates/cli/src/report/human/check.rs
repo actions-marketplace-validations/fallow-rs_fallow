@@ -35,7 +35,8 @@ use crate::report::{
 
 #[path = "check_final_status.rs"]
 mod final_status;
-use final_status::emit_grouped_final_status;
+pub(super) use final_status::failed_parse_line;
+use final_status::{clean_status_line, emit_grouped_final_status};
 #[path = "check_members.rs"]
 mod members;
 #[path = "check_named_pkg_dep.rs"]
@@ -44,7 +45,7 @@ use members::build_unused_member_sections;
 
 #[path = "check_config_quality.rs"]
 mod config_quality;
-use config_quality::emit_config_quality_signal;
+use config_quality::{emit_config_quality_signal, export_config_hints::push_generated};
 
 #[path = "check_caller_review.rs"]
 mod caller_review;
@@ -88,20 +89,24 @@ fn is_namespace_barrel_location(path: &Path) -> bool {
     )
 }
 
-/// Ratio of `items` whose every `DuplicateLocation` matches the namespace-barrel
-/// shape. Findings with fewer than two locations (already excluded from the
-/// human render) are skipped to keep the denominator aligned with what the user
-/// actually sees on screen.
-fn namespace_barrel_match_ratio(items: &[DuplicateExportFinding]) -> f32 {
-    let renderable: Vec<&DuplicateExport> = items
+/// Whether the namespace-barrel hint should fire for this section. Gate
+/// is `findings >= NAMESPACE_BARREL_HINT_MIN_FINDINGS` AND a ratio of findings
+/// with only namespace-barrel locations `>= NAMESPACE_BARREL_HINT_MIN_RATIO`.
+/// The floor prevents the hint from spamming small projects where the user
+/// already knows the layout; the ratio guards against false positives in mixed
+/// codebases. Findings with fewer than two locations are not on the screen, and
+/// `ignoreExports` cannot match only an export with the literal name `*`, so
+/// neither counts.
+fn should_show_namespace_barrel_hint(items: &[DuplicateExportFinding]) -> bool {
+    let eligible: Vec<&DuplicateExport> = items
         .iter()
-        .map(|d| &d.export)
-        .filter(|d| d.locations.len() >= 2)
+        .map(|item| &item.export)
+        .filter(|dup| dup.locations.len() >= 2 && dup.export_name != IGNORE_EXPORTS_WILDCARD)
         .collect();
-    if renderable.is_empty() {
-        return 0.0;
+    if eligible.len() < NAMESPACE_BARREL_HINT_MIN_FINDINGS {
+        return false;
     }
-    let matches = renderable
+    let matches = eligible
         .iter()
         .filter(|dup| {
             dup.locations
@@ -109,23 +114,7 @@ fn namespace_barrel_match_ratio(items: &[DuplicateExportFinding]) -> f32 {
                 .all(|loc| is_namespace_barrel_location(&loc.path))
         })
         .count();
-    matches as f32 / renderable.len() as f32
-}
-
-/// Whether the namespace-barrel hint should fire for this section. Gate
-/// is `findings >= NAMESPACE_BARREL_HINT_MIN_FINDINGS` AND
-/// `ratio >= NAMESPACE_BARREL_HINT_MIN_RATIO`. The floor prevents the hint
-/// from spamming small projects where the user already knows the layout; the
-/// ratio guards against false positives in mixed codebases.
-fn should_show_namespace_barrel_hint(items: &[DuplicateExportFinding]) -> bool {
-    let renderable_count = items
-        .iter()
-        .filter(|d| d.export.locations.len() >= 2)
-        .count();
-    if renderable_count < NAMESPACE_BARREL_HINT_MIN_FINDINGS {
-        return false;
-    }
-    namespace_barrel_match_ratio(items) >= NAMESPACE_BARREL_HINT_MIN_RATIO
+    matches as f32 / eligible.len() as f32 >= NAMESPACE_BARREL_HINT_MIN_RATIO
 }
 
 /// Maximum files shown per grouped section (unused exports, types, etc.).
@@ -202,32 +191,6 @@ pub(in crate::report) struct PrintHumanInput<'a> {
     pub failed_parse_files: usize,
     /// Where the architecture findings render.
     pub architecture_layout: ArchitectureLayout,
-}
-
-/// The final status line of a run with no finding.
-///
-/// When an armed `parse-error` gate failed, the run exits 1, so the line says
-/// that instead of "No findings found". The gate lines that follow name the
-/// files.
-fn clean_status_line(elapsed: Duration, failed_parse_files: usize) -> String {
-    let seconds = elapsed.as_secs_f64();
-    if failed_parse_files == 0 {
-        return format!("\u{2713} No findings found ({seconds:.2}s)")
-            .green()
-            .bold()
-            .to_string();
-    }
-    let noun = if failed_parse_files == 1 {
-        "file did"
-    } else {
-        "files did"
-    };
-    format!(
-        "\u{2717} 0 findings, parse-error gate failed: {failed_parse_files} {noun} not parse ({seconds:.2}s)"
-    )
-    .red()
-    .bold()
-    .to_string()
 }
 
 pub(in crate::report) fn print_human(input: &PrintHumanInput<'_>) {
@@ -334,20 +297,14 @@ fn build_human_lines(
     rules: &RulesConfig,
     top: Option<usize>,
 ) -> Vec<String> {
-    build_human_lines_with_explain(results, root, rules, top, false)
-}
-
-fn build_human_lines_with_explain(
-    results: &AnalysisResults,
-    root: &Path,
-    rules: &RulesConfig,
-    top: Option<usize>,
-    explain: bool,
-) -> Vec<String> {
-    with_explain(
-        build_dead_code_lines(results, root, rules, top, true),
-        explain,
-    )
+    build_layout_lines(&LayoutLinesInput {
+        results,
+        root,
+        rules,
+        top,
+        explain: false,
+        layout: ArchitectureLayout::Embedded,
+    })
 }
 
 struct LayoutLinesInput<'a> {
@@ -359,10 +316,8 @@ struct LayoutLinesInput<'a> {
     layout: ArchitectureLayout,
 }
 
-/// Build the human lines for an [`ArchitectureLayout`]. `Embedded` returns the
-/// classic dead-code report. `Split` and `Only` move the architecture findings
-/// to one "Architecture" category: after the dead-code categories for bare
-/// `fallow`, first for `fallow architecture`.
+/// Keep the generated rows with dead code. The architecture command puts
+/// architecture first. The combined report puts it last.
 fn build_layout_lines(input: &LayoutLinesInput<'_>) -> Vec<String> {
     let LayoutLinesInput {
         results,
@@ -372,20 +327,24 @@ fn build_layout_lines(input: &LayoutLinesInput<'_>) -> Vec<String> {
         explain,
         layout,
     } = *input;
-    if layout == ArchitectureLayout::Embedded {
-        return build_human_lines_with_explain(results, root, rules, top, explain);
-    }
-    let dead_code = with_explain(
-        build_dead_code_lines(results, root, rules, top, false),
+    let report = fallow_output::ReportFindings::new(results, root);
+    let embedded = layout == ArchitectureLayout::Embedded;
+    let mut lines = with_explain(
+        build_dead_code_lines(report.details(), root, rules, top, embedded),
         explain,
     );
-    let architecture = with_explain(build_architecture_lines(results, root, rules), explain);
-    let (first, second) = if layout == ArchitectureLayout::Only {
-        (architecture, dead_code)
-    } else {
-        (dead_code, architecture)
-    };
-    first.into_iter().chain(second).collect()
+    push_generated(&mut lines, &report.generated, &results.unused_exports, top);
+    if !embedded {
+        let mut architecture = with_explain(
+            build_architecture_lines(report.details(), root, rules),
+            explain,
+        );
+        if layout == ArchitectureLayout::Only {
+            std::mem::swap(&mut lines, &mut architecture);
+        }
+        lines.extend(architecture);
+    }
+    lines
 }
 
 fn with_explain(lines: Vec<String>, explain: bool) -> Vec<String> {
@@ -1607,6 +1566,7 @@ fn build_policy_section(lines: &mut Vec<String>, input: &SectionInput<'_>) {
         && results.unused_component_props.is_empty()
         && results.absent_component_props.is_empty()
         && results.constant_parameters.is_empty()
+        && results.unused_return_keys.is_empty()
         && results.unused_component_emits.is_empty()
         && results.unused_component_inputs.is_empty()
         && results.unused_component_outputs.is_empty()
@@ -3001,9 +2961,7 @@ fn collect_dead_code_rules(
     for t in &results.low_signal_tests {
         insert_matching_rule(rules, &t.test.path, root, resolver);
     }
-    for p in &results.constant_parameters {
-        insert_matching_rule(rules, &p.parameter.path, root, resolver);
-    }
+    caller_review::collect_caller_rules(rules, results, root, resolver);
 }
 
 fn collect_graph_rules(

@@ -487,7 +487,7 @@ export interface FallowConfig {
    */
   ignoreBinaries?: readonly string[];
   /**
-   * Command names whose file arguments fallow should not treat as entry points (default: `[]`). Fallow inspects commands in `package.json` scripts (root and workspaces), GitHub Actions, GitLab CI, Dockerfiles, Procfiles, and `fly.toml` files, normally treating referenced files (like `node scripts/seed.ts`) as entry points.
+   * Command names whose file arguments fallow should not treat as entry points (default: `[]`). Fallow inspects commands in `package.json` scripts (root and workspaces), CI files, task files such as a `Makefile`, Git hooks, Dockerfiles, Procfiles, and `fly.toml` files, normally treating referenced files (like `node scripts/seed.ts`) as entry points.
    *
    * Listed commands still count as used dependencies and still track their `--config` files. Linters and formatters (ESLint, Prettier, Oxlint, Oxfmt, Biome, Stylelint, and similar tools) never turn their target files into entry points and do not need to be listed.
    *
@@ -604,7 +604,7 @@ export interface FallowConfig {
   /**
    * Ordered list of per-file rule severity overrides layered on top of top-level `rules`. Each entry specifies `files` (glob patterns) and `rules` (partial map of rules to `error`, `warn`, or `off`). Entries apply in order, and later entries win if multiple entries match the same file. A single `*` matches within one path segment; use `**` to match across directories.
    *
-   * An override can turn on a rule that is `off` at the top level only for the security rules and for `absent-component-prop`, `added-dependency`, `added-suppression`, `code-duplication`, `constant-parameter`, `diverged-clone-sibling`, `dropped-mapped-column`, `duplicate-prop-shape`, `high-cognitive-complexity`, `high-crap-score`, `high-cyclomatic-complexity`, `introduced-clone-group`, `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`, `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for `code-duplication` markers), `test-only-branch`, `test-only-export`, `test-only-file`, `thin-wrapper`, `weakened-test` and `write-outside-transaction`. The detector of each other rule does not run while the top-level rule is `off`, and fallow reports the entry as an `override-rule-ineffective` diagnostic. Turn such a rule on in `rules` and use an override to set `off` for excluded paths. Project-level rules ignore per-file overrides: `unused-dependency`, `unused-dev-dependency`, `unused-optional-dependency`, `unlisted-dependency`, `unlisted-binary`, `type-only-dependency`, `test-only-dependency`, `dev-dependency-in-production`, `duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`. Setting any of those in an override emits an `override-rule-ineffective` diagnostic naming the right setting to use.
+   * An override can turn on a rule that is `off` at the top level only for the security rules and for `absent-component-prop`, `added-dependency`, `added-suppression`, `code-duplication`, `constant-parameter`, `diverged-clone-sibling`, `dropped-mapped-column`, `duplicate-prop-shape`, `high-cognitive-complexity`, `high-crap-score`, `high-cyclomatic-complexity`, `introduced-clone-group`, `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`, `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for `code-duplication` markers), `test-only-branch`, `test-only-export`, `test-only-file`, `thin-wrapper`, `unused-return-key`, `weakened-test` and `write-outside-transaction`. The detector of each other rule does not run while the top-level rule is `off`, and fallow reports the entry as an `override-rule-ineffective` diagnostic. Turn such a rule on in `rules` and use an override to set `off` for excluded paths. Project-level rules ignore per-file overrides: `unused-dependency`, `unused-dev-dependency`, `unused-optional-dependency`, `unlisted-dependency`, `unlisted-binary`, `type-only-dependency`, `test-only-dependency`, `dev-dependency-in-production`, `duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`. Setting any of those in an override emits an `override-rule-ineffective` diagnostic naming the right setting to use.
    */
   overrides?: readonly ConfigOverride[];
   /**
@@ -652,7 +652,7 @@ export interface FallowConfig {
   /**
    * Fail the run with exit code 1 if fallow cannot parse a source file cleanly (default: `false`; CLI equivalent: `--fail-on-parse-error`).
    *
-   * When `true`, any `source-parse-degraded` or `source-nesting-too-deep` diagnostic in `workspace_diagnostics[]` triggers the `parse-error` gate in `gate_outcomes` and lists the affected files. When `false`, parse errors only warn. Applies to `fallow dead-code`, `fallow health`, `fallow audit`, `fallow architecture`, and bare `fallow`. Older fallow versions reject this key as unknown, so pair it with `minimumVersion`.
+   * When `true`, any `source-parse-degraded` or `source-nesting-too-deep` diagnostic in `workspace_diagnostics[]` triggers the `parse-error` gate in `gate_outcomes` and lists the affected files. When `false`, parse errors only warn. Applies to `fallow dead-code`, `fallow architecture`, `fallow duplication`, `fallow health`, `fallow audit`, and bare `fallow`. Older fallow versions reject this key as unknown, so pair it with `minimumVersion`.
    */
   failOnParseError?: boolean;
   cache?: CacheConfig;
@@ -2038,6 +2038,10 @@ export interface RulesConfig {
    * Defaults to `off`.
    */
   "constant-parameter"?: "error" | "warn" | "off";
+  /**
+   * Keys of returned objects that no caller reads. Defaults to `off`.
+   */
+  "unused-return-key"?: "error" | "warn" | "off";
   /**
    * Events declared with `defineEmits` in Vue `<script setup>` that are
    * never emitted inside the component (no matching `emit('<name>')` call).
@@ -3485,7 +3489,7 @@ export interface ConfigOverride {
  * `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`,
  * `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for
  * `code-duplication` markers), `test-only-branch`, `test-only-export`,
- * `test-only-file`, `thin-wrapper`, `weakened-test` and
+ * `test-only-file`, `thin-wrapper`, `unused-return-key`, `weakened-test` and
  * `write-outside-transaction`. The detector of each other rule does not
  * run, and fallow reports the entry as an `override-rule-ineffective`
  * diagnostic.
@@ -3599,6 +3603,10 @@ export interface PartialRulesConfig {
    * Override severity for `constant-parameter` on matching files. Omit to inherit from top-level `rules`.
    */
   "constant-parameter"?: Severity | null;
+  /**
+   * Override severity for `unused-return-key` on matching files. Omit to inherit from top-level `rules`.
+   */
+  "unused-return-key"?: Severity | null;
   /**
    * Override severity for `unused-component-emit` on matching files. Omit to inherit from top-level `rules`.
    */
@@ -5295,6 +5303,10 @@ export interface RulesConfig1 {
    */
   "constant-parameter"?: "error" | "warn" | "off";
   /**
+   * Keys of returned objects that no caller reads. Defaults to `off`.
+   */
+  "unused-return-key"?: "error" | "warn" | "off";
+  /**
    * Events declared with `defineEmits` in Vue `<script setup>` that are
    * never emitted inside the component (no matching `emit('<name>')` call).
    *
@@ -6463,6 +6475,10 @@ export interface PartialRulesConfig1 {
    * Override severity for `constant-parameter` on matching files. Omit to inherit from top-level `rules`.
    */
   "constant-parameter"?: Severity | null;
+  /**
+   * Override severity for `unused-return-key` on matching files. Omit to inherit from top-level `rules`.
+   */
+  "unused-return-key"?: Severity | null;
   /**
    * Override severity for `unused-component-emit` on matching files. Omit to inherit from top-level `rules`.
    */

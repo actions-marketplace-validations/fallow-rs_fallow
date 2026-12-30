@@ -20,6 +20,7 @@ pub(super) mod duplication;
 mod duplication_range_markers;
 pub(super) mod health;
 mod health_crap_notes;
+mod health_custom_properties;
 mod health_hotspots;
 mod health_large_functions;
 mod health_mocked_seams;
@@ -341,6 +342,10 @@ fn section_component_footer_text(title: &str) -> Option<(&'static str, &'static 
         "Unrendered components" => Some((
             "A Vue / Svelte component reachable through a barrel but rendered nowhere in the project (render it somewhere or remove it)",
             "https://fallow.tools/docs/rules/unrendered-component/",
+        )),
+        "Unused return keys" => Some((
+            "Check each value for side effects before you remove its key",
+            "https://fallow.tools/docs/rules/unused-return-key/",
         )),
         "Constant parameters" => Some((
             "Each visible call passes this parameter in one way; review the parameter and its callers manually",
@@ -1190,8 +1195,8 @@ mod tests {
         assert!(is_file_level_only(
             section_suppress_rule("Unused files").unwrap()
         ));
-        // duplicate-export is file-level-only (issue #1820 review note): its
-        // detector consumes only file-level suppression.
+        // The registry keeps duplicate-export file-level-only, so the footer
+        // gives the form that hides the finding with one comment.
         assert!(is_file_level_only(
             section_suppress_rule("Duplicate exports").unwrap()
         ));

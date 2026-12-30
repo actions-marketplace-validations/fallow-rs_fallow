@@ -14,8 +14,6 @@ use std::process::{Command, Stdio};
 
 use rustc_hash::FxHashSet;
 
-use super::{LogOutput, run_churn_log};
-
 /// Git writes this mode for a submodule entry. Its id names a commit of
 /// another repository, which the promisor remote does not hold.
 const SUBMODULE_MODE: &str = "160000";
@@ -23,7 +21,7 @@ const SUBMODULE_MODE: &str = "160000";
 /// True when `pack_dir` holds a promisor pack. Git writes a `.promisor`
 /// file next to each pack that it fetches from a promisor remote, so only a
 /// partial clone has one.
-pub(super) fn has_promisor_pack(pack_dir: &Path) -> bool {
+pub fn has_promisor_pack(pack_dir: &Path) -> bool {
     std::fs::read_dir(pack_dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry
@@ -34,32 +32,54 @@ pub(super) fn has_promisor_pack(pack_dir: &Path) -> bool {
     })
 }
 
-/// Fetch the missing blobs that the churn walk over `revisions` reads, in
-/// one request to the promisor remote. A failure leaves the walk as it was:
-/// git then fetches the blobs of each commit when it needs them.
-pub(super) fn prefetch_window_blobs(root: &Path, cutoff_secs: Option<u64>, revisions: &str) {
-    let Some(raw) = run_churn_log(root, cutoff_secs, revisions, LogOutput::RawBlobIds) else {
-        return;
-    };
-    if !raw.status.success() {
-        return;
-    }
-    let ids = diff_blob_ids(&raw.stdout);
+/// True when the repository at `root` has a promisor pack file.
+pub fn repo_has_promisor_pack(root: &Path) -> bool {
+    crate::git_process::repo_common_dir(root)
+        .is_some_and(|common_dir| has_promisor_pack(&common_dir.join("objects").join("pack")))
+}
+
+/// Fetch the missing blobs listed in `raw` (`git log --raw` or `git diff --raw`
+/// output) in one request to the promisor remote. Returns `true` when objects
+/// were fetched successfully. Lazy per-commit fetches remain disabled when
+/// prefetch fails or is refused.
+pub fn prefetch_raw_diff_blobs(root: &Path, raw: &[u8]) -> bool {
+    let ids = diff_blob_ids(raw);
+    prefetch_missing_blobs(root, &ids)
+}
+
+/// Fetch the missing blobs listed in `raw` (`git log --raw` output) in one
+/// request to the promisor remote. Lazy per-commit fetches remain disabled
+/// when prefetch fails or is refused.
+pub(super) fn prefetch_window_blobs(root: &Path, raw: &[u8]) {
+    let _ = prefetch_raw_diff_blobs(root, raw);
+}
+
+/// Fetch any object ids in `ids` that are missing from the local object store
+/// in one request to the promisor remote. Returns `true` when the fetch
+/// succeeded. Returns `false` when nothing is missing, when no promisor remote
+/// is configured, when repository-local config sets an unsafe transport
+/// command, or when `git fetch` fails.
+pub fn prefetch_missing_blobs(root: &Path, ids: &[String]) -> bool {
     if ids.is_empty() {
-        return;
+        return false;
     }
     let Some(missing) =
-        missing_objects(root, &ids).or_else(|| missing_objects_by_presence(root, &ids))
+        missing_objects(root, ids).or_else(|| missing_objects_by_presence(root, ids))
     else {
-        return;
+        return false;
     };
     if missing.is_empty() {
-        return;
+        return false;
     }
     let Some(remote) = promisor_remote(root) else {
-        return;
+        return false;
     };
-    let mut command = crate::git_env::git_command(root);
+    let Some(mut command) = crate::git_process::git_command_for_fetch(root) else {
+        tracing::warn!(
+            "partial-clone blob prefetch refused due to unsafe repository-local transport config"
+        );
+        return false;
+    };
     command
         .args([
             "-c",
@@ -69,6 +89,7 @@ pub(super) fn prefetch_window_blobs(root: &Path, cutoff_secs: Option<u64>, revis
             "--no-tags",
             "--no-write-fetch-head",
             "--recurse-submodules=no",
+            "--no-auto-maintenance",
             "--filter=blob:none",
             "--stdin",
             "--",
@@ -76,12 +97,15 @@ pub(super) fn prefetch_window_blobs(root: &Path, cutoff_secs: Option<u64>, revis
         .arg(remote)
         .current_dir(root);
     match run_with_stdin(&mut command, &missing) {
-        Some(output) if output.status.success() => {}
-        Some(output) => tracing::warn!(
-            "churn blob prefetch failed, git fetches the blobs of each commit: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        None => {}
+        Some(output) if output.status.success() => true,
+        Some(output) => {
+            tracing::warn!(
+                "partial-clone blob prefetch failed while lazy fetching is disabled: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            false
+        }
+        None => false,
     }
 }
 
@@ -227,6 +251,13 @@ fn is_true(value: &str) -> bool {
 /// Run `command` with one line on stdin for each of `lines`. The child is
 /// in the signal registry, so an interrupt of the run stops it.
 fn run_with_stdin(command: &mut Command, lines: &[String]) -> Option<std::process::Output> {
+    let mut input = lines.join("\n");
+    input.push('\n');
+    run_with_input(command, input.as_bytes())
+}
+
+/// Feed revision or object ids to Git without exceeding the argument limit.
+pub(super) fn run_with_input(command: &mut Command, input: &[u8]) -> Option<std::process::Output> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -234,24 +265,30 @@ fn run_with_stdin(command: &mut Command, lines: &[String]) -> Option<std::proces
     let mut child = match fallow_process::ScopedChild::spawn(command) {
         Ok(child) => child,
         Err(e) => {
-            tracing::warn!("churn blob prefetch skipped: failed to run git: {e}");
+            tracing::warn!("churn: failed to run git: {e}");
             return None;
         }
     };
     let stdin = child.take_stdin()?;
     // Git can write output before it reads all input, so a separate thread
     // writes stdin while this thread drains the output pipes.
-    let writer = std::thread::spawn({
-        let mut input = lines.join("\n");
-        input.push('\n');
-        move || {
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
             let mut stdin = stdin;
-            let _ = stdin.write_all(input.as_bytes());
+            stdin.write_all(input)
+        });
+        let output = child.wait_with_output().ok()?;
+        let written = writer.join().ok()?;
+        // When Git exits with an error before reading all stdin, keep its
+        // status and stderr instead of discarding them on a broken pipe.
+        if let Err(e) = written
+            && output.status.success()
+        {
+            tracing::warn!("churn: failed to write git stdin: {e}");
+            return None;
         }
-    });
-    let output = child.wait_with_output().ok();
-    let _ = writer.join();
-    output
+        Some(output)
+    })
 }
 
 #[cfg(test)]
@@ -260,7 +297,7 @@ mod tests {
 
     #[cfg(unix)]
     fn git(cwd: &std::path::Path, args: &[&str]) -> String {
-        let output = crate::git_env::git_command(cwd)
+        let output = crate::git_fixture::fixture_git_command(cwd)
             .args(args)
             .current_dir(cwd)
             .output()
@@ -354,5 +391,18 @@ mod tests {
              :100644 100644 short {new} M\tsrc/c.ts\n"
         );
         assert_eq!(diff_blob_ids(raw.as_bytes()), vec![old, new]);
+    }
+
+    #[test]
+    fn run_with_input_keeps_failed_git_output_on_broken_pipe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut command = crate::git_env::git_command(dir.path());
+        command.arg("--no-such-option");
+        let input = vec![b'a'; 256 * 1024];
+
+        let output = super::run_with_input(&mut command, &input)
+            .expect("failed git output must be preserved after broken pipe");
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
     }
 }

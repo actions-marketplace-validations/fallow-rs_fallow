@@ -41,11 +41,6 @@ pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
         Some("use inline suppression comments: // fallow-ignore-next-line"),
     ),
     (
-        "ignoreUnresolved",
-        "Unresolved import filtering is not configurable in fallow",
-        Some("use inline suppression comments: // fallow-ignore-next-line unresolved-import"),
-    ),
-    (
         "tags",
         "Tag-based filtering is not supported in fallow",
         None,
@@ -98,6 +93,7 @@ pub(super) const KNIP_MIGRATED_FIELDS: &[&str] = &[
     "ignoreDependencies",
     "ignoreExportsUsedInFile",
     "ignoreIssues",
+    "ignoreUnresolved",
     "ignoreWorkspaces",
     "include",
     "includeEntryExports",
@@ -117,6 +113,9 @@ pub(super) const KNIP_UNMAPPABLE_ISSUE_TYPES: &[&str] = &["optionalPeerDependenc
 /// module, so a scope controls them through `exports` and `types`.
 pub(super) const KNIP_NAMESPACE_ISSUE_TYPES: &[(&str, &str)] =
     &[("nsExports", "exports"), ("nsTypes", "types")];
+
+/// Knip adds these issue types to the defaults when `include` names no other type.
+pub(super) const KNIP_ADD_ON_ISSUE_TYPES: &[&str] = &["nsExports", "nsTypes", "classMembers"];
 
 /// Knip plugin config keys that a built-in fallow plugin covers. Fallow
 /// detects these frameworks and tools from the project itself, so the knip
@@ -180,6 +179,7 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "mocha",
     "msw",
     "nest",
+    "netlify",
     "next",
     "next-intl",
     "nitro",
@@ -302,7 +302,6 @@ pub(super) const KNIP_UNSUPPORTED_PLUGIN_KEYS: &[&str] = &[
     "moonrepo",
     "nano-spawn",
     "nano-staged",
-    "netlify",
     "next-mdx",
     "node",
     "node-modules-inspector",

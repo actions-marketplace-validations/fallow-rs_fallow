@@ -111,7 +111,9 @@ fn the_own_config_side_runs_with_the_head_dead_code_mode() {
     );
     let head_run = audit_head(&head, &[]);
 
-    let run = own_config_run(&head_run, &base, true).expect("the own-config pass runs");
+    let run = own_config_run(&head_run, &base, true)
+        .expect("the own-config pass runs")
+        .run;
 
     assert_eq!(
         run.config_file().value().as_deref(),
@@ -130,10 +132,30 @@ fn the_own_config_side_keeps_its_caches_in_the_worktree() {
     let head_run = audit_head(&head, &[("FALLOW_CACHE_DIR", shared_text)]);
     assert_eq!(head_run.settings().cache_dir.value(), &shared);
 
-    let run = own_config_run(&head_run, &base, false).expect("the own-config pass runs");
+    let run = own_config_run(&head_run, &base, false)
+        .expect("the own-config pass runs")
+        .run;
 
     assert_eq!(
         run.settings().cache_dir.value(),
         &super::super::worktree_cache::cache_dir(&base)
     );
+}
+
+/// Each surface reads the type-aware decision of the run. A refinement of the
+/// own-config side would remove findings that the syntactic base keys have.
+#[test]
+fn the_own_config_side_runs_without_type_aware_analysis() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = [(".fallowrc.json", r#"{"typeAware":{"enabled":true}}"#)];
+    let head = root_with(&dir.path().join("head"), &config);
+    let base = root_with(&dir.path().join("base"), &config);
+    let head_run = audit_head(&head, &[("FALLOW_TYPE_AWARE", "1")]);
+    let enabled = |run: &ResolvedRun| *run.type_aware().expect("settings").enabled.value();
+    assert!(enabled(&head_run));
+
+    let own = own_config_run(&head_run, &base, true).expect("the own-config pass runs");
+
+    assert!(!enabled(&own.run));
+    assert!(!enabled(&own.unused_code_run));
 }

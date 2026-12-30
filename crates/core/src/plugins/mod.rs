@@ -88,6 +88,8 @@ pub struct PluginResult {
     checked_alias_prefixes: Vec<String>,
     /// Setup/helper files referenced from config.
     setup_files: Vec<PathBuf>,
+    /// The files and interface of a Mocha run.
+    mocha_files: Option<Box<MochaFiles>>,
     /// The files that a tool selects by a call or a comment in their source.
     marked_files: Vec<MarkedFileRule>,
     /// Source files that a test runner alias names as its replacement. They
@@ -683,7 +685,7 @@ fn normalize_entry_pattern(pattern: String) -> String {
 ///
 /// Exclusion regexes are matched against the project-relative path and should be
 /// anchored when generated dynamically so they can be safely workspace-prefixed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PathRule {
     pub pattern: String,
     pub exclude_globs: Vec<String>,
@@ -813,7 +815,9 @@ impl PathRule {
 
     #[must_use]
     fn prefixed(&self, ws_prefix: &str) -> Self {
+        let glob_prefix = globset::escape(ws_prefix);
         let prefix = |pattern: &str| {
+            let ws_prefix = glob_prefix.as_str();
             if self.parent_relative && pattern.starts_with("../") {
                 resolve_parent_relative_pattern(pattern, ws_prefix)
             } else if self.package_relative {
@@ -845,7 +849,7 @@ impl PathRule {
 }
 
 /// A file-scoped dependency provider rule contributed by a framework plugin.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProvidedDependencyRule {
     pub(crate) path: PathRule,
     exact_specifiers: Vec<String>,
@@ -1434,6 +1438,11 @@ pub trait Plugin: Send + Sync {
         &[]
     }
 
+    /// The base directory of the relative paths in a config of this plugin.
+    fn config_base(&self) -> registry::ConfigBase {
+        registry::ConfigBase::ConfigFile
+    }
+
     /// Whether `resolve_script_config` adds script-only facts for a config in
     /// the package root that the normal plugin run already resolved.
     fn resolves_root_script_config(&self) -> bool {
@@ -1587,8 +1596,10 @@ macro_rules! define_plugin {
         $(, provided_dependencies: $provided_dependencies:expr)?
         $(, package_json_config_key: $pkg_key:expr)?
         $(, script_config_binaries: $script_binaries:expr)?
+        $(, config_base: $config_base:expr)?
         $(, used_exports: [$( ($pat:expr, $exports:expr) ),* $(,)?])?
         , resolve_config($ast:ident, $root:ident) $body:block
+        $(, resolve_package_json($pkg:ident, $dir:ident) $pkg_body:block)?
         $(, resolve_config_in_project($past:ident, $proot:ident, $pproj:ident) $pbody:block)?
         $(, resolve_script_config($sast:ident, $sroot:ident, $sproj:ident) $sbody:block)?
         $(,)?
@@ -1630,6 +1641,7 @@ macro_rules! define_plugin {
             )?
 
             $( fn script_config_binaries(&self) -> &'static [&'static str] { $script_binaries } )?
+            $( fn config_base(&self) -> crate::plugins::registry::ConfigBase { $config_base } )?
 
             fn resolve_config(
                 &self,
@@ -1638,6 +1650,14 @@ macro_rules! define_plugin {
             ) -> PluginResult
             $body
 
+            $(
+                fn resolve_package_json(
+                    &self,
+                    $pkg: &fallow_config::PackageJson,
+                    $dir: &std::path::Path,
+                ) -> PluginResult
+                $pkg_body
+            )?
             $(
                 fn resolve_config_in_project(
                     &self,
@@ -1864,6 +1884,7 @@ mod markdownlint;
 mod mintlify;
 mod mkdocs;
 mod mocha;
+pub use mocha::MochaFiles;
 mod module_federation;
 mod msw;
 mod n8n;
@@ -1872,6 +1893,7 @@ mod nest_commander;
 mod nestjs;
 mod nestjs_cli_config;
 mod nestjs_trpc;
+mod netlify;
 mod next_intl;
 mod nextjs;
 mod nextjs_modules;

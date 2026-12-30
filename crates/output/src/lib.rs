@@ -95,6 +95,7 @@ mod finding_contract;
 mod finding_id_query;
 mod fix;
 mod gate_outcomes;
+mod generated_files;
 pub mod grouped_output;
 mod health;
 mod health_actions;
@@ -395,6 +396,7 @@ pub use gate_outcomes::{
     GateOutcomes, GateStatus, duplication_threshold_outcome, error_severity_count,
     error_severity_outcome, health_findings_outcome, with_gate_outcome_names,
 };
+pub use generated_files::ReportFindings;
 pub use grouped_output::{ResultGroup, health_signal_header_part};
 pub use health::{
     HEALTH_SCHEMA_VERSION, HealthJsonOutputInput, HealthOutput, HealthOutputInput,
@@ -423,12 +425,13 @@ pub use health_coverage_intelligence::{
 pub use health_css::{
     ConsumerKind, CssAnalyticsReport, CssAnalyticsSummary, CssBlockOccurrence, CssCandidateAction,
     CssCandidateActionType, CssDuplicateBlock, CssFileAnalytics, CssNotationConsistency,
-    CssNotationCount, CvaDuplicateVariantBlock, CvaVariantTokenDrift, NearDuplicateThemeToken,
-    NearestStylingToken, RawStyleValue, ScopedUnusedClasses, StylingAgentDisposition,
-    StylingFinding, StylingFindingConfidence, StylingFindingInternal, StylingFindingSeverity,
-    TOKEN_CONSUMER_SAMPLE_CAP, TailwindArbitraryValue, TokenConsumerLocation, TokenConsumers,
-    UndefinedKeyframes, UnreferencedCssClass, UnreferencedKeyframes, UnresolvedClassReference,
-    UnusedAtRule, UnusedAtRuleKind, UnusedFontFace, UnusedThemeToken,
+    CssNotationCount, CssPropertyLocation, CvaDuplicateVariantBlock, CvaVariantTokenDrift,
+    NearDuplicateThemeToken, NearestStylingToken, RawStyleValue, ScopedUnusedClasses,
+    StylingAgentDisposition, StylingFinding, StylingFindingConfidence, StylingFindingInternal,
+    StylingFindingSeverity, TOKEN_CONSUMER_SAMPLE_CAP, TailwindArbitraryValue,
+    TokenConsumerLocation, TokenConsumers, UndefinedKeyframes, UnreferencedCssClass,
+    UnreferencedCustomProperty, UnreferencedKeyframes, UnresolvedClassReference, UnusedAtRule,
+    UnusedAtRuleKind, UnusedFontFace, UnusedThemeToken,
 };
 pub use health_diagnostics::{
     FrameworkHealthDetector, FrameworkHealthDetectorStatus, FrameworkHealthDiagnostics,
@@ -658,9 +661,9 @@ pub use security::{
     SecuritySurvivorsSchemaVersion, SecuritySurvivorsSummary, SecurityUnresolvedCalleeDiagnostics,
     SecurityUnresolvedCalleeReasonCount, SecurityUnresolvedCalleeSample,
     SecurityUnresolvedCalleeTopFile, SecurityVerifierVerdict, SecurityVerifierVerdictStatus,
-    serialize_security_blind_spots_json_output, serialize_security_json_output,
-    serialize_security_summary_json_output, serialize_security_survivors_json_output,
-    validate_saved_security_envelope,
+    security_omission_notice, serialize_security_blind_spots_json_output,
+    serialize_security_json_output, serialize_security_summary_json_output,
+    serialize_security_survivors_json_output, validate_saved_security_envelope,
 };
 pub use security_output::SecurityGateMode;
 pub use similar_code::{
@@ -715,6 +718,12 @@ pub use verdict_facts::{
 pub use walkthrough_render::{
     MAX_CONTRACT_MEMBERS, WalkthroughAccounting, cap_member_list, cap_names, clean_decision_fact,
     decisions_outside_units, visible_stage_units,
+};
+
+mod workflow_paths;
+pub use workflow_paths::{
+    MissedWorkflowFileOutput, SkippedWorkflowFilterOutput, WorkflowFilterSkipReason,
+    WorkflowPathGapOutput, WorkflowPathsListing,
 };
 
 /// Shared-state inventory rendering and saved contract validation.

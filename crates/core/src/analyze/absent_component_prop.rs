@@ -5,7 +5,7 @@ use crate::discover::FileId;
 use crate::graph::{
     EffectiveExportBinding, EffectiveExportResolution, ExportNamespace, ModuleGraph,
 };
-use crate::resolve::{ResolvedImport, ResolvedModule};
+use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
 use crate::results::{AbsentComponentProp, ComponentPropCallSite};
 use crate::suppress::Rule;
 use fallow_types::extract::{
@@ -192,19 +192,72 @@ impl<'a> ContractIndex<'a> {
         }
     }
 
-    fn import(&self, file: FileId, local: &str, span: u32) -> Option<&'a ResolvedImport> {
-        let mut matches = self
-            .resolved
-            .get(&file)?
-            .resolved_imports
-            .iter()
-            .filter(|import| {
+    fn import_rows(
+        &self,
+        file: FileId,
+        local: &str,
+        span: u32,
+    ) -> impl Iterator<Item = &'a ResolvedImport> {
+        self.resolved
+            .get(&file)
+            .into_iter()
+            .flat_map(|module| &module.resolved_imports)
+            .filter(move |import| {
                 import.info.local_name() == local
                     && (import.target.is_synthetic_auto_import()
                         || (import.info.span.start <= span && span < import.info.span.end))
-            });
+            })
+    }
+
+    fn import(&self, file: FileId, local: &str, span: u32) -> Option<&'a ResolvedImport> {
+        let mut matches = self.import_rows(file, local, span);
         let import = matches.next()?;
-        matches.next().is_none().then_some(import)
+        if matches.next().is_none() {
+            return Some(import);
+        }
+        let mut own_call = self
+            .import_rows(file, local, span)
+            .filter(|import| ends_at(import, span));
+        let import = own_call.next()?;
+        own_call.next().is_none().then_some(import)
+    }
+
+    /// A row of `local` at `span` when every row has the same target. The
+    /// pattern `{ a: { b }, c: a } = require('./x')` gives two rows with the
+    /// name `a`, so the export is not known, but the module is.
+    fn shared_target_row(
+        &self,
+        file: FileId,
+        local: &str,
+        span: u32,
+    ) -> Option<&'a ResolvedImport> {
+        let own_call = self
+            .import_rows(file, local, span)
+            .any(|import| ends_at(import, span));
+        let mut rows = self
+            .import_rows(file, local, span)
+            .filter(|import| !own_call || ends_at(import, span));
+        let first = rows.next()?;
+        rows.all(|row| row.target.internal_file_id() == first.target.internal_file_id())
+            .then_some(first)
+    }
+
+    /// The component that an invocation renders. A framework can render a
+    /// `require` module object only when the loader gives the default export
+    /// in its place.
+    fn rendered(&self, file: FileId, target: &ComponentReference) -> Option<ComponentId> {
+        if let ComponentReference::Import { local, span_start } = target
+            && let Some(import) = self.import(file, local, *span_start)
+            && import.info.imported_name() == ImportedName::Namespace
+            && matches!(
+                import.target,
+                ResolveResult::CommonJsInternalModule(_)
+                    | ResolveResult::CommonJsInternalPackageModule { .. }
+            )
+        {
+            return self.import_binding(import, "default", &mut FxHashSet::default());
+        }
+        self.reference(file, target, &mut FxHashSet::default())
     }
 
     fn import_binding(
@@ -431,6 +484,15 @@ impl<'a> ContractIndex<'a> {
                         }
                         self.surface(target, blocked);
                     }
+                } else if let Some(row) = self.shared_target_row(file, local, *span_start) {
+                    if let Some(target) = row.target.internal_file_id() {
+                        self.surface(target, blocked);
+                    }
+                } else if framework == ComponentFramework::Vue
+                    && matches!(reference, ComponentReference::Import { .. })
+                    && !local.contains('.')
+                {
+                    self.block_vue_unresolved_tag(local, blocked);
                 } else {
                     self.block_framework(framework, blocked);
                     if let Some(module) = self.resolved.get(&file) {
@@ -451,6 +513,41 @@ impl<'a> ContractIndex<'a> {
                 blocked.extend(self.declarations.keys().cloned());
             }
             ComponentReference::Local { .. } => {}
+        }
+    }
+
+    /// Constrain an unresolved Vue template tag (such as `<router-view />` or
+    /// an auto-imported tag) to matching custom-element selectors and Vue
+    /// components whose normalized file or directory name matches the tag.
+    fn block_vue_unresolved_tag(&self, tag: &str, blocked: &mut FxHashSet<ComponentId>) {
+        if let Some(ids) = self.selectors.get(&tag.to_ascii_lowercase()) {
+            blocked.extend(ids.iter().cloned());
+        }
+        let tag_camel = kebab_to_camel(tag);
+        for (id, props) in &self.declarations {
+            if !props
+                .iter()
+                .any(|prop| prop.framework == ComponentFramework::Vue)
+            {
+                continue;
+            }
+            let comp_name = if id.name.is_empty() {
+                self.input.graph.module(id.file).and_then(|node| {
+                    let stem = strip_vue_mode_suffix(node.path.file_stem()?.to_str()?);
+                    if stem.eq_ignore_ascii_case("index") {
+                        node.path.parent()?.file_name()?.to_str()
+                    } else {
+                        Some(stem)
+                    }
+                })
+            } else {
+                Some(id.name.as_str())
+            };
+            if let Some(comp_name) = comp_name
+                && vue_tag_matches_component_name(&tag_camel, &kebab_to_camel(comp_name))
+            {
+                blocked.insert(id.clone());
+            }
         }
     }
 
@@ -491,6 +588,13 @@ impl<'a> ContractIndex<'a> {
                     })
             })
     }
+}
+
+/// Whether `import` is the row of the `require` call whose last byte is
+/// `anchor`. In `require('a').b('./c')` the outer call also contains the
+/// anchor of the inner call.
+fn ends_at(import: &ResolvedImport, anchor: u32) -> bool {
+    import.info.span.end == anchor + 1
 }
 
 /// Find optional inputs with a closed, known set of reachable static callers.
@@ -550,11 +654,7 @@ fn find_absent_component_props(input: &AbsentPropInput<'_>) -> Vec<AbsentCompone
             }
         }
         for invocation in &facts.invocations {
-            if let Some(id) = index.reference(
-                module.file_id,
-                &invocation.target,
-                &mut FxHashSet::default(),
-            ) {
+            if let Some(id) = index.rendered(module.file_id, &invocation.target) {
                 consumers.entry(id.clone()).or_default().push(Consumer {
                     file: module.file_id,
                     span: invocation.span_start,
@@ -742,6 +842,52 @@ fn emit_findings(
             .then(a.prop_name.cmp(&b.prop_name))
     });
     findings
+}
+
+fn strip_vue_mode_suffix(stem: &str) -> &str {
+    for suffix in [
+        ".client", ".server", ".global", ".island", ".async", ".lazy",
+    ] {
+        if let Some(base) = stem.strip_suffix(suffix) {
+            return base;
+        }
+    }
+    stem
+}
+
+fn kebab_to_camel(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let mut upper_next = false;
+    for ch in tag.chars() {
+        if ch == '-' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn vue_tag_matches_component_name(tag_camel: &str, comp_name: &str) -> bool {
+    if comp_name.is_empty() {
+        return false;
+    }
+    if tag_camel.eq_ignore_ascii_case(comp_name) {
+        return true;
+    }
+    if tag_camel.len() > comp_name.len() {
+        let prefix_len = tag_camel.len() - comp_name.len();
+        if tag_camel.is_char_boundary(prefix_len)
+            && tag_camel.as_bytes()[prefix_len].is_ascii_uppercase()
+            && tag_camel[prefix_len..].eq_ignore_ascii_case(comp_name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn framework_name(framework: ComponentFramework) -> &'static str {

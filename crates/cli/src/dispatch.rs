@@ -151,6 +151,7 @@ pub fn dispatch_subcommand(command: Command, dispatch: &DispatchContext<'_>) -> 
                         callers,
                         callees,
                         depth,
+                        limit,
                     },
                 )
             }
@@ -411,6 +412,7 @@ struct TraceChainFlags {
     callers: bool,
     callees: bool,
     depth: Option<u32>,
+    limit: Option<u16>,
 }
 
 fn dispatch_trace_dependency(
@@ -437,6 +439,7 @@ fn dispatch_trace_command(
         callers,
         callees,
         depth,
+        limit,
     } = chain;
     if let [from, to] = path {
         return trace_path::run_trace_path(&trace_path::TracePathOptions {
@@ -464,6 +467,7 @@ fn dispatch_trace_command(
         callers,
         callees,
         depth: depth.unwrap_or(fallow_types::trace_chain::DEFAULT_TRACE_DEPTH),
+        limit,
     })
 }
 
@@ -1240,6 +1244,7 @@ fn dispatch_duplication_run(
             QUIET: quiet,
             FAIL_ON_STALE_BASELINE: cli.fail_on_stale_baseline,
             FAIL_ON_FINDINGS: dispatch.fail_on_findings,
+            FAIL_ON_PARSE_ERROR: cli.fail_on_parse_error,
             USE_SHARED_DIFF_INDEX: true,
             NO_PACKAGE_BASELINES: cli.no_package_baselines,
             EXPLAIN: cli.explain,

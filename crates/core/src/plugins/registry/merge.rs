@@ -71,6 +71,7 @@ impl AggregatedPluginResult {
             required_dependencies: _,
             dependency_references: _,
             setup_files,
+            mocha_files,
             marked_files,
             test_alias_files,
             tooling_dependencies,
@@ -124,6 +125,7 @@ impl AggregatedPluginResult {
             framework_class_member_contracts,
         );
         self.setup_files.extend(setup_files);
+        self.mocha_files.extend(mocha_files);
         self.marked_files.extend(marked_files);
         self.test_alias_files.extend(test_alias_files);
         self.tooling_dependencies.extend(tooling_dependencies);
@@ -241,18 +243,8 @@ impl AggregatedPluginResult {
     /// Prefix existing directory-scoped path aliases and convert package-level
     /// path aliases into workspace-scoped aliases.
     pub(super) fn prefix_workspace_path_aliases(&mut self, ws_prefix: &str) {
-        self.scoped_path_aliases.retain_mut(|alias| {
-            let Some(replacement) = prefix_alias_replacement(&alias.replacement, ws_prefix) else {
-                return false;
-            };
-            alias.replacement = replacement;
-            alias.scope = if alias.scope.is_empty() {
-                ws_prefix.to_string()
-            } else {
-                format!("{ws_prefix}/{}", alias.scope)
-            };
-            true
-        });
+        self.scoped_path_aliases
+            .retain_mut(|alias| prefix_scoped_alias(alias, ws_prefix));
         self.scoped_path_aliases
             .extend(
                 self.path_aliases
@@ -263,17 +255,76 @@ impl AggregatedPluginResult {
                             scope: ws_prefix.to_string(),
                             prefix,
                             replacement,
+                            fallback_scope: None,
                         })
                     }),
             );
     }
 }
 
-fn prefix_alias_replacement(replacement: &str, ws_prefix: &str) -> Option<String> {
+/// Map a package-relative scope to the root of the project.
+pub(super) fn prefix_scope(scope: &mut String, ws_prefix: &str) {
+    *scope = if scope.is_empty() {
+        ws_prefix.to_string()
+    } else {
+        format!("{ws_prefix}/{scope}")
+    };
+}
+
+/// Map a package-relative alias to the root of the project. Returns `false`
+/// when its target is outside the project.
+pub(super) fn prefix_scoped_alias(
+    alias: &mut fallow_graph::resolve::ScopedPathAlias,
+    ws_prefix: &str,
+) -> bool {
+    let Some(replacement) = prefix_alias_replacement(&alias.replacement, ws_prefix) else {
+        return false;
+    };
+    alias.replacement = replacement;
+    for scope in std::iter::once(&mut alias.scope).chain(&mut alias.fallback_scope) {
+        let Some(prefixed) = prefix_alias_path(scope, ws_prefix) else {
+            return false;
+        };
+        *scope = prefixed;
+    }
+    true
+}
+
+/// Map a package-relative wildcard alias to the root of the project. Returns
+/// `false` when its target is outside the project.
+pub(super) fn prefix_wildcard_alias(
+    rule: &mut fallow_graph::resolve::WildcardAlias,
+    ws_prefix: &str,
+) -> bool {
+    if rule.target_prefix.starts_with("../") {
+        let resolved =
+            super::super::resolve_parent_relative_pattern(&rule.target_prefix, ws_prefix);
+        if resolved.starts_with("../") {
+            return false;
+        }
+        rule.target_prefix = resolved;
+    } else {
+        rule.target_prefix = format!("{ws_prefix}/{}", rule.target_prefix);
+    }
+    prefix_scope(&mut rule.scope, ws_prefix);
+    true
+}
+
+pub(super) fn prefix_alias_replacement(replacement: &str, ws_prefix: &str) -> Option<String> {
     if fallow_graph::resolve::is_package_alias_replacement(replacement) {
         Some(replacement.to_owned())
-    } else if replacement.starts_with("../") {
-        let resolved = super::super::resolve_parent_relative_pattern(replacement, ws_prefix);
+    } else {
+        prefix_alias_path(replacement, ws_prefix)
+    }
+}
+
+fn prefix_alias_path(replacement: &str, ws_prefix: &str) -> Option<String> {
+    if replacement.starts_with("../") {
+        let mut resolved = super::super::resolve_parent_relative_pattern(replacement, ws_prefix);
+        // `../../` names an ancestor directory, which has no trailing slash.
+        if replacement.trim_start_matches("../").is_empty() && resolved != replacement {
+            resolved.truncate(resolved.trim_end_matches('/').len());
+        }
         (!resolved.starts_with("../")).then_some(resolved)
     } else if replacement.is_empty() {
         Some(ws_prefix.to_string())

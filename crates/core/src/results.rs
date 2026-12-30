@@ -39,16 +39,18 @@ pub use fallow_types::results::{
     StaleSuppressionEvidence, SuppressedSemanticCandidate, SuppressedSemanticGroup,
     SuppressionOrigin, TaintConfidence, TaintEndpoint, TaintPath, TestOnlyDependency, ThinWrapper,
     TraceHop, TraceHopRole, TypeOnlyDependency, UnlistedDependency, UnprovidedInject,
-    UnrenderedComponent, UnresolvedCatalogReference, UnresolvedImport, UnusedCatalogEntry,
-    UnusedComponentEmit, UnusedComponentInput, UnusedComponentOutput, UnusedComponentProp,
-    UnusedDependency, UnusedDependencyOverride, UnusedExport, UnusedFile, UnusedLoadDataKey,
-    UnusedMember, UnusedServerAction, UnusedSvelteEvent, WriteOutsideTransaction,
+    UnrenderedComponent, UnresolvedCatalogReference, UnresolvedImport, UnresolvedImportFact,
+    UnresolvedRead, UnusedCatalogEntry, UnusedComponentEmit, UnusedComponentInput,
+    UnusedComponentOutput, UnusedComponentProp, UnusedDependency, UnusedDependencyOverride,
+    UnusedExport, UnusedFile, UnusedLoadDataKey, UnusedMember, UnusedServerAction,
+    UnusedSvelteEvent, WriteOutsideTransaction,
 };
 pub use fallow_types::results::{
     CandidateArgument, ConstantParameter, ConstantParameterCallSite, ConstantParameterCandidates,
     ConstantParameterEvidence, ConstantParameterFinding, ConstantParameterReason,
     ConstantParameterValue, ConstantParameterValueKind, MAX_INSPECTED_CALL_SITES,
-    MethodClassCandidate, UnusedDefaultCandidate, constant_parameter_explanation,
+    MethodClassCandidate, UnusedDefaultCandidate, UnusedReturnKey, UnusedReturnKeyFinding,
+    constant_parameter_explanation,
 };
 pub use fallow_types::results::{DuplicateExportAlias, DuplicateExportAliasLocation};
 pub use fallow_types::results::{

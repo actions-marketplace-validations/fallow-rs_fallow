@@ -624,6 +624,7 @@ fn process_config_result_merges_all_fields() {
         wildcard_aliases: vec![],
         checked_alias_prefixes: vec![],
         setup_files: vec![PathBuf::from("/project/test/setup.ts")],
+        mocha_files: None,
         marked_files: vec![],
         test_alias_files: vec![PathBuf::from("/project/test/mock.ts")],
         fixture_patterns: vec![],
@@ -2979,6 +2980,7 @@ fn workspace_path_aliases_are_scoped_to_their_workspace() {
             scope: "apps/alpha".to_string(),
             prefix: "$lib/".to_string(),
             replacement: "apps/alpha/src/lib".to_string(),
+            fallback_scope: None,
         }]
     );
 }
@@ -3019,6 +3021,7 @@ fn workspace_parent_relative_aliases_resolve_and_drop_out_of_project_climbs() {
             scope: "apps/web".to_string(),
             prefix: "@shared".to_string(),
             replacement: "shared/shim.ts".to_string(),
+            fallback_scope: None,
         }]
     );
     assert_eq!(
@@ -3111,6 +3114,7 @@ fn workspace_path_alias_to_the_plugin_root_is_scoped_to_the_workspace_dir() {
             scope: "docs".to_string(),
             prefix: "@site/".to_string(),
             replacement: "docs".to_string(),
+            fallback_scope: None,
         }]
     );
 }

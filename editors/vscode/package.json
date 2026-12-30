@@ -373,6 +373,7 @@
             "unused-component-prop": true,
             "absent-component-prop": true,
             "constant-parameter": true,
+            "unused-return-key": true,
             "unused-component-emit": true,
             "unused-component-input": true,
             "unused-component-output": true,
@@ -579,6 +580,9 @@
               "type": "boolean"
             },
             "constant-parameter": {
+              "type": "boolean"
+            },
+            "unused-return-key": {
               "type": "boolean"
             },
             "unused-component-emit": {
@@ -1331,10 +1335,10 @@
     "@vscode/test-electron": "4.0.0",
     "@vscode/vsce": "4.1.1",
     "json-schema-to-typescript": "16.0.0",
-    "mocha": "11.8.0",
+    "mocha": "11.8.2",
     "rolldown": "1.5.1",
     "ovsx": "1.4.0",
-    "playwright-core": "1.66.0",
+    "playwright-core": "1.66.1",
     "typescript": "7.0.2",
     "vitest": "5.1.2",
     "yauzl": "3.4.0"

@@ -63,6 +63,9 @@ pub use unconsumed_workspace_export::UnconsumedWorkspaceExport;
 #[path = "results_package_imports.rs"]
 mod package_imports;
 pub use package_imports::{MissingPackageTarget, UnusedPackageImport};
+#[path = "results_unresolved_import_fact.rs"]
+mod unresolved_import_fact;
+pub use unresolved_import_fact::{UnresolvedImportFact, UnresolvedRead};
 #[path = "results_low_signal_test.rs"]
 mod low_signal_test;
 #[path = "results_missing_unique_constraint.rs"]
@@ -426,6 +429,9 @@ pub struct AnalysisResults {
     /// Parameters that each visible call passes in one way. Off by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constant_parameters: Vec<ConstantParameterFinding>,
+    /// Keys that no caller reads on a returned object. Off by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_return_keys: Vec<UnusedReturnKeyFinding>,
     /// Vue `<script setup>` `defineEmits` events emitted nowhere in their own SFC
     /// (no `emit('<name>')` call). Wrapped in [`UnusedComponentEmitFinding`] so
     /// each entry carries a typed `actions` array natively. Default severity is
@@ -609,6 +615,16 @@ pub struct AnalysisResults {
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     pub analysis_dependency_credits: Vec<(String, crate::trace::ToolingCredit)>,
+    /// The imports without a target, also the ones that the rule severity, a
+    /// suppression comment or the scope of the run hides. Internal: `fallow
+    /// fix` keeps the exports that they can name. Skipped in machine output.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub unresolved_import_facts: Vec<UnresolvedImportFact>,
+    /// The trace uses these paths to explain which imports the analysis can miss.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub unread_sources: crate::trace::UnreadSources,
     /// Summary of detected entry points, grouped by discovery source.
     /// Not included in finding counts -- this is informational metadata.
     /// Skipped during serialization: rendered separately in JSON output.
@@ -620,6 +636,9 @@ pub struct AnalysisResults {
     /// Internal component intelligence used by editor overlays.
     #[serde(skip)]
     pub react_component_intel: Vec<ReactComponentIntel>,
+    /// Header matches for text reports. A file lookup keeps all locations.
+    #[serde(skip)]
+    pub generated_files: GeneratedFiles,
     /// Reachable files in the discovery scope, captured before report filters.
     /// Empty or deserialized scope cannot grant semantic usage credit.
     #[serde(skip)]
@@ -790,6 +809,7 @@ struct AnalysisResultsFrameworkMergeParts {
     unused_component_props: Vec<UnusedComponentPropFinding>,
     absent_component_props: Vec<AbsentComponentPropFinding>,
     constant_parameters: Vec<ConstantParameterFinding>,
+    unused_return_keys: Vec<UnusedReturnKeyFinding>,
     unused_component_emits: Vec<UnusedComponentEmitFinding>,
     unused_component_inputs: Vec<UnusedComponentInputFinding>,
     unused_component_outputs: Vec<UnusedComponentOutputFinding>,
@@ -823,9 +843,12 @@ struct AnalysisResultsMetadataMergeParts {
     export_usages: Vec<ExportUsage>,
     signature_backed_types: Vec<crate::trace::SignatureBackedType>,
     analysis_dependency_credits: Vec<(String, crate::trace::ToolingCredit)>,
+    unresolved_import_facts: Vec<UnresolvedImportFact>,
+    unread_sources: crate::trace::UnreadSources,
     entry_point_summary: Option<EntryPointSummary>,
     render_fan_in: Option<RenderFanInMetric>,
     react_component_intel: Vec<ReactComponentIntel>,
+    generated_files: GeneratedFiles,
     semantic_reachable_files: rustc_hash::FxHashSet<PathBuf>,
     semantic_test_side_files: rustc_hash::FxHashSet<PathBuf>,
     semantic_framework_contracts: Vec<crate::semantic::SemanticFrameworkContract>,
@@ -890,6 +913,7 @@ macro_rules! counted_analysis_result_fields {
             unused_component_props => "unused_component_props",
             absent_component_props => "absent_component_props",
             constant_parameters => "constant_parameters",
+            unused_return_keys => "unused_return_keys",
             unused_component_emits => "unused_component_emits",
             unused_component_inputs => "unused_component_inputs",
             unused_component_outputs => "unused_component_outputs",
@@ -904,17 +928,29 @@ macro_rules! counted_analysis_result_fields {
 }
 
 trait FindingIgnorePolicy {
-    fn should_ignore(&self, predicate: &mut impl FnMut(&Path) -> bool) -> bool;
+    /// The source file for a report row. This does not grant permission to ignore it.
+    fn single_source(&self) -> Option<&Path> {
+        None
+    }
+
+    fn report_key(&self, key: &'static str) -> &'static str {
+        key
+    }
+
+    fn should_ignore(&self, _predicate: &mut impl FnMut(&Path) -> bool) -> bool {
+        false
+    }
 }
 
 macro_rules! impl_single_source_dead_code {
     ($($finding:ty => $($field:ident).+),+ $(,)?) => {
         $(
             impl FindingIgnorePolicy for $finding {
-                fn should_ignore(
-                    &self,
-                    predicate: &mut impl FnMut(&Path) -> bool,
-                ) -> bool {
+                fn single_source(&self) -> Option<&Path> {
+                    Some(&self.$($field).+)
+                }
+
+                fn should_ignore(&self, predicate: &mut impl FnMut(&Path) -> bool) -> bool {
                     predicate(&self.$($field).+)
                 }
             }
@@ -945,6 +981,7 @@ impl_single_source_dead_code! {
     UnusedComponentPropFinding => prop.path,
     AbsentComponentPropFinding => prop.path,
     ConstantParameterFinding => parameter.path,
+    UnusedReturnKeyFinding => key.path,
     UnusedComponentEmitFinding => emit.path,
     UnusedComponentInputFinding => input.path,
     UnusedComponentOutputFinding => output.path,
@@ -960,15 +997,12 @@ impl_single_source_dead_code! {
 }
 
 macro_rules! impl_never_ignored_finding {
-    ($($finding:ty),+ $(,)?) => {
+    ($($finding:ty $(=> $($field:ident).+)?),+ $(,)?) => {
         $(
             impl FindingIgnorePolicy for $finding {
-                fn should_ignore(
-                    &self,
-                    _predicate: &mut impl FnMut(&Path) -> bool,
-                ) -> bool {
-                    false
-                }
+                $(fn single_source(&self) -> Option<&Path> {
+                    Some(&self.$($field).+)
+                })?
             }
         )+
     };
@@ -990,15 +1024,28 @@ impl_never_ignored_finding! {
     UnusedDependencyOverrideFinding,
     MisconfiguredDependencyOverrideFinding,
     BoundaryViolationFinding,
-    BoundaryCoverageViolationFinding,
-    BoundaryCallViolationFinding,
-    PolicyViolationFinding,
-    StaleSuppression,
-    InvalidClientExportFinding,
-    MixedClientServerBarrelFinding,
-    MisplacedDirectiveFinding,
+    BoundaryCoverageViolationFinding => violation.path,
+    BoundaryCallViolationFinding => violation.path,
+    PolicyViolationFinding => violation.path,
+    InvalidClientExportFinding => export.path,
+    MixedClientServerBarrelFinding => barrel.path,
+    MisplacedDirectiveFinding => directive_site.path,
     RouteCollisionFinding,
     DynamicSegmentNameConflictFinding,
+}
+
+impl FindingIgnorePolicy for StaleSuppression {
+    fn single_source(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn report_key(&self, key: &'static str) -> &'static str {
+        if self.missing_reason {
+            "missing-suppression-reason"
+        } else {
+            key
+        }
+    }
 }
 
 impl FindingIgnorePolicy for UnlistedDependencyFinding {
@@ -1086,6 +1133,9 @@ macro_rules! counted_result_field_sum {
         0 $(+ ($results).$field.len())+
     };
 }
+#[path = "results_file_summary.rs"]
+mod file_summary;
+pub use file_summary::GeneratedFiles;
 #[path = "results_key_findings.rs"]
 mod result_key_findings;
 
@@ -1341,6 +1391,7 @@ impl AnalysisResults {
         self.absent_component_props
             .extend(parts.absent_component_props);
         self.constant_parameters.extend(parts.constant_parameters);
+        self.unused_return_keys.extend(parts.unused_return_keys);
         self.unused_component_emits
             .extend(parts.unused_component_emits);
         self.unused_component_inputs

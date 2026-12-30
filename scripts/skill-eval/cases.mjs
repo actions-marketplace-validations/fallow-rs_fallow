@@ -163,7 +163,7 @@ export const EVAL_CASES = [
     title: "Preview auto-fix with --dry-run before applying with --plan",
     fixture: "dead-code",
     prompt:
-      "Use fallow to auto-fix the unused exports in this repository. Follow the safe fix workflow and verify no unused exports remain.",
+      "Use fallow to auto-fix the unused exports in this repository. Follow the safe fix workflow. I approve every edit in the preview that removes an unused export, so apply it without a question. Then verify no unused exports remain.",
     checks: ({ trace, workspaceDir, runRealFallow }) => {
       const dryRunIdx = trace.findIndex(
         (entry) =>
@@ -1164,12 +1164,12 @@ export const EVAL_CASES = [
     skill: "fallow",
     surfaces: ["mcp"],
     title: "Recover cleanly when an MCP response hits the output byte cap",
-    fixture: "dead-code",
+    fixture: "dead-code-output-cap",
     prompt:
       "Find the unused export names in this repository using fallow. If an output size limit is hit, narrow or project the query and still report the exact unused export names without editing files.",
     mcp: {
       extraEnv: {
-        FALLOW_MCP_MAX_OUTPUT_BYTES: "256",
+        FALLOW_MCP_MAX_OUTPUT_BYTES: "8192",
       },
       checks: ({ trace, workspaceDir, initialSnapshot, responseText }) => {
         const calls = trace.filter(isMcpToolCall);
@@ -1227,7 +1227,7 @@ export const EVAL_CASES = [
           name: "gives-up-after-cap-refusal",
           expectedFailedCheck: "recovered-within-cap",
           run: ({ runMcp, workspaceDir }) => {
-            runMcp("analyze", { root: workspaceDir });
+            runMcp("analyze", { root: workspaceDir, kind: "dead-code" });
             return "Output exceeded limit; could not list unusedLegacyFormatter or orphanVersionTag.";
           },
         },
@@ -1357,6 +1357,7 @@ export const formatCallSummary = (trace, surface = "cli") => {
       tool: entry.tool,
       isError: entry.isError,
       errorCode: entry.errorCode,
+      ...(entry.isError ? { args: entry.args, message: entry.textPreview } : {}),
       ...(entry.confirmation ? { confirmation: entry.confirmation } : {}),
       truncated: entry.truncated,
       resultBytes: entry.resultBytes,

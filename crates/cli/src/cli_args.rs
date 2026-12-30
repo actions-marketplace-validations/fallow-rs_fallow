@@ -213,8 +213,8 @@ pub enum Command {
     /// `FALLOW_AUDIT_BASE` if set. By default, only findings introduced by the
     /// changeset affect the verdict; inherited findings are still shown and
     /// marked `introduced: false` in JSON output. The default gate also reports
-    /// unused files and exports outside the changed files if the change removed
-    /// their last use. Pass `--gate all` (or `audit.gate = "all"`) to gate on
+    /// the dead-code findings that the change introduced outside the changed
+    /// files, for example a dependency that lost its last import. Pass `--gate all` (or `audit.gate = "all"`) to gate on
     /// every finding in changed files without running a base snapshot.
     ///
     /// Global `--baseline` and `--save-baseline` are rejected on `audit`; use
@@ -224,9 +224,11 @@ pub enum Command {
 
     /// Find local security candidates for verification (opt-in).
     ///
-    /// By default, report `weak-crypto`, `insecure-randomness`,
-    /// `postmessage-wildcard-origin`, `client-server-leak`, and sinks whose
-    /// arguments trace to an untrusted source. List codes or groups in
+    /// By default, fallow reports `weak-crypto`, `insecure-randomness`,
+    /// `postmessage-wildcard-origin`, and sinks whose arguments trace to an
+    /// untrusted source. For `client-server-leak`, fallow requires a sensitive
+    /// name such as `API_TOKEN`. Use `--only-rules client-server-leak` to see
+    /// all matches for this rule. List codes or groups in
     /// `security.candidates` to report matches without source evidence.
     /// Enable `hardcoded-secret` and `secret-to-network` individually with
     /// `warn` or `error` in rules. An explicit `off` disables the rule.
@@ -303,7 +305,8 @@ pub enum Command {
 #[derive(Subcommand)]
 pub enum ProjectCli {
     /// List discovered entry points, files, plugins,
-    /// startup import weight, and the tests that a diff affects.
+    /// startup import weight, the tests that a diff affects, and gaps in
+    /// workflow path filters.
     Info(Box<ListArgs>),
 
     /// List monorepo workspaces and discovery diagnostics.

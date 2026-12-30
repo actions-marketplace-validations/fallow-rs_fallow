@@ -42,6 +42,7 @@ fn action_type(action: &FindingAction) -> &'static str {
             FixActionType::UseComponentProp => "use-component-prop",
             FixActionType::ReviewComponentProp => "review-component-prop",
             FixActionType::ReviewConstantParameter => "review-constant-parameter",
+            FixActionType::ReviewUnusedReturnKey => "review-unused-return-key",
             FixActionType::EmitComponentEvent => "emit-component-event",
             FixActionType::WireSvelteEvent => "wire-svelte-event",
             FixActionType::ComposeEffectLayer => "compose-effect-layer",
@@ -524,6 +525,48 @@ fn duplicate_exports_no_locations_falls_through_to_remove_duplicate() {
         "remove-duplicate",
         "set_config_fixable is a no-op when position-0 is not add-to-config"
     );
+}
+
+/// Invariant: the `ignoreExports` rule names only the duplicate export. A
+/// `"*"` entry hides every export of the file, so an export whose own name is
+/// `*` gets no config action and no note that recommends `ignoreExports`.
+#[test]
+fn duplicate_exports_never_suggest_a_wildcard_ignore_rule() {
+    let finding = |name: &str| {
+        DuplicateExportFinding::with_actions(DuplicateExport {
+            export_name: name.to_string(),
+            locations: ["src/a.ts", "src/b.ts"]
+                .map(|path| DuplicateLocation {
+                    path: PathBuf::from(path),
+                    line: 1,
+                    col: 0,
+                })
+                .to_vec(),
+        })
+    };
+
+    let named = finding("Root");
+    let FindingAction::AddToConfig(action) = &named.actions[0] else {
+        panic!("position-0 should be AddToConfig");
+    };
+    let AddToConfigValue::ExportsRules(rules) = &action.value else {
+        panic!("ignoreExports action should carry rules");
+    };
+    assert!(rules.iter().all(|rule| rule.exports == ["Root"]));
+    let FindingAction::Fix(fix) = &named.actions[1] else {
+        panic!("position-1 should be a fix action");
+    };
+    assert_eq!(fix.note.as_deref(), Some(NAMESPACE_BARREL_HINT));
+
+    let star = finding("*");
+    assert_eq!(
+        star.actions.iter().map(action_type).collect::<Vec<_>>(),
+        ["remove-duplicate", "suppress-line"]
+    );
+    let FindingAction::Fix(fix) = &star.actions[0] else {
+        panic!("position-0 should be a fix action");
+    };
+    assert_eq!(fix.note, None);
 }
 
 /// Invariant: misconfigured-dependency-override with empty

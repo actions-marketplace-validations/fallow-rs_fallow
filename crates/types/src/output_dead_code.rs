@@ -32,10 +32,15 @@ use crate::semantic::{
     SemanticCandidateDecision, SemanticCandidateDecisionKind, SemanticCompleteness,
 };
 
+/// The `ignoreExports` name that matches every export of a file. A module can
+/// also export this literal name (`export { x as "*" }`), and no rule can then
+/// match only that export.
+pub const IGNORE_EXPORTS_WILDCARD: &str = "*";
+
 /// Shared note for the `duplicate-export` fix action. This const is the
 /// single source of truth: `crates/cli/src/report/shared.rs` aliases it for
 /// the human report.
-pub const NAMESPACE_BARREL_HINT: &str = "If every location is the sole `index.*` of its directory, this is likely an intentional namespace-barrel API. Prefer adding these files to `ignoreExports` over removing exports.";
+pub const NAMESPACE_BARREL_HINT: &str = "If every location is the sole `index.*` of its directory, this is likely an intentional namespace-barrel API. Prefer adding the duplicate export names of these files to `ignoreExports` over removing exports.";
 
 /// JSON Schema fragment URL for the `add-to-config` `ignoreExports` action's
 /// `value` payload. Pinned to the main branch so users browsing the action
@@ -775,6 +780,12 @@ findings! {
         /// finding; it does withhold the `remove-enum-member` mutation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub reachability_caveats: Vec<ReachabilityCaveat>,
+        /// Production mode only: the test-side files that read this member. The
+        /// same rule as [`UnusedExportFinding::test_importers`] applies, and the
+        /// `remove-enum-member` action is not auto-fixable when the field is
+        /// present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub test_importers: Option<TestImporters>,
     } => source_actions::unused_enum_member();
 
     /// Wire-shape envelope for an [`UnusedMember`] finding consumed under the
@@ -892,6 +903,12 @@ findings! {
         /// withholds the `remove-dependency` write while a caveat stands.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub reachability_caveats: Vec<ReachabilityCaveat>,
+        /// Production mode only: the test-side files that import this package.
+        /// The same rule as [`UnusedExportFinding::test_importers`] applies, and
+        /// the `remove-dependency` action is not auto-fixable when the field is
+        /// present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub test_importers: Option<TestImporters>,
     }
     /// Build the wrapper. Switches the primary fix from `remove-dependency`
     /// to `move-dependency` when the dep is imported by another workspace.
@@ -913,6 +930,12 @@ findings! {
         /// withholds the `remove-dependency` write while a caveat stands.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub reachability_caveats: Vec<ReachabilityCaveat>,
+        /// Production mode only: the test-side files that import this package.
+        /// The same rule as [`UnusedExportFinding::test_importers`] applies, and
+        /// the `remove-dependency` action is not auto-fixable when the field is
+        /// present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub test_importers: Option<TestImporters>,
     } => build_unused_dependency_actions(&dep, "devDependencies");
 
     /// Wire-shape envelope for an [`UnusedDependency`] finding consumed under
@@ -930,6 +953,12 @@ findings! {
         /// withholds the `remove-dependency` write while a caveat stands.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub reachability_caveats: Vec<ReachabilityCaveat>,
+        /// Production mode only: the test-side files that import this package.
+        /// The same rule as [`UnusedExportFinding::test_importers`] applies, and
+        /// the `remove-dependency` action is not auto-fixable when the field is
+        /// present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub test_importers: Option<TestImporters>,
     } => build_unused_dependency_actions(&dep, "optionalDependencies");
 }
 
@@ -979,7 +1008,8 @@ findings! {
 findings! {
     /// Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to
     /// three actions in position-locked order: an `add-to-config` `ignoreExports`
-    /// snippet (only when `locations[]` carries at least one path) followed by
+    /// snippet for the duplicate name (only when `locations[]` carries at least
+    /// one path and the name is not the `*` wildcard) followed by
     /// the `remove-duplicate` fix and the multi-location suppress.
     ///
     /// The `add-to-config` action sits at position 0 because the documented
@@ -1006,7 +1036,8 @@ findings! {
 impl DuplicateExportFinding {
     /// Update the position-0 `add-to-config` action's `auto_fixable` flag.
     /// Idempotent and a no-op when position 0 is not an `add-to-config`
-    /// action (happens when the finding has no locations). Called by the
+    /// action (happens when the finding has no locations or the export name is
+    /// `*`). Called by the
     /// CLI's JSON serializer with the result of
     /// `crate::fix::is_config_fixable` before emitting bytes.
     pub fn set_config_fixable(&mut self, fixable: bool) {
@@ -1207,7 +1238,10 @@ pub use output_dead_code_confidence::{ConfidenceReason, FindingConfidence};
 
 #[path = "output_dead_code_test_importers.rs"]
 mod output_dead_code_test_importers;
-pub use output_dead_code_test_importers::{TEST_IMPORTERS_CAP, TEST_IMPORTERS_NOTE, TestImporters};
+pub use output_dead_code_test_importers::{
+    TEST_IMPORTERS_CAP, TEST_IMPORTERS_DEPENDENCY_NOTE, TEST_IMPORTERS_MEMBER_NOTE,
+    TEST_IMPORTERS_NOTE, TestImporters,
+};
 
 /// Text of the `note` on the `remove-export` action of an unused export in a
 /// form that `fallow fix` has no edit for.

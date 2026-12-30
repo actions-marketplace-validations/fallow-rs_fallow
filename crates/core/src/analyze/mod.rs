@@ -38,6 +38,7 @@ mod package_json_utils;
 mod parallel_detector_results;
 mod plugin_slices;
 mod policy;
+pub use cycle_allow::runtime_cycles;
 pub use policy::RawCustomPolicyFinding;
 mod package_imports;
 mod post_detect;
@@ -136,6 +137,7 @@ use dependency_detectors::{
 };
 use dynamic_segment_name_conflict::find_dynamic_segment_name_conflicts;
 use invalid_client_exports::find_invalid_client_exports;
+pub use members::{EnumMemberTarget, enum_member_readers, removed_member_exemptions};
 use members::{UnusedMemberScanInput, find_unused_members_with_public_api_entry_points};
 use misplaced_directive::find_misplaced_directives;
 use mixed_barrel::find_mixed_client_server_barrels;
@@ -162,9 +164,9 @@ use unused_component_prop::{
     ReactPropScanInput, find_unused_component_props, find_unused_react_props,
 };
 use unused_deps::{
-    UnlistedDependencyInput, find_dev_dependencies_in_production, find_test_only_dependencies,
-    find_type_only_dependencies, find_unlisted_dependencies, find_unresolved_imports,
-    find_unused_dependencies_with_peers,
+    UnlistedDependencyInput, UnresolvedImportInput, UnresolvedImports,
+    find_dev_dependencies_in_production, find_test_only_dependencies, find_type_only_dependencies,
+    find_unlisted_dependencies, find_unresolved_imports, find_unused_dependencies_with_peers,
 };
 use unused_exports::{
     UnusedExportInput, collect_export_usages, find_private_type_leaks,
@@ -703,9 +705,11 @@ pub(crate) fn find_dead_code_full(
     if config.analysis_snapshot != fallow_config::AnalysisSnapshot::Base {
         let mut diagnostics = fallow_config::registry_diagnostics_to_fold(config);
         diagnostics.extend_from_slice(source_diagnostics);
-        graph_confidence::GraphConfidenceContext::for_run(graph, modules, &diagnostics, config)
-            .with_incomplete_peer_manifests(incomplete_peer_manifests)
-            .annotate(&mut results);
+        let confidence =
+            graph_confidence::GraphConfidenceContext::for_run(graph, modules, &diagnostics, config)
+                .with_incomplete_peer_manifests(incomplete_peer_manifests);
+        confidence.annotate(&mut results);
+        results.unread_sources = confidence.unread_sources(&config.root);
         finding_confidence::annotate(&mut results, graph, modules, &config.root);
     }
 
@@ -1349,7 +1353,7 @@ struct ParallelDeadCodeDetectorResults {
     member_results: AnalysisResults,
     dependency_results: AnalysisResults,
     incomplete_peer_manifests: FxHashSet<std::path::PathBuf>,
-    unresolved_imports: Vec<UnresolvedImportFinding>,
+    unresolved_imports: UnresolvedImports,
     duplicate_exports: Vec<DuplicateExportFinding>,
     duplicate_export_aliases: Vec<DuplicateExportAliasFinding>,
     boundary_violations: Vec<BoundaryViolationFinding>,
@@ -1385,7 +1389,13 @@ impl ParallelDeadCodeDetectorResults {
             type_only_dependencies: self.dependency_results.type_only_dependencies,
             test_only_dependencies: self.dependency_results.test_only_dependencies,
             dev_dependencies_in_production: self.dependency_results.dev_dependencies_in_production,
-            unresolved_imports: self.unresolved_imports,
+            unresolved_imports: self
+                .unresolved_imports
+                .findings
+                .into_iter()
+                .map(UnresolvedImportFinding::with_actions)
+                .collect(),
+            unresolved_import_facts: self.unresolved_imports.facts,
             duplicate_exports: self.duplicate_exports,
             duplicate_export_aliases: self.duplicate_export_aliases,
             boundary_violations: self.boundary_violations,

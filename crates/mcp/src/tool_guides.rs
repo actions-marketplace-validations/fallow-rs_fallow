@@ -163,9 +163,14 @@ const ANALYZE_SECTIONS: &[ToolGuideSection] = &[
         detail: r#"Set only_rules to ["absent-component-prop"] to enable this default-off rule. Each candidate carries the declaration, framework, default presence and inspected caller locations. Review defaults and API intent manually; static evidence does not prove runtime unreachability. Its actions are not auto-fixable. Configured warning or error severity still controls the normal finding gates."#,
     },
     ToolGuideSection {
+        topic: "unused_return_keys",
+        summary: "Keys that no caller reads on a returned object.",
+        detail: r#"Set only_rules to ["unused-return-key"] to enable this rule. Fallow must see all callers and a read of another key. Check the value for side effects before you remove a key. No automatic fix is available."#,
+    },
+    ToolGuideSection {
         topic: "constant_parameters",
         summary: "Parameters that each visible call passes in one way.",
-        detail: r#"Set only_rules to ["constant-parameter"] to enable this default-off rule. Each candidate carries the function, the parameter, the reason (identical-argument or never-passed), the value, the call count, the condition reads and up to 20 inspected calls. The rule abstains when any caller can be invisible. Review the calls and the intent manually; a test caller counts unless production mode is on. Its actions are not auto-fixable."#,
+        detail: r#"Set only_rules to ["constant-parameter"] to enable this default-off rule. Each candidate carries the function, the parameter, the reason (identical-argument, never-passed, or unused-default), the value, the call count, the condition reads and up to 20 inspected calls. The rule abstains when any caller can be invisible. Review the calls and the intent manually; a test caller counts unless production mode is on. Its actions are not auto-fixable."#,
     },
     ToolGuideSection {
         topic: "namespace_escapes",
@@ -220,7 +225,13 @@ const ANALYZE_SECTIONS: &[ToolGuideSection] = &[
     ToolGuideSection {
         topic: "next_steps",
         summary: "How to dispatch the follow-up commands a response suggests.",
-        detail: r"Responses also include a top-level `next_steps[]` array of read-only follow-up commands (`{id, command, reason}`) computed from the findings. The stable `id` (e.g. `trace-unused-export`, `trace-clone`, `complexity-breakdown`) maps to a sibling tool or `code_execute` host call (`inspect` with kind export, `trace` with kind clone, or `analyze` with kind health and complexity_breakdown), so dispatch on `id` rather than running the CLI `command` string verbatim.",
+        detail: r"Each entry in `next_steps[]` has an `id`, a read-only `command` and a `reason`.
+The `id` is stable. To select a tool or a `code_execute` host call, dispatch on `id`.
+For `trace-unused-export`, call `inspect` with kind `export`.
+For `trace-clone`, call `trace` with kind `clone`.
+For `complexity-breakdown`, call `analyze` with kind `health` and `complexity_breakdown`.
+Do not execute the CLI `command` directly.
+When the answer has `reachability_caveats`, `is_used: false` cannot prove that the export has no use. Read or repair the files in `unread_sources` first.",
     },
     CONFIG_BASELINES_SECTION,
     OUTPUT_LIMIT_SECTION,
@@ -417,7 +428,7 @@ fn guide(tool: &'static str, detail: &'static str, sections: &[&[ToolGuideSectio
     ToolGuide { tool, sections }
 }
 
-pub const TRACE_HINT: &str = r#"For syntactic traces, call inspect with {kind:"export",file,export_name} or {kind:"file",file}. For a syntactic target report, set type_aware to false and omit type_aware_projects and type_aware_require. The trace kinds symbol and symbol-impact need the TypeScript companion. Other trace kinds are import-path, dependency, clone and error."#;
+pub const TRACE_HINT: &str = r#"For callers and module imports, use {kind:"symbol-chain",file,export_name}. Set callers or callees to true to select one direction. Depth defaults to 2. Set limit to cap resolved callees (default 50, zero for all). Read callees_omitted for the omitted count. For syntactic consumer traces, call inspect with {kind:"export",file,export_name} or {kind:"file",file}. For a syntactic target report, set type_aware to false and omit type_aware_projects and type_aware_require. The trace kinds symbol and symbol-impact need the TypeScript companion. Other trace kinds are import-path, dependency, clone and error."#;
 
 pub const MUTATION_HINT: &str = r#"Use kind "plan" with changed_since, paths or all to list mutants without running tests. The paths list accepts files and directories. Planning saves no report. Use "inspect" with mutant_id or "tasks" for open tasks after a completed run. Both read the last report by default. Use the same root and config as the run. Set report to a saved report path to select another run. Only "inspect" also accepts a saved plan JSON path in report."#;
 
@@ -490,7 +501,7 @@ pub static TOOL_GUIDES: std::sync::LazyLock<Vec<ToolGuide>> = std::sync::LazyLoc
         ),
         guide(
             "security",
-            "Use files to list individual files. Directories do not match. Set summary to true for counts without individual findings. Use only_rules or skip_rules with codes or groups such as security-sinks and server-leaks. Set candidates to true to include unverified matches for enabled rules. Enable hardcoded-secret and secret-to-network individually in rules. Check the evidence before you report a vulnerability.",
+            "Use files to list individual files. Directories do not match. Set summary to true for counts without individual findings. Use only_rules or skip_rules with codes or groups such as security-sinks and server-leaks. Read matches_without_source_evidence for the number of matches that the evidence filter omitted. Set candidates to true to include those matches for enabled rules. Enable hardcoded-secret and secret-to-network individually in rules. Check the evidence before you report a vulnerability.",
             &[],
         ),
         guide("mutation", MUTATION_HINT, &[MUTATION_TASKS_SECTIONS]),

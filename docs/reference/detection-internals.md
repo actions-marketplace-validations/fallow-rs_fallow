@@ -1175,18 +1175,25 @@ error by suppressing a downstream detector.
   walks edges must pick one of these predicates instead of reading the
   variants.
 - Cycle detection does not count an import that TypeScript removes from its
-  output (issues #5262, #5309 and #5362, `ModuleGraph::is_removed_import`). Only a
-  static ES import of a named or default binding in a `.ts`, `.tsx`, `.mts`
-  or `.cts` file can go away. Each edge symbol records how the importer uses
-  the binding (`BindingUse`): as a value, only in type positions, or not at
-  all. A value use, or a binding that no extraction list names, keeps the
+  output (issues #5262, #5309, #5362 and #7877, `RuntimeSymbols::loads` in
+  `crates/graph/src/graph/import_elision.rs`). `ModuleGraph::runtime_imports`
+  and the `graph.cycles` query (`fallow_core::analyze::runtime_cycles`) use
+  the same rule. Only a static ES import or re-export in a `.ts`, `.tsx`,
+  `.mts` or `.cts` file can go away. Each edge symbol records how the importer
+  uses the binding (`BindingUse`): as a value, only in type positions, or not
+  at all. A value use, or a binding that no extraction list names, keeps the
   import. Otherwise the import goes away when its name resolves only in the
-  type namespace of the target, or when the file uses it only as a type or
-  not at all. Two exceptions keep such an import: a `.tsx` importer, where
+  type namespace of the target, or when the file uses it only as a type or not
+  at all. A namespace import has no name to resolve, so only its use in the
+  file decides. Two exceptions keep such an import: a `.tsx` importer, where
   the binding can be the JSX factory of the classic runtime, and a binding
-  that decorator metadata reads (see "Decorator metadata" below). The rule
-  follows tsc, esbuild and swc. A Babel setup with `onlyRemoveTypeImports`
-  keeps more imports, and its config is not read.
+  that decorator metadata reads (see "Decorator metadata" below). A re-export
+  (`export { X } from`) goes away when each name that the file re-exports from
+  the target resolves only in the type namespace. `export *` stays. The import
+  rule follows tsc, esbuild and swc. The re-export rule follows tsc, because a
+  compiler that reads one file cannot know that a name is a type. A Babel
+  setup with `onlyRemoveTypeImports` keeps more imports, and its config is not
+  read.
 - The tsconfig of the importer gives the `ImportElision`: `Keep` under
   `verbatimModuleSyntax`, `preserveValueImports`, or
   `importsNotUsedAsValues` with `preserve` or `error`, else `RemoveUnread`.
@@ -1198,7 +1205,7 @@ error by suppressing a downstream detector.
   that its `references` name decide, and the config that keeps more
   imports wins. A Deno config, a config that does not parse and a file
   outside the root keep imports and give `Off`.
-  Namespace, side-effect and re-export edges always stay.
+  A side-effect import always stays.
 - Decorator metadata (issue #5362). Extraction records each local name that
   TypeScript emits in `design:type`, `design:paramtypes` or
   `design:returntype` (`SemanticFact::DecoratorMetadataReference`,
@@ -1206,7 +1213,7 @@ error by suppressing a downstream detector.
   the constructor parameters of a decorated class or of a class with a
   decorated constructor parameter, the parameters and the return type of a
   decorated method or of a method with a decorated parameter, the type of a
-  decorated accessor, and the type of a decorated property. A type reference
+  decorated accessor, a decorated setter parameter, and the type of a decorated property. A type reference
   emits the root of its name, and a generic type emits only its outer name,
   so `Promise<Dto>` does not emit `Dto`. A union, an intersection or a
   conditional type emits a name only when each member emits the same plain
@@ -1614,7 +1621,7 @@ records where the command runs as a `RunLocation` in
   substitution, `cd "$DIR"`, a nested command with a `cd`) makes each command
   resolve in the directory in which the script starts. Fallow does not simulate
   the shell, because a wrong directory reports a used file as unused.
-- A `cd` in a CI command does not move the commands after it, and Fallow reads
+- A `cd` in a GitHub or GitLab CI command does not move the commands after it, and Fallow reads
   no shell helper that a script with a `cd` names.
 - A script can run a copy that another script of the package made. When the file
   is missing or ignored, a `cp`, `cpy`, `cpx` or `copyfiles` command with a
@@ -1668,6 +1675,72 @@ folded block (`>`) are one command. In GitLab CI, a list item can be a block
 scalar too (`- |`). A flow sequence (`script: ["npm test"]`) is not read. A
 word with an unbalanced brace, such as a part of a
 JSON text, is never a file path (`could_be_file_path`).
+
+`ci_command_files.rs` reads the other project files with commands. Each command
+goes through the same analysis as a CI step (`analyze_located_commands`), so it
+credits its package and its script file:
+
+- `ci_command_formats.rs` holds one `CommandListFormat` for each YAML format:
+  CircleCI, Bitbucket Pipelines, Azure Pipelines, Buildkite, Drone, Travis CI,
+  Woodpecker and Taskfile. The format names the command keys, the directory key,
+  the spellings of the project root, and the keys whose value is data, a mapping
+  of names or a mapping of variables. The reader walks the parsed document
+  and does not check its full structure. The `vars` of a Taskfile task hide the
+  variables of the file. A template argument counts only when it is a list and
+  the template file inserts the parameter in its steps, or when Fallow cannot
+  read that file. A
+  parameter default counts when the parameter has a step type. To add a format,
+  add an entry.
+- `ci_makefile.rs` reads the recipe lines of the root `Makefile` and
+  `justfile`. It resolves variables that hold plain text, `$<` and `$^`, within
+  a fixed budget (`ci_variables.rs`). It expands a `:=` value and the
+  prerequisites of a rule at their line, as make does. A `$(shell ...)` call
+  counts when make expands the text that holds it, so `$(or ...)`, `$(and ...)`
+  and `$(if ...)` skip an argument that make does not reach. A `define` block
+  counts only where a recipe expands it. A variable of a target hides the
+  variable of the file in the recipe of that target, also for a target pattern. A
+  longer pattern hides a shorter one. A later rule replaces the recipe of a
+  target, except for a `::` rule and in a conditional.
+  The reader reads both
+  branches of a conditional, and no included file.
+- A recipe line and a Taskfile command run in a shell of their own, so
+  Fallow follows a `cd` in a plain list there. A Taskfile or Lefthook command
+  with more than one line, and a justfile recipe with a shell shebang, is one
+  shell script (`accumulate_script_text`), so a `cd` moves the lines after it.
+  One shell runs the full command list of a CI step in these formats, so the
+  list is one script too. One shell also runs all phases of a Travis CI job, where
+  `after_success` and `after_failure` start in the same directory. The rule for a `cd` in a GitHub or GitLab job above
+  does not apply.
+- A disabled step counts too (`enabled: false`, `skip: true`). It still names its
+  script, and the step needs that file when someone enables it again.
+- Each reader has a limit for the nesting, the number of commands and the amount
+  of text, because an alias or a variable can repeat a long text many times.
+
+`hooks.rs` reads the Git hooks and the staged-file configs of the root and of
+each workspace package. Git runs a husky or Vite+ hook script at the
+repository root, so the reader handles it as the shell helper `sh <hook>` and
+follows its `cd` commands. The commands of a config file run in the directory
+of that file, or in the `root` of a Lefthook command. A string of a JavaScript
+config makes an entry point only when it is a value of the exported config or a
+result of its functions (`hook_config_commands.rs`). Each other string credits
+packages only. In `.husky/`, only a file with the name of a Git hook is a hook.
+The hooks of each package have their own limits for the shell helpers, so the
+helpers of other commands cannot hide them and parallel runs agree. The walk
+stops at an unknown directory, at the depth limit and at a file of more than
+1 MiB. Each line of a hook script or of a Lefthook script therefore also credits
+its packages without the walk, with limits of its own. Production mode skips the
+hooks.
+The untracked `.git/hooks` directory is not read, so a local run and a CI run
+agree.
+
+The infrastructure files credit their packages in
+`script_entries::analyze_ci_scripts` and their script files in
+`discover/infrastructure.rs`. The script files that a shell helper of such a
+command runs also come from `analyze_ci_scripts`. The `[env]` and `[build.args]`
+sections of a `fly.toml` are data. A shell in an exec form with arguments can take
+a file from them in many ways, so the file references of the words, read as a plain
+command, count too. The here-document of a Dockerfile `RUN <<EOF`
+is a script, and the one of a `COPY` or an `ADD` is data.
 
 Three CI forms name a script outside a plain `run:` value
 (`crates/core/src/scripts/ci_references.rs` and `ci.rs`):
@@ -1958,6 +2031,23 @@ worktree, counts as absent. The first lines of the `.git` and `commondir`
 files are read as `BufRead::lines` reads them: a `\r` is removed only before
 a `\n`.
 
+### Run-time query on a static import path
+
+A template, or a `+` concatenation that starts with a string literal, can build
+only its query or fragment at run time, such as
+`` import(`./x.js?t=${Date.now()}`) `` or `import('./x.js?v=' + version)`. It
+gives the specifier `./x.js` and no pattern.
+The text before `?` or `#` must be a relative path with a file extension,
+because without one the `?` can be part of a directory or file name. A `/` in
+a later static text also shows a directory name, as in `./v1.0#x/`, so such a
+source stays a pattern. A source with an asset query (`raw`, `url`, `inline`,
+`worker`, `sharedworker` or `init`) stays a pattern too. A missing file is an
+`unresolved-import`, as for a constant query.
+
+The string URL of a worker or a service worker follows the same rule, as in
+`new Worker('./worker.js?v=' + version)`. A build entry point does not: esbuild
+takes its text as it is.
+
 ### Dynamic import pattern base
 
 `resolve_dynamic_patterns` matches a dynamic import pattern relative to the
@@ -2243,7 +2333,18 @@ scan walks non-runtime-reachable helpers from those test roots and checks both
 `export.references` and retained named/default imports and named re-exports so
 unread bindings and re-exports in tests remain protected. Detached non-test
 helpers stay excluded. Two features use the matcher: the test importers of a
-production `unused-export` finding, and the `test-only-export` rule.
+production finding, and the `test-only-export` rule.
+
+The scan also looks up unused enum members and dependencies. For an enum member,
+`enum_member_readers` in `crates/core/src/analyze/members/enum_readers.rs`
+applies the credit rules of the unused-member check to one test-side file at a
+time, so a read of the whole enum counts for each member. An enum that a class
+field holds counts as a whole read here, because a removal needs proof for each
+read of the field. For a dependency,
+`crates/engine/src/test_side_dependencies.rs` reads the package imports of the
+test-side files and credits the nearest `package.json` that installs the package.
+Neither lookup compares the findings of a run with and without production mode,
+because an unreachable file credits its imports in a normal run.
 
 The `test-only-export` rule uses `TestSideMatcher::with_support_reach`. It
 narrows the second rule to the files that no support entry reaches either.
@@ -2650,10 +2751,13 @@ For one parameter, a written, rest or array-pattern parameter gives no
 finding. A self-call that passes the parameter on at the same position is
 neutral and does not count; `ArgFact::Param` at another position is unknown.
 Each other call must give one value (`identical-argument`), or
-`ArgAt::Omitted` for an optional or defaulted parameter (`never-passed`). An
-omitted argument and a literal `undefined` are different. A `never-passed`
-subject with a neutral self-call gives no finding, because the recursion
-carries a value that the function made.
+`ArgAt::Omitted` for an optional or defaulted parameter (`never-passed`).
+When neither verdict applies and an identifier parameter has a default, if
+every counted call passes a non-`undefined` literal or an object literal, the
+rule reports `unused-default` with `evidence: None`. An omitted argument and
+a literal `undefined` are different, and both prevent `unused-default`. A
+`never-passed` subject with a neutral self-call gives no finding, because the
+recursion carries a value that the function made.
 
 `constant_parameter_values.rs` decides when two values are the same. A
 literal equals the same literal. An `ArgFact::Binding` resolves to a
@@ -2678,6 +2782,17 @@ self-call. The finding carries `option_key`, and `parameter_name`, `line` and
 A `constant-parameter` suppression on the line of the parameter, of the
 option key or of the function hides the finding. Calls from each module count, also from test
 files and unreachable files; `--production` drops test files at discovery.
+
+### Unused return keys
+
+`unused-return-key` uses the caller checks of `constant-parameter` before the minimum call count applies.
+A single caller can prove that it reads one key and ignores another.
+The detector combines the reads from all modules.
+It skips an async function if any caller reads its result without `await`.
+An explicit return type, type assertion or `satisfies` constraint can require a key. Fallow skips those objects but accepts `as const`.
+A read through `this` protects a key but cannot replace a caller read.
+If a caller invokes a method whose body Fallow cannot inspect, the method can read any key. Fallow skips that object.
+A suppression on the function or the key hides the finding.
 
 ## Framework and analysis regression boundaries
 
@@ -2884,10 +2999,10 @@ duplication analysis uses that parse (issue #5793):
   not fix, and the duplication parse does not. The program is the same,
   because the parser reports this case as a recoverable error.
 - `AnalysisSession::analyze_dead_code_sharing_parse` runs the duplication
-  analysis after the parse, on a helper thread beside the module graph and
-  the detectors. Its serial steps, such as the suffix array, then do not add
-  to the wall time. The cost is memory: the duplication tokens stay in memory
-  during the graph build. A session with a kept or a warm parse gives no
+  analysis after the parse. A run with its own Rayon pool schedules the work
+  in that pool. Other runs use a helper thread. The duplication analysis can
+  overlap the graph build and the detectors. The duplication tokens stay in
+  memory during the graph build. A session with a kept or a warm parse gives no
   tokens, and the duplication analysis tokenizes each file itself.
 - The duplication analysis takes the tokens of a file in this order: a token
   cache hit, the store, its own parse. The token cache records the time before

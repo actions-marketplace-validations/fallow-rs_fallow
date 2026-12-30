@@ -761,7 +761,6 @@ fn run_combined_with_project_artifacts(
         project.dead_code,
         super::dead_code::SessionDeadCodeRun {
             changed_files,
-            capture_unscoped_keys: false,
             start,
         },
     )?;
@@ -777,7 +776,7 @@ fn run_combined_with_project_artifacts(
             default_ignore_skips: project.default_ignore_skips,
             focused_on_changed_files: changed_files.is_some(),
             // The dead-code section of this run states them.
-            source_problems: crate::results::DuplicationSourceProblems::default(),
+            source_problems: None,
         },
         start,
     )?;
@@ -879,7 +878,6 @@ fn run_dead_code_with_optional_artifacts(
             super::dead_code::ResultFamily::All,
             super::dead_code::SessionDeadCodeRun {
                 changed_files: ctx.changed_files,
-                capture_unscoped_keys: false,
                 start: Instant::now(),
             },
         )?;

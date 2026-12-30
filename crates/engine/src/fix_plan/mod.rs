@@ -18,6 +18,7 @@ mod enum_members;
 mod erased_imports;
 mod excluded_importers;
 mod export_list;
+mod hidden_readers;
 mod patches;
 mod plan;
 mod script_binaries;
@@ -26,6 +27,7 @@ mod suggestion;
 mod unplanned;
 pub use document::plan_at;
 use exports::{ExportCandidates, blocked_export_names};
+pub use hidden_readers::HiddenReaders;
 use plan::FixPlan;
 pub use plan::{CapturedHashes, SkippedFile};
 use snapshot_input::{read_source_snapshot, withdraw_dropped_fixes};
@@ -33,6 +35,7 @@ use snapshot_input::{read_source_snapshot, withdraw_dropped_fixes};
 mod encoding;
 pub mod exports;
 mod snapshots;
+mod star_forwards;
 
 use encoding::bytes_with_optional_bom;
 pub use encoding::{EncodingError, EncodingMetadata, classify_source};
@@ -62,7 +65,8 @@ pub enum SkipReason {
     /// The file is generated code. Its generator writes the file again on its
     /// next run, so an edit of the file does not last.
     GeneratedSource,
-    /// A file outside the production scope imports this name.
+    /// A file outside the production scope uses this export, enum member or
+    /// package.
     TestImporters,
     /// An import that the caller cannot remove still needs this name.
     KeptImport,
@@ -140,6 +144,9 @@ pub struct GraphFacts {
     /// The local names that each file with unused exports imports from a
     /// project file, so the export fixer keeps the load of that file.
     pub project_locals: Vec<(PathBuf, String)>,
+    /// The unused exports that an unreachable file reads or that an
+    /// unresolved import can name. The fixer keeps them.
+    pub hidden_readers: HiddenReaders,
 }
 
 impl GraphFacts {
@@ -152,6 +159,7 @@ impl GraphFacts {
     ) -> Self {
         let mut re_exports = crate::module_graph::named_re_exports(graph);
         excluded_importers::include_star_exports(graph, &mut re_exports);
+        star_forwards::follow_star_forwards(graph, results, &mut re_exports);
         let export_paths: FxHashSet<&Path> = results
             .unused_exports
             .iter()
@@ -178,6 +186,7 @@ impl GraphFacts {
             imports,
             package_imports,
             project_locals,
+            hidden_readers: hidden_readers::hidden_readers(graph, results),
         }
     }
 }
@@ -249,6 +258,7 @@ impl<'a> PlanRequest<'a> {
             re_exports: Vec::new(),
             package_imports: Vec::new(),
             project_locals: Vec::new(),
+            hidden_readers: HiddenReaders::new(),
         };
         Self {
             root,
@@ -420,7 +430,7 @@ pub fn plan(opts: &PlanRequest<'_>) -> EditPlan {
 
     let config_position = fixes.len();
 
-    apply_unused_enum_member_fixes(&mut FixApplicationInput {
+    let enum_input = &mut FixApplicationInput {
         excluded: &excluded,
         root: opts.root,
         results,
@@ -429,7 +439,8 @@ pub fn plan(opts: &PlanRequest<'_>) -> EditPlan {
         output: opts.output,
         dry_run: opts.dry_run,
         fixes: &mut *fixes,
-    });
+    };
+    apply_unused_enum_member_fixes(enum_input, &graph_facts.hidden_readers);
 
     let catalog = catalog::apply_catalog_fixes(catalog::CatalogFixInput {
         root: opts.root,
@@ -548,6 +559,24 @@ struct FixApplicationInput<'a, 'reader> {
     fixes: &'a mut Vec<serde_json::Value>,
 }
 
+/// The files with an unresolved import, also when the rule severity, a
+/// suppression comment or the scope of the run hides the finding.
+fn unresolved_import_files(results: &AnalysisResults) -> FxHashSet<PathBuf> {
+    results
+        .unresolved_imports
+        .iter()
+        .map(|finding| &finding.import.path)
+        .chain(
+            results
+                .unresolved_import_facts
+                .iter()
+                .filter(|fact| fact.is_unresolved)
+                .map(|fact| &fact.path),
+        )
+        .cloned()
+        .collect()
+}
+
 fn apply_unused_export_fixes(
     input: &mut FixApplicationInput<'_, '_>,
     graph_facts: &GraphFacts,
@@ -566,12 +595,7 @@ fn apply_unused_export_fixes(
         },
         &candidates.test_imported,
     );
-    let unresolved_import_files: FxHashSet<PathBuf> = input
-        .results
-        .unresolved_imports
-        .iter()
-        .map(|finding| finding.import.path.clone())
-        .collect();
+    let unresolved_import_files = unresolved_import_files(input.results);
     exports::apply_export_fixes(&mut exports::ExportFixInput {
         root: input.root,
         exports_by_file: &candidates.by_file,
@@ -582,6 +606,7 @@ fn apply_unused_export_fixes(
         imports: &graph_facts.imports,
         package_imports: &graph_facts.package_imports,
         project_locals: &graph_facts.project_locals,
+        hidden_readers: &graph_facts.hidden_readers,
         plan: input.plan,
         output: input.output,
         dry_run: input.dry_run,
@@ -597,20 +622,27 @@ fn apply_unused_export_fixes(
 /// [`MutationEvidence::may_auto_apply_mutation`]; a finding that fails it never
 /// reaches the file grouping, and is reported as a withheld entry instead so
 /// the JSON stream says what was not done and why.
-fn apply_unused_enum_member_fixes(input: &mut FixApplicationInput<'_, '_>) {
+fn apply_unused_enum_member_fixes(
+    input: &mut FixApplicationInput<'_, '_>,
+    hidden_readers: &HiddenReaders,
+) {
     if input.results.unused_enum_members.is_empty() {
         return;
     }
     let mut enum_members_by_file: FxHashMap<PathBuf, Vec<&fallow_types::results::UnusedMember>> =
         FxHashMap::default();
     for finding in &input.results.unused_enum_members {
+        if finding.test_importers.is_some() {
+            push_test_read_enum_member_entry(input, &finding.member);
+            continue;
+        }
         if !finding.may_auto_apply_mutation() {
             push_withheld_enum_member_entry(input, finding);
             continue;
         }
         if input.excluded.withhold_member(
             input.root,
-            "remove_enum_member",
+            excluded_importers::REMOVE_ENUM_MEMBER,
             &finding.member,
             input.fixes,
         ) {
@@ -628,6 +660,7 @@ fn apply_unused_enum_member_fixes(input: &mut FixApplicationInput<'_, '_>) {
     let blocked = blocked_export_names(input.results);
     let foldable = |path: &Path, name: &str| {
         !blocked.contains(&(path, name))
+            && hidden_readers.get(path, name).is_none()
             && unused_exports
                 .values
                 .get(path)
@@ -643,6 +676,32 @@ fn apply_unused_enum_member_fixes(input: &mut FixApplicationInput<'_, '_>) {
         dry_run: input.dry_run,
         fixes: input.fixes,
     });
+}
+
+/// Emit the skip entry for an enum member that a test-side file reads.
+fn push_test_read_enum_member_entry(
+    input: &mut FixApplicationInput<'_, '_>,
+    member: &fallow_types::results::UnusedMember,
+) {
+    let relative = fallow_types::path_util::display_relative(input.root, &member.path);
+    if input.dry_run && !matches!(input.output, OutputFormat::Json) {
+        let text = format!(
+            "Would keep enum member in {relative}:{} `{}.{}`: a file that production mode excludes reads it",
+            member.line, member.parent_name, member.member_name,
+        );
+        input.plan.note(&member.path, member.line as usize, text);
+    }
+    input.fixes.push(serde_json::json!({
+        "type": excluded_importers::REMOVE_ENUM_MEMBER,
+        "path": relative,
+        "line": member.line,
+        "parent": member.parent_name,
+        "name": member.member_name,
+        "applied": false,
+        "skipped": true,
+        "skip_reason": SkipReason::TestImporters.as_wire_str(),
+        "help": plan::TEST_READ_MEMBER_HELP,
+    }));
 }
 
 /// Emit the skip entry for an enum member the gate withheld. Mirrors the

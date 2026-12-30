@@ -36,12 +36,14 @@ mod interface_types;
 pub(crate) mod react;
 mod react_declared_props;
 mod visit_impl;
+pub(crate) use visit_impl::visit_module_require::is_this_file_create_require_call;
 #[path = "visit_impl_worker_env.rs"]
 mod worker_env;
 pub(crate) use proof_sites::{BlockTypeBindings, BlockWrappers, root_value_wrapper_bindings};
 pub(crate) use record_extend::{extend_member_accesses, extend_whole_object_uses};
 pub(crate) use semantic_calls::mark_template_callers;
 pub(crate) use ssr_load_module::{ssr_load_module_call, ssr_load_module_source};
+pub(crate) use visit_impl::visit_computed_keys::string_literal_union;
 pub(crate) use visit_impl::{MAX_RECORDED_CHAIN_LINKS, SinkCalleeRoot, push_member_tag_accesses};
 
 use oxc_ast::ast::{
@@ -78,9 +80,14 @@ use import_index::{ImportIndex, ImportPresenceFlags, join_dot};
 use interface_types::InterfaceTypeLinks;
 use worker_env::WorkerEnvBodies;
 mod static_imports;
-use static_imports::collect_static_import_specifiers;
+use static_imports::{
+    all_static_import_branches, cache_busted_path, collect_static_import_specifiers,
+};
 
 pub(crate) const ROUTE_LOADER_DATA_OBJECT: &str = "$fallow.routeLoaderData";
+/// The modules that export `useLoaderData`.
+pub(crate) const ROUTE_LOADER_DATA_SOURCES: &[&str] =
+    &["react-router", "react-router-dom", "@remix-run/react"];
 const MAX_DIRECT_OBJECT_BINDING_MEMBER_ACCESSES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1141,14 +1148,23 @@ pub(crate) struct ModuleInfoExtractor {
     /// Depth inside `static` class methods, fields, or static blocks where
     /// `this` refers to the constructor rather than an instance.
     static_class_member_depth: usize,
+    /// Static `this.<path>` reads inside subclasses that also declare an
+    /// instance member with the same root name (issue #7995). Resolved after
+    /// the walk in `finalize_local_class_heritage` so unexported local base
+    /// classes resolve through their own bindings before falling back to an
+    /// exported or imported base class.
+    pending_static_super_member_accesses: Vec<(String, String, String)>,
+    pending_static_super_whole_object_uses: Vec<(String, String)>,
     class_super_stack: Vec<Option<ClassSuperEntry>>,
     /// Monotonic per-module class-scope id source: incremented each time a
     /// class body is entered so every class gets a unique id, paired with
     /// `class_scope_stack`. A `this.<field>` binding key is qualified with the
-    /// enclosing class's id (`this@<id>.<field>`) during the walk so two
-    /// classes declaring a same-named field do not collide in the module-flat
-    /// `binding_target_names` map; the qualifier is stripped back to `this.`
-    /// before ModuleInfo emission. See issue #1821 (Fix B).
+    /// enclosing class's id (`this@<id>.<field>` for instance members and
+    /// `this@<id>:static.<field>` for static members) during the walk so
+    /// sibling classes and static/instance members with the same name do not
+    /// collide in the module-flat `binding_target_names` map; the qualifier is
+    /// stripped back to `this.` before ModuleInfo emission. See issues #1821
+    /// (Fix B) and #7995.
     class_scope_counter: u32,
     /// Stack of active class-scope ids. The top is the enclosing class of the
     /// current walk position; `this.<field>` keys and receiver spellings are

@@ -29,12 +29,31 @@ use crate::MemberKind;
 /// 4075: store the low-signal test facts by default. An older cache holds them only for a
 /// project that turned the rule on.
 /// 4076: upgrade Oxc to 0.164 (`ToJsString` numeric key formatting and AST changes).
-pub const CACHE_VERSION: u32 = 4076;
+/// 4077: record the metadata type of a setter with a decorated parameter.
+/// 4078: store the DO NOT EDIT directive for text reports.
+/// 4079: record references in Svelte block defaults.
+/// 4080: record returned object keys and static reads of call results.
+/// 4081: refine Vue component-contract template shadowing, built-in tags,
+/// native `<component is>` selectors, and `defineProps` template credit.
+/// 4082: an `import()` with a run-time query on a static path, such as
+/// `` `./x.js?t=${Date.now()}` ``, records that path.
+/// 4083: record installed package paths and Express view engines.
+/// 4084: scope dotted JSX component escapes to their root bindings and escape
+/// expression and TypeScript namespace components.
+/// 4085: record Node executable paths and direct program argument forwarders.
+/// 4086: a constructor parameter with only `readonly` or `override` is a parameter property.
+/// 4087: separate static and instance `this.<member>` binding keys so static
+/// contexts do not credit same-named instance member types.
+/// 4088: link component contracts to the targets of `require` bindings.
+/// 4089: record the route loader data reads of a route component's props and of
+/// markup.
+pub const CACHE_VERSION: u32 = 4089;
 
 /// Duplication token cache version. Bump it when duplicate tokenization,
 /// normalization, or the on-disk token cache schema changes, and give the
 /// reason in the commit message and the CHANGELOG.
-pub const DUPLICATION_CACHE_VERSION: u32 = 4017;
+/// 4018: the new rule changes the indexes of cached suppressions.
+pub const DUPLICATION_CACHE_VERSION: u32 = 4018;
 
 /// Default maximum cache size (256 MB). Overridable per-project via
 /// `cache.maxSizeMb` in the config file or `FALLOW_CACHE_MAX_SIZE` env var.
@@ -94,10 +113,13 @@ assert_cached_type_size!(CachedNamespaceObjectAlias, 72);
 // older shape wrote does not decode, and the entry then parses again on each
 // run that reads call facts, so a shape change needs a `CACHE_VERSION` bump.
 assert_cached_type_size!(fallow_types::extract::FunctionContractFacts, 160);
-assert_cached_type_size!(fallow_types::extract::FunctionContract, 48);
+assert_cached_type_size!(fallow_types::extract::FunctionContract, 72);
+assert_cached_type_size!(fallow_types::extract::ReturnKey, 48);
+assert_cached_type_size!(fallow_types::extract::ReturnKeyRead, 32);
+assert_cached_type_size!(fallow_types::extract::ReturnKeyReads, 32);
 assert_cached_type_size!(fallow_types::extract::ParamFact, 56);
 assert_cached_type_size!(fallow_types::extract::OptionKeyFact, 48);
-assert_cached_type_size!(fallow_types::extract::FunctionCalls, 160);
+assert_cached_type_size!(fallow_types::extract::FunctionCalls, 192);
 assert_cached_type_size!(fallow_types::extract::CallSite, 48);
 assert_cached_type_size!(fallow_types::extract::ArgFact, 32);
 assert_cached_type_size!(fallow_types::extract::BindingArg, 24);

@@ -707,18 +707,45 @@ pub fn apply_scope(
     scope: &DeadCodeScope<'_>,
     config: &ResolvedConfig,
 ) {
+    apply_scope_with_moves(results, scope, config, false);
+}
+
+/// Narrow dead-code results to the scope, optionally keeping movable findings
+/// from other workspaces until move keys are collected.
+pub fn apply_scope_with_moves(
+    results: &mut AnalysisResults,
+    scope: &DeadCodeScope<'_>,
+    config: &ResolvedConfig,
+    keep_moves: bool,
+) {
     // The component scopes read source-owned enforcement (prop-drilling chains, thin
     // wrappers, duplicate prop shapes), so the severities must resolve before filtering.
     crate::effective_severity::apply_prop_drilling_severities(results, config);
     crate::effective_severity::apply_component_shape_severities(results, config);
     if let Some(roots) = scope.workspace_roots {
-        filter_to_workspaces(results, roots);
+        if keep_moves {
+            crate::audit::audit_moved::preserve_movable(results, |r| {
+                filter_to_workspaces(r, roots);
+            });
+        } else {
+            filter_to_workspaces(results, roots);
+        }
     }
     if let Some(changes) = scope.changes {
         changes.retain_dead_code(results);
     }
     if let Some((diff, root)) = scope.diff {
-        crate::diff_scope::filter_dead_code_by_diff(results, diff, root);
+        let narrow = |results: &mut AnalysisResults| {
+            crate::diff_scope::filter_dead_code_by_diff(results, diff, root);
+        };
+        if scope
+            .changes
+            .is_some_and(ChangeScope::keeps_compared_findings)
+        {
+            crate::audit::audit_keys::keeping_compared_findings(results, narrow);
+        } else {
+            narrow(results);
+        }
     }
     if let Some(files) = scope.files {
         filter_by_changed_files(results, files);
@@ -1094,6 +1121,12 @@ fn apply_component_dead_code_override_rules(
             .constant_parameters
             != Severity::Off
     });
+    results.unused_return_keys.retain(|p| {
+        config
+            .resolve_rules_for_path(&p.key.path)
+            .unused_return_keys
+            != Severity::Off
+    });
     results.unused_component_emits.retain(|e| {
         config
             .resolve_rules_for_path(&e.emit.path)
@@ -1319,6 +1352,9 @@ fn clear_base_component_dead_code(results: &mut AnalysisResults, rules: &RulesCo
     }
     if rules.constant_parameters == Severity::Off {
         results.constant_parameters.clear();
+    }
+    if rules.unused_return_keys == Severity::Off {
+        results.unused_return_keys.clear();
     }
     if rules.unused_component_emits == Severity::Off {
         results.unused_component_emits.clear();

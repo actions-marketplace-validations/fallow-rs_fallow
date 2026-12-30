@@ -179,6 +179,7 @@ pub mod editor_results {
     pub use fallow_types::results::{
         ConstantParameter, ConstantParameterCallSite, ConstantParameterFinding,
         ConstantParameterReason, ConstantParameterValue, ConstantParameterValueKind,
+        UnusedReturnKey, UnusedReturnKeyFinding,
     };
     pub use fallow_types::results::{DuplicateExportAlias, DuplicateExportAliasLocation};
     pub use fallow_types::results::{
@@ -748,6 +749,9 @@ impl EditorAnalysisOutput {
         self.graph_facts
             .imports
             .extend(output.dead_code.graph_facts.imports);
+        self.graph_facts
+            .hidden_readers
+            .extend(output.dead_code.graph_facts.hidden_readers);
     }
 
     /// Merge another dead-code results set into this one.

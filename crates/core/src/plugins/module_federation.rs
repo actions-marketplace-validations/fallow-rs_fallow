@@ -180,7 +180,7 @@ impl ConfigLocation<'_> {
                 break;
             }
             let manifest = current.join("package.json");
-            if manifest.is_file() {
+            if crate::discover::project_read::is_probed_file_if_cached(&manifest) {
                 return manifest;
             }
             directory = current.parent();
@@ -485,12 +485,10 @@ fn apply(
 
 fn push_exposed_entry_patterns(result: &mut PluginResult, target: &str, base: &Path, root: &Path) {
     let trimmed = target.trim();
-    if trimmed.is_empty() || trimmed.contains(':') {
+    if trimmed.is_empty() || super::config_modules::has_scheme(trimmed) {
         return;
     }
-    let Some(normalized) = config_parser::normalize_config_path(trimmed, base, root)
-        .or_else(|| config_parser::parent_relative_config_path(trimmed, base, root))
-    else {
+    let Some(normalized) = super::config_modules::path_from_root(trimmed, base, root) else {
         return;
     };
     // An entry pattern is compiled as a glob, while a target is a literal path.

@@ -7074,6 +7074,10 @@
           "type": "integer",
           "description": "Parameters that each visible call passes in one way, for manual review.\nAbsent while zero, so a run with the opt-in rule off keeps its shape."
         },
+        "unused_return_keys": {
+          "type": "integer",
+          "description": "Keys that no caller reads on a returned object."
+        },
         "unused_component_emits": {
           "type": "integer",
           "description": "Vue `<script setup>` emits emitted nowhere inside their own SFC."
@@ -8240,6 +8244,13 @@
           },
           "description": "Parameters that each visible call passes in one way. Off by default."
         },
+        "unused_return_keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnusedReturnKeyFinding"
+          },
+          "description": "Keys that no caller reads on a returned object. Off by default."
+        },
         "unused_component_emits": {
           "type": "array",
           "items": {
@@ -8886,6 +8897,11 @@
           "type": "string",
           "const": "review-constant-parameter",
           "description": "Review the calls, the default and the intent of a parameter that each\ncall passes in one way (manual; used by constant-parameter findings)."
+        },
+        {
+          "type": "string",
+          "const": "review-unused-return-key",
+          "description": "Check the value of an unread key for side effects."
         },
         {
           "type": "string",
@@ -9838,7 +9854,7 @@
         {
           "type": "string",
           "const": "new-only",
-          "description": "Fail only on findings introduced by the current change, determined by comparing against a base snapshot (default). Unused files or exports outside the changed files still count if the base snapshot did not report them."
+          "description": "Fail only on findings introduced by the current change, determined by comparing against a base snapshot (default). Dead-code findings outside the changed files still count if the base snapshot did not report them."
         },
         {
           "type": "string",
@@ -10556,6 +10572,10 @@
         "affected_tests": {
           "description": "Advisory test selection for a diff; present for `--affected-tests`.",
           "$ref": "#/definitions/AffectedTestsListing"
+        },
+        "workflow_paths": {
+          "description": "The runtime imports that a GitHub Actions path filter misses; present\nfor `--workflow-paths`.",
+          "$ref": "#/definitions/WorkflowPathsListing"
         },
         "workspace_count": {
           "type": "integer",
@@ -13031,6 +13051,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -13117,6 +13148,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -13203,6 +13245,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -13283,6 +13336,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A member's usage\nis collected by walking the member accesses of every module the run\nparsed, so a member whose only reference lives in a file the run never\nread reads as unused exactly like an export does. Sorted,\ndeduplicated, and omitted from the wire when empty. Never gates the\nfinding; it does withhold the `remove-enum-member` mutation."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that read this member. The\nsame rule as [`UnusedExportFinding::test_importers`] applies, and the\n`remove-enum-member` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -13950,7 +14014,7 @@
         "locations",
         "actions"
       ],
-      "description": "Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to\nthree actions in position-locked order: an `add-to-config` `ignoreExports`\nsnippet (only when `locations[]` carries at least one path) followed by\nthe `remove-duplicate` fix and the multi-location suppress.\n\nThe `add-to-config` action sits at position 0 because the documented\nprimary slot points at the safe, non-destructive path: the shadcn /\nRadix / bits-ui namespace-barrel case where every `index.*` reexports\nthe directory's neighbours. The `remove-duplicate` fix stays as the\nsecondary so consumers that pattern-match on `actions[0].type` for\n\"primary fix\" never propose deletion of an intentional barrel surface."
+      "description": "Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to\nthree actions in position-locked order: an `add-to-config` `ignoreExports`\nsnippet for the duplicate name (only when `locations[]` carries at least\none path and the name is not the `*` wildcard) followed by\nthe `remove-duplicate` fix and the multi-location suppress.\n\nThe `add-to-config` action sits at position 0 because the documented\nprimary slot points at the safe, non-destructive path: the shadcn /\nRadix / bits-ui namespace-barrel case where every `index.*` reexports\nthe directory's neighbours. The `remove-duplicate` fix stays as the\nsecondary so consumers that pattern-match on `actions[0].type` for\n\"primary fix\" never propose deletion of an intentional barrel surface."
     },
     "UnusedCatalogEntryFinding": {
       "type": "object",
@@ -17347,6 +17411,10 @@
           },
           "description": "Opt-in attack-surface inventory from untrusted entry points to reachable\nsinks. Present only when `--surface` was requested."
         },
+        "matches_without_source_evidence": {
+          "type": "integer",
+          "description": "Fallow omitted these matches because they lack source evidence.\nUse `--candidates` to include them. Older reports omit this field."
+        },
         "unresolved_edge_files": {
           "type": "integer",
           "description": "In-band blind spot: number of `\"use client\"` files whose transitive\nimport cone contains a dynamic `import()` the reachability BFS could not\nfollow. A leak hidden behind such an edge would not be reported, so a\nzero finding count with a non-zero value here is NOT a clean bill."
@@ -18800,6 +18868,10 @@
         "by_runtime_state": {
           "description": "Fixed runtime coverage counts for runtime-state triage signals.",
           "$ref": "#/definitions/SecurityRuntimeStateCounts"
+        },
+        "matches_without_source_evidence": {
+          "type": "integer",
+          "description": "Fallow omitted these matches because they lack source evidence.\nUse `--candidates` to include them. Older reports omit this field."
         },
         "unresolved_edge_files": {
           "type": "integer",
@@ -20736,6 +20808,13 @@
         "summary": {
           "description": "Project-wide CSS aggregates across every analyzed stylesheet.",
           "$ref": "#/definitions/CssAnalyticsSummary"
+        },
+        "unreferenced_custom_properties": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnreferencedCustomProperty"
+          },
+          "description": "Custom properties with no observed CSS reference, sorted by name.\nDynamic or external consumers can still read them."
         },
         "scoped_unused": {
           "type": "array",
@@ -24774,6 +24853,13 @@
           },
           "description": "Callee chain hops (down) resolved to an import-symbol edge. Present only\nwhen `--callees` was requested."
         },
+        "callees_omitted": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Number of resolved hops beyond the limit. Absent when the list is complete."
+        },
         "unresolved_callees": {
           "type": [
             "array",
@@ -24798,6 +24884,20 @@
         "reason": {
           "type": "string",
           "description": "A human-readable summary of the trace outcome."
+        },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on this answer. A complete answer omits this field."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
         },
         "kind": {
           "type": "string",
@@ -28574,6 +28674,20 @@
           ],
           "description": "Exact checker-backed references when type-aware tracing is enabled."
         },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on a verdict of no use. A known use does not prove that the trace lists every reference."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
+        },
         "kind": {
           "type": "string",
           "const": "trace",
@@ -28771,6 +28885,20 @@
           ],
           "description": "Exact checker-backed member references when type-aware tracing is enabled."
         },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on this answer. A complete answer omits this field."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
+        },
         "kind": {
           "type": "string",
           "const": "trace",
@@ -28885,6 +29013,20 @@
             "$ref": "#/definitions/TraceSource"
           },
           "description": "The configs that make this file an entry point through Module\nFederation `exposes`, one per config. Absent when no Federation config\nexposes the file (issue #2796)."
+        },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on this answer. A complete answer omits this field."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
         },
         "kind": {
           "type": "string",
@@ -29089,6 +29231,20 @@
           ],
           "description": "How the code uses each imported name of the dependency. Present on\n`fallow trace --dependency`, and on the MCP `trace` tool with `kind: \"dependency\"`\nwhen a usage parameter is set. Absent on\n`fallow dead-code --trace-dependency`. The object has its own\n`schema_version`."
         },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on a verdict of no use, including a declaration in `unused_in`.\nA known use does not prove that the trace lists every importer."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
+        },
         "kind": {
           "type": "string",
           "const": "trace",
@@ -29289,6 +29445,20 @@
             "$ref": "#/definitions/ImpactClosureGap"
           },
           "description": "Coordination gaps between the seed and consumers."
+        },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on this answer. A complete answer omits this field."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
         },
         "kind": {
           "type": "string",
@@ -32219,6 +32389,20 @@
         "reason": {
           "type": "string",
           "description": "Human-readable summary of the outcome."
+        },
+        "reachability_caveats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReachabilityCaveat"
+          },
+          "description": "Limits on this answer. A complete answer omits this field."
+        },
+        "unread_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Up to 20 project-relative paths that the analysis did not read in full."
         },
         "kind": {
           "type": "string",
@@ -42389,7 +42573,7 @@
         {
           "type": "string",
           "const": "unused-default",
-          "description": "The parameter has a default, and each call passes a value whose type\nexcludes `undefined`, so the default never applies. Only type-aware\nmode reports this reason."
+          "description": "The parameter has a default, and each call passes a value that cannot\nbe `undefined`, so the default never applies. Syntactic analysis reports\nthis when each call passes a defined literal or object literal;\ntype-aware mode also reports it when non-literal arguments have types\nthat exclude `undefined`."
         }
       ],
       "description": "Why the rule reports a parameter."
@@ -44224,7 +44408,7 @@
         "files",
         "remaining"
       ],
-      "description": "The reachable files outside the production scope that import an export."
+      "description": "The reachable files outside the production scope that use an export, an enum\nmember or a package."
     },
     "TestOnlyExportFinding": {
       "type": "object",
@@ -48566,11 +48750,11 @@
         },
         "skipped_test_importers": {
           "type": "integer",
-          "description": "Export removals withheld in production mode because a reachable test,\nstory, fixture or other file outside the production scope imports the\nexport: the removal would break that import. Each withheld export is a\n`remove_export` entry with `skip_reason: \"test_importers\"`, so this\ncounts exports, not files. Intentional and exit-code-neutral."
+          "description": "Export, enum member and dependency removals withheld in production mode\nbecause a reachable test, story, fixture or other file outside the\nproduction scope uses the export, member or package: the removal would\nbreak that file. Each withheld removal is a `remove_export`,\n`remove_enum_member` or `remove_dependency` entry with\n`skip_reason: \"test_importers\"`, so this counts removals, not files.\nIntentional and exit-code-neutral."
         },
         "skipped_kept_imports": {
           "type": "integer",
-          "description": "Export removals withheld because a file imports the export without a\nread of the binding, and the run cannot remove that import binding:\nthe kept import would name a declaration that is no longer exported.\nEach withheld export is a `remove_export` entry with\n`skip_reason: \"kept_import\"`, so this counts exports, not files.\nIntentional and exit-code-neutral."
+          "description": "Export removals withheld because an import that stays needs the\nexport: a binding without a read that the run cannot remove, an import\nin an unreachable file, or an unresolved import that can name the\nexport. The import would name a declaration that is no longer exported.\nEach withheld export is a `remove_export` entry with\n`skip_reason: \"kept_import\"`, so this counts exports, not files.\nIntentional and exit-code-neutral."
         },
         "skipped_excluded_importers": {
           "type": "integer",
@@ -50284,6 +50468,10 @@
         "affected_tests": {
           "description": "Advisory test selection for a diff; present for `--affected-tests`.",
           "$ref": "#/definitions/AffectedTestsListing"
+        },
+        "workflow_paths": {
+          "description": "The runtime imports that a GitHub Actions path filter misses; present\nfor `--workflow-paths`.",
+          "$ref": "#/definitions/WorkflowPathsListing"
         },
         "workspace_count": {
           "type": "integer",
@@ -56370,6 +56558,306 @@
       ],
       "description": "Wire-shape envelope for a [`MissingUniqueConstraint`] finding under the\n`missing_unique_constraints` key."
     },
+    "WorkflowPathsListing": {
+      "type": "object",
+      "properties": {
+        "filter_count": {
+          "type": "integer",
+          "description": "Number of path filters in the workflow files. Events of one workflow\nwith equal patterns count as one filter. A file that is not valid YAML\nadds a row to `skipped`, but no filter to this count."
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkflowPathGapOutput"
+          },
+          "description": "The filters that select most of the dependencies of their code and\nmiss some, sorted by workflow and line."
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SkippedWorkflowFilterOutput"
+          },
+          "description": "The filters without a verdict, and the reason, sorted by workflow and\nline. A filter that misses no import is in neither list."
+        }
+      },
+      "required": [
+        "filter_count",
+        "gaps",
+        "skipped"
+      ],
+      "description": "`workflow_paths` block of `fallow project info --workflow-paths --format json`."
+    },
+    "WorkflowPathGapOutput": {
+      "type": "object",
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "description": "Root-relative path of the workflow file."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The events that use this filter: `push`, `pull_request` or\n`pull_request_target`."
+        },
+        "line": {
+          "type": "integer",
+          "description": "1-based line of the `paths` key of the first event."
+        },
+        "covered_count": {
+          "type": "integer",
+          "description": "Number of dependencies that the filter selects: files that selected\ncode imports directly and that another pattern of the filter selects."
+        },
+        "missed_count": {
+          "type": "integer",
+          "description": "Number of rows in `missed_files`."
+        },
+        "missed_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MissedWorkflowFileOutput"
+          },
+          "description": "The files that selected code imports directly at runtime and that the\nfilter does not select, sorted by path. For `events`, a change of only\nthese files starts no run."
+        },
+        "transitive_missed_count": {
+          "type": "integer",
+          "description": "Number of files that the filter does not select and that load only\nthrough `missed_files`."
+        }
+      },
+      "required": [
+        "workflow",
+        "events",
+        "line",
+        "covered_count",
+        "missed_count",
+        "missed_files",
+        "transitive_missed_count"
+      ],
+      "description": "One filter of [`WorkflowPathsListing::gaps`]."
+    },
+    "MissedWorkflowFileOutput": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Root-relative path of the file that the filter does not select."
+        },
+        "imported_by": {
+          "type": "string",
+          "description": "Root-relative path of the first file, by path, that the filter\nselects and that imports `path`."
+        }
+      },
+      "required": [
+        "path",
+        "imported_by"
+      ],
+      "description": "One row of [`WorkflowPathGapOutput::missed_files`]."
+    },
+    "SkippedWorkflowFilterOutput": {
+      "type": "object",
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "description": "Root-relative path of the workflow file."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The events that use this filter. Empty for `invalid-yaml`."
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "1-based line of the filter key of the first event. `null` for\n`invalid-yaml`."
+        },
+        "reason": {
+          "description": "Why the filter has no verdict.",
+          "$ref": "#/definitions/WorkflowFilterSkipReason"
+        },
+        "covered_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Number of dependencies that the filter selects, as in\n[`WorkflowPathGapOutput::covered_count`]. `null` when `missed_count`\nis `null`."
+        },
+        "missed_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Number of files that selected code imports directly at runtime and\nthat the filter does not select. `null` when fallow did not compare\nthe filter with the imports."
+        }
+      },
+      "required": [
+        "workflow",
+        "events",
+        "reason"
+      ],
+      "description": "One row of [`WorkflowPathsListing::skipped`]."
+    },
+    "WorkflowFilterSkipReason": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "suppressed",
+          "description": "A `# fallow-ignore-next-line workflow-path-gap` comment is on the line\nbefore the filter of one of its events."
+        },
+        {
+          "type": "string",
+          "const": "narrow",
+          "description": "The filter misses at least as many dependencies as it selects, so it\nis narrow on purpose. A filter that selects only the folder of a\npackage is the usual case."
+        },
+        {
+          "type": "string",
+          "const": "excluded-by-pattern",
+          "description": "Each missed import matches a `paths-ignore` pattern or a `!` pattern,\nso the workflow excludes it on purpose."
+        },
+        {
+          "type": "string",
+          "const": "unsupported-pattern",
+          "description": "A pattern has a form that the GitHub documentation does not define,\nfor example `!` in `paths-ignore`."
+        },
+        {
+          "type": "string",
+          "const": "invalid-filter",
+          "description": "GitHub does not accept the filter: `paths` and `paths-ignore` for one\nevent, a list with only `!` patterns, or a value that is not a list of\nstrings."
+        },
+        {
+          "type": "string",
+          "const": "tags-only",
+          "description": "The `push` event has a tag filter and no branch filter. GitHub does\nnot read path filters for a push of a tag, so the filter has no effect."
+        },
+        {
+          "type": "string",
+          "const": "invalid-yaml",
+          "description": "The workflow file is not valid YAML in UTF-8."
+        }
+      ],
+      "description": "Why [`WorkflowPathsListing::skipped`] has a filter."
+    },
+    "UnusedReturnKeyFinding": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File of the function."
+        },
+        "function_name": {
+          "type": "string",
+          "description": "Local name of the function."
+        },
+        "key_name": {
+          "type": "string",
+          "description": "Property name in the returned object."
+        },
+        "line": {
+          "type": "integer",
+          "description": "One-based line of the key."
+        },
+        "col": {
+          "type": "integer",
+          "description": "Zero-based byte column of the key."
+        },
+        "finding_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Stable identity of the file, function and key."
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FindingAction"
+          },
+          "description": "Manual review and line suppression."
+        },
+        "introduced": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuditIntroduced"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Audit evidence for a new finding."
+        },
+        "effective_severity": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EffectiveSeverity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Severity after file overrides."
+        }
+      },
+      "required": [
+        "path",
+        "function_name",
+        "key_name",
+        "line",
+        "col",
+        "actions"
+      ],
+      "description": "A returned key needs manual review because its value can have side effects."
+    },
+    "UnreferencedCustomProperty": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case-sensitive CSS name including the leading dashes."
+        },
+        "declarations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CssPropertyLocation"
+          },
+          "description": "Distinct declaration sites sorted by path and line."
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CssCandidateAction"
+          },
+          "description": "Read-only checks before removing the property."
+        }
+      },
+      "required": [
+        "name",
+        "declarations",
+        "actions"
+      ],
+      "description": "A custom property to review across themes. This does not affect the grade."
+    },
+    "CssPropertyLocation": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Project-relative stylesheet path with forward slashes."
+        },
+        "line": {
+          "type": "integer",
+          "description": "One-based declaration line. Decoded escapes and generated CSS can use the enclosing rule line."
+        }
+      },
+      "required": [
+        "path",
+        "line"
+      ],
+      "description": "A location defining a CSS custom property."
+    },
     "FindingLocation": {
       "type": "object",
       "properties": {
@@ -56911,6 +57399,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -56982,6 +57481,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -57053,6 +57563,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A dependency is\nreported unused when NO module in the project imports its specifier,\nso a module that parsed with errors can hide the import that would\nhave credited the package. Sorted, deduplicated, and omitted from the\nwire when empty. Never gates the finding, though `fallow fix`\nwithholds the `remove-dependency` write while a caveat stands."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that import this package.\nThe same rule as [`UnusedExportFinding::test_importers`] applies, and\nthe `remove-dependency` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -57118,6 +57639,17 @@
             "$ref": "#/definitions/ReachabilityCaveat"
           },
           "description": "Advisory caveats on the verdict behind this finding. A member's usage\nis collected by walking the member accesses of every module the run\nparsed, so a member whose only reference lives in a file the run never\nread reads as unused exactly like an export does. Sorted,\ndeduplicated, and omitted from the wire when empty. Never gates the\nfinding; it does withhold the `remove-enum-member` mutation."
+        },
+        "test_importers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestImporters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Production mode only: the test-side files that read this member. The\nsame rule as [`UnusedExportFinding::test_importers`] applies, and the\n`remove-enum-member` action is not auto-fixable when the field is\npresent."
         }
       },
       "required": [
@@ -58102,7 +58634,7 @@
         "export_name",
         "locations"
       ],
-      "description": "Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to\nthree actions in position-locked order: an `add-to-config` `ignoreExports`\nsnippet (only when `locations[]` carries at least one path) followed by\nthe `remove-duplicate` fix and the multi-location suppress.\n\nThe `add-to-config` action sits at position 0 because the documented\nprimary slot points at the safe, non-destructive path: the shadcn /\nRadix / bits-ui namespace-barrel case where every `index.*` reexports\nthe directory's neighbours. The `remove-duplicate` fix stays as the\nsecondary so consumers that pattern-match on `actions[0].type` for\n\"primary fix\" never propose deletion of an intentional barrel surface."
+      "description": "Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to\nthree actions in position-locked order: an `add-to-config` `ignoreExports`\nsnippet for the duplicate name (only when `locations[]` carries at least\none path and the name is not the `*` wildcard) followed by\nthe `remove-duplicate` fix and the multi-location suppress.\n\nThe `add-to-config` action sits at position 0 because the documented\nprimary slot points at the safe, non-destructive path: the shadcn /\nRadix / bits-ui namespace-barrel case where every `index.*` reexports\nthe directory's neighbours. The `remove-duplicate` fix stays as the\nsecondary so consumers that pattern-match on `actions[0].type` for\n\"primary fix\" never propose deletion of an intentional barrel surface."
     },
     "DuplicateExportAliasFindingDetails": {
       "type": "object",
@@ -59348,6 +59880,61 @@
         "explanation"
       ],
       "description": "Wire-shape envelope for a [`ConstantParameter`] finding. No action is\nauto-fixable: a change of the function and each call is a refactor that\nneeds the tests, and a default that differs from the constant can change\nbehavior."
+    },
+    "UnusedReturnKeyFindingDetails": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File of the function."
+        },
+        "function_name": {
+          "type": "string",
+          "description": "Local name of the function."
+        },
+        "key_name": {
+          "type": "string",
+          "description": "Property name in the returned object."
+        },
+        "line": {
+          "type": "integer",
+          "description": "One-based line of the key."
+        },
+        "col": {
+          "type": "integer",
+          "description": "Zero-based byte column of the key."
+        },
+        "introduced": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuditIntroduced"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Audit evidence for a new finding."
+        },
+        "effective_severity": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EffectiveSeverity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Severity after file overrides."
+        }
+      },
+      "required": [
+        "path",
+        "function_name",
+        "key_name",
+        "line",
+        "col"
+      ],
+      "description": "A returned key needs manual review because its value can have side effects."
     },
     "UnusedComponentEmitFindingDetails": {
       "type": "object",
@@ -62266,6 +62853,45 @@
             },
             "details": {
               "$ref": "#/definitions/ConstantParameterFindingDetails"
+            }
+          },
+          "required": [
+            "rule",
+            "finding_id",
+            "severity",
+            "location",
+            "actions",
+            "details"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rule": {
+              "const": "unused-return-key"
+            },
+            "finding_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "location": {
+              "$ref": "#/definitions/FindingLocation"
+            },
+            "severity": {
+              "$ref": "#/definitions/EffectiveSeverity"
+            },
+            "actions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/FindingAction"
+              },
+              "description": "Manual review and line suppression."
+            },
+            "attribution": {
+              "type": "object"
+            },
+            "details": {
+              "$ref": "#/definitions/UnusedReturnKeyFindingDetails"
             }
           },
           "required": [

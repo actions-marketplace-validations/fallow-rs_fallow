@@ -667,9 +667,9 @@ fn residual_skip_warnings(input: &FixJsonOutput<'_>, catalog_skipped: usize) -> 
         SkipWarning {
             count: input.skipped_test_importers,
             prefix: "Kept ",
-            singular: "unused export",
-            plural: "unused exports",
-            suffix: " that a test, story, fixture or other file outside the production scope imports. Removing them would break that import. Change or remove the import first (run with --format json for each entry), then re-run `fallow fix --production`.",
+            singular: "unused export, enum member or dependency",
+            plural: "unused exports, enum members or dependencies",
+            suffix: " that a test, story, fixture or other file outside the production scope uses. Removing them would break that file. Change or remove the use first (run with --format json for each entry), then re-run `fallow fix --production`.",
         },
         SkipWarning {
             count: input.skipped_excluded_importers,
@@ -683,7 +683,7 @@ fn residual_skip_warnings(input: &FixJsonOutput<'_>, catalog_skipped: usize) -> 
             prefix: "Kept ",
             singular: "unused export",
             plural: "unused exports",
-            suffix: " that a file still imports without a read of the binding, where fix cannot remove that import. Remove the import, and each `export { }` entry that uses it, by hand (run with --format json for each entry), then re-run `fallow fix`.",
+            suffix: " that an import still needs, where fix cannot change that import. Run with `--format json` to see the reason and the next step for each entry.",
         },
     ]
 }

@@ -36,10 +36,15 @@ pub use fallow_core::plugins::types_package_target;
 
 // Discovery vocabulary owned by the surviving core walk, re-exported so the
 // engine boundary keeps one definition per constant.
+pub use fallow_core::analyze::removed_member_exemptions;
+pub use fallow_core::analyze::runtime_cycles;
+pub use fallow_core::analyze::{EnumMemberTarget, enum_member_readers};
 pub use fallow_core::discover::ALLOWED_HIDDEN_DIRS;
 pub use fallow_core::discover::PRODUCTION_EXCLUDE_PATTERNS;
 pub use fallow_core::discover::SOURCE_EXTENSIONS;
 pub use fallow_core::test_side::TestSideMatcher;
+pub use fallow_core::workflow_paths::read_workflow_files;
+pub use fallow_core::workflow_paths::runtime_imports;
 
 pub use fallow_core::ProgressReporter;
 pub use fallow_core::discover::ListingScope;
@@ -400,7 +405,7 @@ pub fn prepare_dead_code_backend_prelude<'a>(
 }
 
 /// Prepare the same prelude as [`prepare_dead_code_backend_prelude`], with
-/// the script stage on a helper thread beside plugin detection.
+/// the script stage beside plugin detection.
 pub fn prepare_dead_code_backend_prelude_beside<'a>(
     _scopes: &AnalysisReadScopes,
     config: &'a ResolvedConfig,
@@ -750,6 +755,16 @@ fn pipeline_counters(
     }
 }
 
+/// How Mocha reads a file in its test directories.
+pub enum MochaSelection {
+    /// The test file declares tests with calls.
+    Calls,
+    /// The test file exports a suite.
+    Exports,
+    /// All applicable configs exclude the file.
+    Excluded,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BackendAggregatedPluginResult {
     inner: fallow_core::plugins::AggregatedPluginResult,
@@ -807,6 +822,33 @@ impl BackendAggregatedPluginResult {
             .iter()
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    pub(crate) fn mocha_in_package(&self, package: &str) -> bool {
+        self.inner
+            .active_plugin_scopes
+            .iter()
+            .any(|(name, scope)| name == "mocha" && scope == package)
+    }
+
+    pub fn is_mocha_ordered_file(&self, path: &Path) -> bool {
+        self.inner
+            .mocha_files
+            .iter()
+            .any(|files| files.ordered.iter().any(|file| file == path))
+    }
+
+    pub fn mocha_selection(&self, path: &Path) -> MochaSelection {
+        let mut selection = None;
+        for files in &self.inner.mocha_files {
+            match files.selects(path) {
+                Some(true) if files.exports => return MochaSelection::Exports,
+                Some(true) => selection = Some(MochaSelection::Calls),
+                Some(false) if selection.is_none() => selection = Some(MochaSelection::Excluded),
+                _ => {}
+            }
+        }
+        selection.unwrap_or(MochaSelection::Calls)
     }
 
     /// The source files that a test runner alias names as its replacement,

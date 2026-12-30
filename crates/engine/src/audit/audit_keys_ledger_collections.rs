@@ -61,6 +61,7 @@ macro_rules! for_each_ledger_collection {
                 unused_component_props,
                 absent_component_props,
                 constant_parameters,
+                unused_return_keys,
                 unused_component_emits,
                 unused_component_inputs,
                 unused_component_outputs,
@@ -91,9 +92,12 @@ macro_rules! for_each_ledger_collection {
                 export_usages: _export_usages,
                 signature_backed_types: _signature_backed_types,
                 analysis_dependency_credits: _analysis_dependency_credits,
+                unresolved_import_facts: _unresolved_import_facts,
+                unread_sources: _,
                 entry_point_summary: _entry_point_summary,
                 render_fan_in: _render_fan_in,
                 react_component_intel: _react_component_intel,
+                generated_files: _,
                 semantic_reachable_files: _,
                 semantic_test_side_files: _,
                 semantic_framework_contracts: _semantic_framework_contracts,
@@ -159,6 +163,7 @@ macro_rules! for_each_ledger_collection {
             $apply!(unused_component_props, "unused_component_props");
             $apply!(absent_component_props, "absent_component_props");
             $apply!(constant_parameters, "constant_parameters");
+            $apply!(unused_return_keys, "unused_return_keys");
             $apply!(unused_component_emits, "unused_component_emits");
             $apply!(unused_component_inputs, "unused_component_inputs");
             $apply!(unused_component_outputs, "unused_component_outputs");

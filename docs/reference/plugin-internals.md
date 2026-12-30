@@ -119,6 +119,12 @@ Fallow does not report its exports. Dead code and duplication use the same
 dialect. `VueScriptBlocks` selects `<script>` and `<script setup>` blocks.
 `Mdx` selects top-level MDX statements. Both ignore fenced examples.
 
+Docusaurus selects `.md` pages under its content roots, including localized
+and versioned content. If `markdown.format` is `md` or `detect`, Fallow skips
+these pages. Fallow uses the site format and does not read page overrides
+from the front matter. The site package supplies the dependencies for pages
+in a sibling directory. Other Markdown files stay outside the source set.
+
 ## File probes in a workspace run
 
 The registry runs the plugins one time for each workspace package. A large
@@ -264,10 +270,12 @@ A plugin with more detail also has its own section in this file.
   - The request config path in a `createNextIntlPlugin` call of `next-intl/plugin` is a used file.
   - The string plugins of the `@next/mdx` factory are used dependencies with `@mdx-js/loader`. They get no credit when `experimental.mdxRs` is on or not static, because the Rust compiler loads no JavaScript plugin. A package in `options.providerImportSource` is a used dependency. Without that option, `@mdx-js/react` gets credit when the project has no `mdx-components` file.
   - `experimental.adapterPath` replaces `adapterPath`. A string names a package. A local file needs an absolute path, such as `path.join(__dirname, "adapter.js")`. The modules in `instrumentationClientInject` and `instrumentationInject` are used packages or files.
-- **Astro**: `srcDir`, `fetchFile`, Starlight `components` and `customCss`, and `vite.resolve.alias`.
+- **Astro**: `srcDir`, `fetchFile`, Starlight `components`, `customCss` and `routeMiddleware`, and `vite.resolve.alias`.
   - `srcDir` moves each static pattern below `src`. See "Source locations that a config moves".
   - The default export of `fetch.*` in the source directory is the request handler of Astro 7. `fetchFile` names another file, and `null` turns it off. Astro 6 uses `experimental.advancedRouting`, with `app.*` as the default. Earlier versions have no request handler.
   - The `layout` in the frontmatter of a Markdown or MDX page is a used file. Without a config file, the package hook reads the pages in `src`.
+  - Each `routeMiddleware` path of Starlight, a string or an array item, is a runtime entry that credits `onRequest`. Another export of that file is still reported. A package specifier is a used dependency.
+  - `ec.config.mjs` at the package root and its default export are used when the `package.json` of that package depends on `@astrojs/starlight` or `astro-expressive-code`.
 - **Markdoc for Astro** (`@astrojs/markdoc`): keeps `markdoc.config.{js,mjs,mts,ts}` used and credits the package imports of the config. A config below the package root is not read, because Astro does not load it.
   - Each `component(path, name)` call of `@astrojs/markdoc/config` credits the export `name`, or the default export, of its file. Another export of that file is still reported. A `name` that is not a string literal credits each export.
   - A path that is not relative is a `paths` alias of the tsconfig or a package. A Vite alias from the Astro config stays unread.
@@ -316,7 +324,8 @@ A plugin with more detail also has its own section in this file.
 - **Cucumber**: the support files and modules of each profile. The default `.mjs` and `.cjs` support files stay unless each profile names support files or feature `paths`. Without support files, a profile loads the scripts in the folder of its `paths`. A config above the package does not apply, because cucumber-js searches only its working directory. A `require` folder gives only `.js` files. A profile is the config object, a key of it, or a named export. A string or array profile is a list of command-line arguments.
 - **Karma**: `files`, `exclude` and `plugins` of the `config.set()` calls. A later call replaces the options of an earlier one. Each branch of a condition is a separate set of options, because a run can skip it. A config without `plugins` credits each declared `karma-*` package, because Karma loads all of them.
 - **Mocha**: `spec`, `ignore`, `exclude`, `file`, `require`, `node-option`, `reporter` and `ui` from `.mocharc.{json,jsonc,yaml,yml,js,cjs,mjs}` and from the `mocha` key of `package.json`, plus configs passed with `mocha --config`. Paths resolve relative to the working directory (package root for `--config`, or nearest package directory for a discovered config). Built-in reporters and UIs credit no package.
-- **Capacitor**: a native plugin can work with no import. The plugin credits a package in `includePlugins`, and a declared package that has options under `plugins`. It does not credit the other native plugins, because an app that never calls them does not use them.
+- **Capacitor** reads the `includePlugins` list for each platform. A platform list overrides the shared list. Without a list, Fallow checks installed packages for platform metadata, Cordova descriptors and explicit plugin settings.
+- **Netlify** activates on `netlify.toml`. Fallow reads the `package` field from the main plugin list and each deploy context. It skips local paths and plugin inputs.
 - **Vitest**: `test.include`, `setupFiles`, `globalSetup`, `environment`, `reporters`, `coverage.provider`, `typecheck.checker` and `browser.provider`.
   - These options name local files or packages: `runner`, `snapshotSerializers`, `snapshotEnvironment`, `diff`, `pool`, `coverage.customProviderModule` and `benchmark.reporters`.
   - The same options are read in each `projects[*]` element.
@@ -324,7 +333,7 @@ A plugin with more detail also has its own section in this file.
 - **Nx**: project.json targets.*.executor → deps; targets.*.options.{main, browser, styles, scripts, tsConfig} → entry points; targets.*.options.stylePreprocessorOptions.includePaths → SCSS include paths (with `{projectRoot}`/`{workspaceRoot}` token expansion)
   - `nx_target_options.rs` has a table with the options that each Nx or Angular executor reads, such as `webpackConfig` and `fileReplacements`. It reads them in `options` and in `configurations`. In production mode, an executor that runs tests gives no credit.
   - `nx_target_scripts.rs` analyzes the target commands as scripts, from the directory that `cwd` names. It needs an `nx.json` at the project root. It reads each `project.json`, and `nx.targets` of the `package.json` of each workspace and of each folder with a `project.json`. A target in `project.json` replaces the target with the same name in `package.json`. `config_task_scripts` reads the commands that run from a package directory.
-- **Prisma**: `generator { provider = "..." }` extraction from default `schema.prisma` / `prisma/schema.prisma` files and the multi-file `prisma/schema/*.prisma` layout; credits custom-generator npm packages; skips `datasource` providers, shell-command form (`node ./gen.js`), relative-path form, and commented-out providers. Custom schema paths configured via `prisma.config.ts`'s `schema` field are out of scope (filesystem fallback is non-recursive); users with non-canonical layouts fall back to `ignoreDependencies`.
+- **Prisma** reads generator packages from the default schema files and the schema path in the Prisma config. It skips comments, local paths, commands and datasource providers. Fallow checks `prisma.seed` in `package.json` and `migrations.seed` in the Prisma config for script files and packages.
 - **AdonisJS**: v5 `.adonisrc.json` (`preloads`, `providers`, `commands`, `aceProviders` mixed string / `{ file, environment }` forms; `aliases` → path-alias table; `metaFiles[].pattern` → always-used; `types` declarations). v6 / v7 `adonisrc.ts` (walks `defineConfig({...})` for thunk-wrapped `() => import('SPEC')` in `preloads` / `providers` / `commands`, `directories.*` overrides → extra entry patterns, project `package.json#imports` → Node subpath path aliases). `@ioc:` v5 IoC virtual import prefix suppresses `unlisted-dependency` for runtime-resolved container imports.
 - **Fumadocs**: activates on `fumadocs-mdx`, `fumadocs-core`, `fumadocs-ui`, or a root/workspace `source.config.{ts,tsx,js,jsx,mts,mjs,cts,cjs}` file. Keeps `source.config.*` and generated `.source/**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs}` modules alive, traverses the hidden `.source` directory when active, suppresses `fumadocs-mdx:*` virtual imports, credits packages imported by `source.config.*`, and extracts literal `dir` values from `defineCollections`, `defineDocs`, and direct `defineConfig({ collections })` object entries as Markdown/MDX/JSON/YAML content roots.
 - **Oxlint**: parses `.oxlintrc.json`, `.oxlintrc.jsonc`, `oxlint.json`, `oxlint.config.ts`, and `oxlint.config.mts`; `jsPlugins` string entries, tuple first-elements, and alias-object specifier values are credited as npm dependencies; relative/absolute plugin paths are recorded as support setup files; built-in Oxlint plugin names are ignored for dependency credit. A nested config in any directory of the project is a config file too, because Oxlint reads the config nearest to each file.
@@ -654,6 +663,41 @@ the runtime function name.
 
 ## Config paths read from a nested config
 
+When only the root manifest declares a tool, the root run also reads the
+configs of the packages below the root. Each plugin declares the base of the
+relative paths in its configs with `Plugin::config_base`:
+
+- `ConfigBase::ConfigFile` is the default. The registry passes the root of the
+  run. The plugin joins each path to a directory that it derives from the path
+  of the config file, for example with `normalize_config_path` or `package_dir`.
+  A default directory has no path in the config. Expo Router and TanStack
+  Router put it in the package with `path_in_package`, and Vite does the same
+  for a leading `/` in an alias.
+- `ConfigBase::WorkingDirectory` is for a tool that reads the paths from its
+  working directory, for example webpack, Rollup, Cypress and Drizzle. The
+  registry passes the directory of the package as `root`. It then makes each
+  path of the result relative to the root of the run
+  (`registry/working_dir.rs`). Such a plugin can use a raw config value as a
+  pattern.
+
+The directory of the package is the nearest directory above the config with a
+`package.json` or a `project.json` of Nx. A config with no such directory below
+the root of the run keeps the root. A config that a script names with `--config`
+always resolves from the package of the script. With `WorkingDirectory`, a
+nested config adds its patterns to the defaults and never replaces them.
+
+A script of the root that names a nested config starts the tool in the root, so
+that config keeps the root as its base.
+
+Tailwind CSS stays on `ConfigFile`. Its `content` globs name files to scan for
+class names, and a scan does not make a file used. With the package as base,
+the globs would keep unused files of the package in use.
+
+A nested config can also name a directory outside its package, for example
+`context: path.resolve(__dirname, '../..')` in webpack. The plugin keeps the
+leading `../` segments of such a path, and the registry resolves them against
+the package directory.
+
 A path read out of a config file resolves against that file's directory unless
 the config declares its own base, as webpack and rspack `context` and rsbuild
 `root` do. A webpack config in a config directory (`config/`, `build/` or
@@ -699,12 +743,19 @@ When a plugin is active at the root, its root run also reads the configs of the
 packages below the root. `registry/nested_aliases.rs` gives each path alias of
 such a config the scope of its package. A plugin can set a smaller scope with
 `scoped_path_aliases`. A file outside the scope can also use the alias, for
-example a shared source file that the package bundles. Three cases prevent this:
+example a shared source file that the package bundles. `fallback_scope` marks
+the alias that has such a copy. Four cases prevent this:
 
 - A root config declares the same prefix.
 - The plugin sets the scope and also gives the root a default alias with that
   prefix.
 - The prefix is `/`, which names the root directory of one site.
+- The nearest `package.json` of the importing file declares the imported
+  package, and the alias does not point to the source of that package.
+  `resolve/declared_package.rs` in `crates/graph` holds this rule. It also
+  applies to a package in a subdirectory of the scope. `resolve/upgrades.rs`
+  uses it when it gives a bare import the internal target that another file has
+  for the specifier.
 
 An entry pattern is a glob while a config value is a literal path, so escape a
 value before pushing it as a pattern. Bracketed route filenames and `*` in a
@@ -1420,6 +1471,9 @@ webpack, Rspack or Rsbuild is applied.
 
 - An alias from one package to another, such as `react: "preact/compat"`, credits
   the replacement package. The original name is a provided dependency.
+  If the manifest declares only `@types/react` for `react`, the resolver also
+  credits `@types/react` through a type-only edge. For `@m/ui`, the companion
+  package is `@types/m__ui`.
 - An exact key matches one import only. Examples are `react$` in webpack and
   `/^react$/` in Vite.
 - The resolver matches each path alias as a prefix. An exact key of a declared or

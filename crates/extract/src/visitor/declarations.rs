@@ -27,8 +27,7 @@ use super::helpers::{
     extract_super_class_name, extract_super_class_type_args, has_angular_class_decorator,
 };
 use super::{
-    MemberAccess, ModuleInfoExtractor, collect_static_import_specifiers, destructured_static_keys,
-    extract_import_expression,
+    MemberAccess, ModuleInfoExtractor, destructured_static_keys, extract_import_expression,
 };
 
 /// What a module-scope binding holds when it names a path of the current
@@ -39,6 +38,8 @@ pub(super) enum ModulePathBinding {
     File,
     /// The directory of the current module.
     Directory,
+    /// The working directory can differ from the directory of the module.
+    WorkingDirectory,
     /// A `__filename` or `__dirname` binding that holds another value.
     Other,
 }
@@ -247,9 +248,11 @@ impl ModuleInfoExtractor {
             extract_class_instance_bindings(class, |local_name, source, imported_name| {
                 self.is_named_import_from(local_name, source, imported_name)
             });
+        let generic_instance_bindings = extract_class_generic_instance_bindings(class);
         if super_class.is_some()
             || !implemented_interfaces.is_empty()
             || !instance_bindings.is_empty()
+            || !generic_instance_bindings.is_empty()
         {
             self.class_heritage.push(ClassHeritageInfo {
                 export_name: id.name.to_string(),
@@ -258,7 +261,7 @@ impl ModuleInfoExtractor {
                 type_parameters: extract_class_type_parameter_names(class),
                 instance_bindings,
                 super_class_type_args: extract_super_class_type_args(class),
-                generic_instance_bindings: extract_class_generic_instance_bindings(class),
+                generic_instance_bindings,
                 binding_super_class: None,
                 extends_root: None,
                 local_base_extends: Vec::new(),
@@ -700,7 +703,7 @@ impl ModuleInfoExtractor {
                 continue;
             };
             let mut sources = Vec::new();
-            collect_static_import_specifiers(&import_expr.source, &mut sources);
+            self.collect_dynamic_import_specifiers(&import_expr.source, &mut sources);
             if sources.is_empty() {
                 continue;
             }

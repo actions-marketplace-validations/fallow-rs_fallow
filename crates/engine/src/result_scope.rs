@@ -147,6 +147,7 @@ pub fn retain_in_scope(results: &mut AnalysisResults, scope: &impl ResultScope) 
         unused_component_props,
         absent_component_props,
         constant_parameters,
+        unused_return_keys,
         unused_component_emits,
         unused_component_inputs,
         unused_component_outputs,
@@ -175,9 +176,12 @@ pub fn retain_in_scope(results: &mut AnalysisResults, scope: &impl ResultScope) 
         export_usages: _,
         signature_backed_types: _,
         analysis_dependency_credits: _,
+        unresolved_import_facts: _,
+        unread_sources: _,
         entry_point_summary: _,
         render_fan_in: _,
         react_component_intel: _,
+        generated_files: _,
         semantic_reachable_files: _,
         semantic_test_side_files: _,
         semantic_framework_contracts: _,
@@ -259,6 +263,7 @@ pub fn retain_in_scope(results: &mut AnalysisResults, scope: &impl ResultScope) 
     retain_lines(constant_parameters, scope, |f| {
         (&f.parameter.path, f.parameter.line)
     });
+    retain_lines(unused_return_keys, scope, |f| (&f.key.path, f.key.line));
     retain_lines(unused_component_emits, scope, |f| {
         (&f.emit.path, f.emit.line)
     });

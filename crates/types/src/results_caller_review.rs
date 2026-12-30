@@ -126,9 +126,11 @@ pub enum ConstantParameterReason {
     /// The parameter is optional or has a default, and each call omits it.
     /// For an option key: no call sets the key.
     NeverPassed,
-    /// The parameter has a default, and each call passes a value whose type
-    /// excludes `undefined`, so the default never applies. Only type-aware
-    /// mode reports this reason.
+    /// The parameter has a default, and each call passes a value that cannot
+    /// be `undefined`, so the default never applies. Syntactic analysis reports
+    /// this when each call passes a defined literal or object literal;
+    /// type-aware mode also reports it when non-literal arguments have types
+    /// that exclude `undefined`.
     UnusedDefault,
 }
 
@@ -147,7 +149,8 @@ impl ConstantParameterReason {
 const IDENTICAL_EXPLANATION: &str = "Each visible call passes the same value for this parameter. Review whether the parameter is needed; static analysis does not prove that no caller outside the project exists.";
 const NEVER_SET_EXPLANATION: &str = "No visible call sets this option key, so it always has its default or is undefined. Review whether the option is needed; static analysis does not prove that no caller outside the project exists.";
 const NEVER_PASSED_EXPLANATION: &str = "No visible call passes this optional parameter, so its default always applies. Review whether the parameter is needed; static analysis does not prove that no caller outside the project exists.";
-const UNUSED_DEFAULT_EXPLANATION: &str = "Each visible call passes a value whose type excludes undefined, so the default value of this parameter never applies. Review whether the default is needed; static analysis does not prove that no caller outside the project exists.";
+const UNUSED_DEFAULT_EXPLANATION: &str = "Each visible call passes a defined value, so the default value of this parameter never applies. Review whether the default is needed; static analysis does not prove that no caller outside the project exists.";
+const UNUSED_DEFAULT_TYPE_AWARE_EXPLANATION: &str = "Each visible call passes a value whose type excludes undefined, so the default value of this parameter never applies. Review whether the default is needed; static analysis does not prove that no caller outside the project exists.";
 const TYPE_EVIDENCE_CAVEAT: &str = " The TypeScript checker gave the evidence, and a type does not prove a run-time value: an any value, a cast, or data from outside the program can break it.";
 
 /// The explanation text of a [`ConstantParameter`] finding.
@@ -157,11 +160,14 @@ pub fn constant_parameter_explanation(
     option_key: bool,
     evidence: Option<ConstantParameterEvidence>,
 ) -> String {
-    let base = match (reason, option_key) {
-        (ConstantParameterReason::NeverPassed, true) => NEVER_SET_EXPLANATION,
-        (ConstantParameterReason::NeverPassed, false) => NEVER_PASSED_EXPLANATION,
-        (ConstantParameterReason::UnusedDefault, _) => UNUSED_DEFAULT_EXPLANATION,
-        (ConstantParameterReason::IdenticalArgument, _) => IDENTICAL_EXPLANATION,
+    let base = match (reason, option_key, evidence) {
+        (ConstantParameterReason::NeverPassed, true, _) => NEVER_SET_EXPLANATION,
+        (ConstantParameterReason::NeverPassed, false, _) => NEVER_PASSED_EXPLANATION,
+        (ConstantParameterReason::UnusedDefault, _, Some(ConstantParameterEvidence::TypeAware)) => {
+            UNUSED_DEFAULT_TYPE_AWARE_EXPLANATION
+        }
+        (ConstantParameterReason::UnusedDefault, _, None) => UNUSED_DEFAULT_EXPLANATION,
+        (ConstantParameterReason::IdenticalArgument, _, _) => IDENTICAL_EXPLANATION,
     };
     match evidence {
         Some(ConstantParameterEvidence::TypeAware) => format!("{base}{TYPE_EVIDENCE_CAVEAT}"),
@@ -514,6 +520,83 @@ impl ConstantParameterFinding {
     }
 }
 
+/// A key that no visible caller reads from a returned object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnusedReturnKey {
+    /// File of the function.
+    #[serde(serialize_with = "serde_path::serialize")]
+    pub path: PathBuf,
+    /// Local name of the function.
+    pub function_name: String,
+    /// Property name in the returned object.
+    pub key_name: String,
+    /// One-based line of the key.
+    pub line: u32,
+    /// Zero-based byte column of the key.
+    pub col: u32,
+}
+
+impl UnusedReturnKey {
+    /// Explain the finding for a reader of the source file.
+    #[must_use]
+    pub fn message(&self) -> String {
+        format!(
+            "No caller of '{}' reads the returned key '{}'.",
+            self.function_name, self.key_name
+        )
+    }
+}
+
+/// A returned key needs manual review because its value can have side effects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnusedReturnKeyFinding {
+    /// Source spelling for editor actions on escaped or numeric keys.
+    #[serde(skip)]
+    pub spelling: Option<Box<str>>,
+    /// The key and its location.
+    #[serde(flatten)]
+    pub key: UnusedReturnKey,
+    /// Stable identity of the file, function and key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    /// Manual review and line suppression.
+    pub actions: Vec<FindingAction>,
+    /// Audit evidence for a new finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced: Option<AuditIntroduced>,
+    /// Severity after file overrides.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_effective_severity"
+    )]
+    pub effective_severity: Option<EffectiveSeverity>,
+}
+
+impl UnusedReturnKeyFinding {
+    /// Offer manual review and suppression at the key.
+    #[must_use]
+    pub fn with_actions(key: UnusedReturnKey) -> Self {
+        Self {
+            spelling: None,
+            key,
+            finding_id: None,
+            actions: vec![
+                manual_framework_fix(
+                    FixActionType::ReviewUnusedReturnKey,
+                    "Review the returned key",
+                    "Check the value for side effects before you remove the key.",
+                ),
+                suppress_line("// fallow-ignore-next-line unused-return-key"),
+            ],
+            introduced: None,
+            effective_severity: None,
+        }
+    }
+}
+
 /// The candidates of the `constant-parameter` rule that need type evidence.
 /// The static gate selects them; the type-aware pass checks them. Not part of
 /// any output.
@@ -602,6 +685,16 @@ pub fn sort_constant_parameters(findings: &mut [ConstantParameterFinding]) {
 }
 
 impl GatedFinding for ConstantParameterFinding {
+    fn effective_severity(&self) -> Option<EffectiveSeverity> {
+        self.effective_severity
+    }
+
+    fn set_effective_severity(&mut self, severity: Option<EffectiveSeverity>) {
+        self.effective_severity = severity;
+    }
+}
+
+impl GatedFinding for UnusedReturnKeyFinding {
     fn effective_severity(&self) -> Option<EffectiveSeverity> {
         self.effective_severity
     }

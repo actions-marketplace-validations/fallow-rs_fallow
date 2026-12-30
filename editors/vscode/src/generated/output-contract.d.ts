@@ -2110,6 +2110,19 @@ attribution?: {
 }
 details: ConstantParameterFindingDetails
 } | {
+rule: "unused-return-key"
+finding_id: string
+location: FindingLocation
+severity: EffectiveSeverity
+/**
+ * Manual review and line suppression.
+ */
+actions: FindingAction[]
+attribution?: {
+
+}
+details: UnusedReturnKeyFindingDetails
+} | {
 rule: "unused-component-emit"
 finding_id: string
 location: FindingLocation
@@ -2475,7 +2488,7 @@ export type FindingAction = (FixAction | SuppressLineAction | SuppressFileAction
  * Discriminant string for [`FixAction`]. Kebab-case per the JSON output
  * contract.
  */
-export type FixActionType = ("remove-export" | "delete-file" | "remove-dependency" | "move-dependency" | "remove-enum-member" | "remove-class-member" | "resolve-import" | "install-dependency" | "remove-duplicate" | "move-to-dev" | "move-to-prod" | "refactor-cycle" | "refactor-re-export-cycle" | "refactor-boundary" | "export-type" | "migrate-deprecated-export" | "remove-catalog-entry" | "remove-empty-catalog-group" | "update-catalog-reference" | "add-catalog-entry" | "remove-catalog-reference" | "remove-dependency-override" | "fix-dependency-override" | "resolve-policy-violation" | "move-to-server-module" | "split-mixed-barrel" | "hoist-directive" | "wire-server-action" | "provide-inject" | "use-transaction-client" | "use-load-data" | "render-component" | "use-component-prop" | "review-component-prop" | "review-constant-parameter" | "emit-component-event" | "wire-svelte-event" | "compose-effect-layer" | "fail-tagged-error" | "remove-catch-tag-handler" | "resolve-route-collision" | "resolve-dynamic-segment-name-conflict" | "remove-export-and-tests" | "test-through-interface" | "add-unique-constraint" | "add-suppression-reason" | "remove-stale-suppression")
+export type FixActionType = ("remove-export" | "delete-file" | "remove-dependency" | "move-dependency" | "remove-enum-member" | "remove-class-member" | "resolve-import" | "install-dependency" | "remove-duplicate" | "move-to-dev" | "move-to-prod" | "refactor-cycle" | "refactor-re-export-cycle" | "refactor-boundary" | "export-type" | "migrate-deprecated-export" | "remove-catalog-entry" | "remove-empty-catalog-group" | "update-catalog-reference" | "add-catalog-entry" | "remove-catalog-reference" | "remove-dependency-override" | "fix-dependency-override" | "resolve-policy-violation" | "move-to-server-module" | "split-mixed-barrel" | "hoist-directive" | "wire-server-action" | "provide-inject" | "use-transaction-client" | "use-load-data" | "render-component" | "use-component-prop" | "review-component-prop" | "review-constant-parameter" | "review-unused-return-key" | "emit-component-event" | "wire-svelte-event" | "compose-effect-layer" | "fail-tagged-error" | "remove-catch-tag-handler" | "resolve-route-collision" | "resolve-dynamic-segment-name-conflict" | "remove-export-and-tests" | "test-through-interface" | "add-unique-constraint" | "add-suppression-reason" | "remove-stale-suppression")
 /**
  * Singleton discriminant for [`SuppressLineAction`].
  */
@@ -3572,6 +3585,10 @@ export type FullRunReason = ("lockfile" | "package-manifest" | "runner-config" |
  */
 export type UntestedChangeReason = ("no-test-reaches" | "not-in-graph")
 /**
+ * Why [`WorkflowPathsListing::skipped`] has a filter.
+ */
+export type WorkflowFilterSkipReason = ("suppressed" | "narrow" | "excluded-by-pattern" | "unsupported-pattern" | "invalid-filter" | "tags-only" | "invalid-yaml")
+/**
  * Discovery outcome for a [`LogicalGroup`].
  */
 export type LogicalGroupStatus = ("ok" | "empty" | "invalid_path")
@@ -4541,17 +4558,20 @@ skipped_kept_re_exports: number
  */
 skipped_shared_declarations: number
 /**
- * Export removals withheld in production mode because a reachable test,
- * story, fixture or other file outside the production scope imports the
- * export: the removal would break that import. Each withheld export is a
- * `remove_export` entry with `skip_reason: "test_importers"`, so this
- * counts exports, not files. Intentional and exit-code-neutral.
+ * Export, enum member and dependency removals withheld in production mode
+ * because a reachable test, story, fixture or other file outside the
+ * production scope uses the export, member or package: the removal would
+ * break that file. Each withheld removal is a `remove_export`,
+ * `remove_enum_member` or `remove_dependency` entry with
+ * `skip_reason: "test_importers"`, so this counts removals, not files.
+ * Intentional and exit-code-neutral.
  */
 skipped_test_importers: number
 /**
- * Export removals withheld because a file imports the export without a
- * read of the binding, and the run cannot remove that import binding:
- * the kept import would name a declaration that is no longer exported.
+ * Export removals withheld because an import that stays needs the
+ * export: a binding without a read that the run cannot remove, an import
+ * in an unreachable file, or an unresolved import that can name the
+ * export. The import would name a declaration that is no longer exported.
  * Each withheld export is a `remove_export` entry with
  * `skip_reason: "kept_import"`, so this counts exports, not files.
  * Intentional and exit-code-neutral.
@@ -6720,6 +6740,10 @@ absent_component_props?: number
  */
 constant_parameters?: number
 /**
+ * Keys that no caller reads on a returned object.
+ */
+unused_return_keys?: number
+/**
  * Vue `<script setup>` emits emitted nowhere inside their own SFC.
  */
 unused_component_emits?: number
@@ -7646,7 +7670,8 @@ confidence?: (FindingConfidence | null)
 confidence_reasons?: ConfidenceReason[]
 }
 /**
- * The reachable files outside the production scope that import an export.
+ * The reachable files outside the production scope that use an export, an enum
+ * member or a package.
  */
 export interface TestImporters {
 /**
@@ -7931,6 +7956,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedDependency`] finding consumed under
@@ -7985,6 +8017,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedDependency`] finding consumed under
@@ -8038,6 +8077,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedMember`] finding consumed under the
@@ -8087,6 +8133,13 @@ effective_severity?: (EffectiveSeverity | null)
  * finding; it does withhold the `remove-enum-member` mutation.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that read this member. The
+ * same rule as [`UnusedExportFinding::test_importers`] applies, and the
+ * `remove-enum-member` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedMember`] finding consumed under the
@@ -8804,7 +8857,8 @@ script_name?: (string | null)
 /**
  * Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to
  * three actions in position-locked order: an `add-to-config` `ignoreExports`
- * snippet (only when `locations[]` carries at least one path) followed by
+ * snippet for the duplicate name (only when `locations[]` carries at least
+ * one path and the name is not the `*` wildcard) followed by
  * the `remove-duplicate` fix and the multi-location suppress.
  *
  * The `add-to-config` action sits at position 0 because the documented
@@ -9907,6 +9961,39 @@ line: number
  * 0-based byte column of the call.
  */
 col: number
+}
+/**
+ * A returned key needs manual review because its value can have side effects.
+ */
+export interface UnusedReturnKeyFindingDetails {
+/**
+ * File of the function.
+ */
+path: string
+/**
+ * Local name of the function.
+ */
+function_name: string
+/**
+ * Property name in the returned object.
+ */
+key_name: string
+/**
+ * One-based line of the key.
+ */
+line: number
+/**
+ * Zero-based byte column of the key.
+ */
+col: number
+/**
+ * Audit evidence for a new finding.
+ */
+introduced?: (AuditIntroduced | null)
+/**
+ * Severity after file overrides.
+ */
+effective_severity?: (EffectiveSeverity | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedComponentEmit`] finding. There is no safe
@@ -14602,6 +14689,11 @@ export interface CssAnalyticsReport {
 files: CssFileAnalytics[]
 summary: CssAnalyticsSummary
 /**
+ * Custom properties with no observed CSS reference, sorted by name.
+ * Dynamic or external consumers can still read them.
+ */
+unreferenced_custom_properties?: UnreferencedCustomProperty[]
+/**
  * Vue SFCs whose `<style scoped>` defines classes used nowhere else in the
  * component (cleanup candidates).
  */
@@ -15125,29 +15217,34 @@ font_size_units_used: number
 notable_truncated_files: number
 }
 /**
- * A Vue SFC's `<style scoped>` classes that appear nowhere else in the
- * component (cleanup candidates).
+ * A custom property to review across themes. This does not affect the grade.
  */
-export interface ScopedUnusedClasses {
+export interface UnreferencedCustomProperty {
 /**
- * Project-root-relative, forward-slash path to the SFC.
+ * Case-sensitive CSS name including the leading dashes.
+ */
+name: string
+/**
+ * Distinct declaration sites sorted by path and line.
+ */
+declarations: CssPropertyLocation[]
+/**
+ * Read-only checks before removing the property.
+ */
+actions: CssCandidateAction[]
+}
+/**
+ * A location defining a CSS custom property.
+ */
+export interface CssPropertyLocation {
+/**
+ * Project-relative stylesheet path with forward slashes.
  */
 path: string
 /**
- * 1-based line of the first definition of one of the classes. A report
- * saved before the field existed reads as `0`.
+ * One-based declaration line. Decoded escapes and generated CSS can use the enclosing rule line.
  */
-line?: number
-/**
- * The scoped class names with no use elsewhere in the component, sorted.
- */
-classes: string[]
-/**
- * Read-only verification step(s) an agent can run before removing the
- * candidate. Always at least one entry, so consumers can iterate
- * `actions` uniformly across every finding type.
- */
-actions: CssCandidateAction[]
+line: number
 }
 /**
  * A read-only verification step attached to a CSS cleanup candidate.
@@ -15177,6 +15274,31 @@ description: string
  * single search cannot probe), in which case `description` is the guide.
  */
 command?: (string | null)
+}
+/**
+ * A Vue SFC's `<style scoped>` classes that appear nowhere else in the
+ * component (cleanup candidates).
+ */
+export interface ScopedUnusedClasses {
+/**
+ * Project-root-relative, forward-slash path to the SFC.
+ */
+path: string
+/**
+ * 1-based line of the first definition of one of the classes. A report
+ * saved before the field existed reads as `0`.
+ */
+line?: number
+/**
+ * The scoped class names with no use elsewhere in the component, sorted.
+ */
+classes: string[]
+/**
+ * Read-only verification step(s) an agent can run before removing the
+ * candidate. Always at least one entry, so consumers can iterate
+ * `actions` uniformly across every finding type.
+ */
+actions: CssCandidateAction[]
 }
 /**
  * A `@keyframes` defined in a stylesheet but referenced by no animation in any
@@ -17367,6 +17489,14 @@ reason: string
  */
 semantic?: (SemanticSymbolTracePayload | null)
 /**
+ * Limits on a verdict of no use. A known use does not prove that the trace lists every reference.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
+/**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
 kind?: "trace"
@@ -17546,6 +17676,14 @@ reason: string
  */
 semantic?: (SemanticSymbolTracePayload | null)
 /**
+ * Limits on this answer. A complete answer omits this field.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
+/**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
 kind?: "trace"
@@ -17602,6 +17740,14 @@ entry_script?: (string | null)
  * exposes the file (issue #2796).
  */
 sources?: TraceSource[]
+/**
+ * Limits on this answer. A complete answer omits this field.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
 /**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
@@ -17775,6 +17921,15 @@ type_only_in?: string[]
  * `schema_version`.
  */
 usage?: (DependencyUsage | null)
+/**
+ * Limits on a verdict of no use, including a declaration in `unused_in`.
+ * A known use does not prove that the trace lists every importer.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
 /**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
@@ -18187,6 +18342,14 @@ affected_not_shown: string[]
  */
 coordination_gap: ImpactClosureGap[]
 /**
+ * Limits on this answer. A complete answer omits this field.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
+/**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
 kind?: "trace"
@@ -18272,6 +18435,14 @@ path: ImportPathHop[]
  */
 reason: string
 /**
+ * Limits on this answer. A complete answer omits this field.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
+/**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
 kind?: "trace"
@@ -18354,6 +18525,10 @@ callers?: (ChainHop[] | null)
  */
 callees?: (ChainHop[] | null)
 /**
+ * Number of resolved hops beyond the limit. Absent when the list is complete.
+ */
+callees_omitted?: (number | null)
+/**
  * Callees referenced at a call site in the symbol's module that the
  * syntactic walk could NOT resolve to an import-symbol edge (locals,
  * globals, dynamic dispatch, re-bound callees). Reported, never dropped.
@@ -18372,6 +18547,14 @@ star_export_ambiguity?: (StarExportAmbiguity | null)
  * A human-readable summary of the trace outcome.
  */
 reason: string
+/**
+ * Limits on this answer. A complete answer omits this field.
+ */
+reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Up to 20 project-relative paths that the analysis did not read in full.
+ */
+unread_sources?: string[]
 /**
  * Output discriminator. The root envelope always has the value `trace`. An envelope nested in another envelope has no `kind`.
  */
@@ -19180,6 +19363,7 @@ entry_point_count?: number
 entry_points?: ListEntryPointOutput[]
 entry_weight?: EntryWeightListing
 affected_tests?: AffectedTestsListing
+workflow_paths?: WorkflowPathsListing
 /**
  * Number of workspace packages in the default report.
  */
@@ -19678,6 +19862,110 @@ path: string
 reason: UntestedChangeReason
 }
 /**
+ * `workflow_paths` block of `fallow project info --workflow-paths --format json`.
+ */
+export interface WorkflowPathsListing {
+/**
+ * Number of path filters in the workflow files. Events of one workflow
+ * with equal patterns count as one filter. A file that is not valid YAML
+ * adds a row to `skipped`, but no filter to this count.
+ */
+filter_count: number
+/**
+ * The filters that select most of the dependencies of their code and
+ * miss some, sorted by workflow and line.
+ */
+gaps: WorkflowPathGapOutput[]
+/**
+ * The filters without a verdict, and the reason, sorted by workflow and
+ * line. A filter that misses no import is in neither list.
+ */
+skipped: SkippedWorkflowFilterOutput[]
+}
+/**
+ * One filter of [`WorkflowPathsListing::gaps`].
+ */
+export interface WorkflowPathGapOutput {
+/**
+ * Root-relative path of the workflow file.
+ */
+workflow: string
+/**
+ * The events that use this filter: `push`, `pull_request` or
+ * `pull_request_target`.
+ */
+events: string[]
+/**
+ * 1-based line of the `paths` key of the first event.
+ */
+line: number
+/**
+ * Number of dependencies that the filter selects: files that selected
+ * code imports directly and that another pattern of the filter selects.
+ */
+covered_count: number
+/**
+ * Number of rows in `missed_files`.
+ */
+missed_count: number
+/**
+ * The files that selected code imports directly at runtime and that the
+ * filter does not select, sorted by path. For `events`, a change of only
+ * these files starts no run.
+ */
+missed_files: MissedWorkflowFileOutput[]
+/**
+ * Number of files that the filter does not select and that load only
+ * through `missed_files`.
+ */
+transitive_missed_count: number
+}
+/**
+ * One row of [`WorkflowPathGapOutput::missed_files`].
+ */
+export interface MissedWorkflowFileOutput {
+/**
+ * Root-relative path of the file that the filter does not select.
+ */
+path: string
+/**
+ * Root-relative path of the first file, by path, that the filter
+ * selects and that imports `path`.
+ */
+imported_by: string
+}
+/**
+ * One row of [`WorkflowPathsListing::skipped`].
+ */
+export interface SkippedWorkflowFilterOutput {
+/**
+ * Root-relative path of the workflow file.
+ */
+workflow: string
+/**
+ * The events that use this filter. Empty for `invalid-yaml`.
+ */
+events: string[]
+/**
+ * 1-based line of the filter key of the first event. `null` for
+ * `invalid-yaml`.
+ */
+line?: (number | null)
+reason: WorkflowFilterSkipReason
+/**
+ * Number of dependencies that the filter selects, as in
+ * [`WorkflowPathGapOutput::covered_count`]. `null` when `missed_count`
+ * is `null`.
+ */
+covered_count?: (number | null)
+/**
+ * Number of files that selected code imports directly at runtime and
+ * that the filter does not select. `null` when fallow did not compare
+ * the filter with the imports.
+ */
+missed_count?: (number | null)
+}
+/**
  * One workspace package emitted by `fallow project workspaces --format json`.
  */
 export interface WorkspaceInfo {
@@ -19731,6 +20019,7 @@ entry_point_count?: number
 entry_points?: ListEntryPointOutput[]
 entry_weight?: EntryWeightListing
 affected_tests?: AffectedTestsListing
+workflow_paths?: WorkflowPathsListing
 /**
  * Number of workspace packages in the default report.
  */
@@ -21939,6 +22228,11 @@ workspace_diagnostics?: WorkspaceDiagnostic[]
  */
 attack_surface?: (SecurityAttackSurfaceEntry[] | null)
 /**
+ * Fallow omitted these matches because they lack source evidence.
+ * Use `--candidates` to include them. Older reports omit this field.
+ */
+matches_without_source_evidence?: number
+/**
  * In-band blind spot: number of `"use client"` files whose transitive
  * import cone contains a dynamic `import()` the reachability BFS could not
  * follow. A leak hidden behind such an edge would not be reported, so a
@@ -22658,6 +22952,11 @@ by_category: {
 }
 by_reachability: SecurityReachabilityCounts
 by_runtime_state: SecurityRuntimeStateCounts
+/**
+ * Fallow omitted these matches because they lack source evidence.
+ * Use `--candidates` to include them. Older reports omit this field.
+ */
+matches_without_source_evidence?: number
 /**
  * Number of client files whose dynamic imports could not be followed.
  */
@@ -33691,6 +33990,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedDependency`] finding consumed under
@@ -33758,6 +34064,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedDependency`] finding consumed under
@@ -33824,6 +34137,13 @@ effective_severity?: (EffectiveSeverity | null)
  * withholds the `remove-dependency` write while a caveat stands.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that import this package.
+ * The same rule as [`UnusedExportFinding::test_importers`] applies, and
+ * the `remove-dependency` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedMember`] finding consumed under the
@@ -33886,6 +34206,13 @@ effective_severity?: (EffectiveSeverity | null)
  * finding; it does withhold the `remove-enum-member` mutation.
  */
 reachability_caveats?: ReachabilityCaveat[]
+/**
+ * Production mode only: the test-side files that read this member. The
+ * same rule as [`UnusedExportFinding::test_importers`] applies, and the
+ * `remove-enum-member` action is not auto-fixable when the field is
+ * present.
+ */
+test_importers?: (TestImporters | null)
 }
 /**
  * Wire-shape envelope for an [`UnusedMember`] finding consumed under the
@@ -34287,7 +34614,8 @@ effective_severity?: (EffectiveSeverity | null)
 /**
  * Wire-shape envelope for a [`DuplicateExport`] finding. Carries up to
  * three actions in position-locked order: an `add-to-config` `ignoreExports`
- * snippet (only when `locations[]` carries at least one path) followed by
+ * snippet for the duplicate name (only when `locations[]` carries at least
+ * one path and the name is not the `*` wildcard) followed by
  * the `remove-duplicate` fix and the multi-location suppress.
  *
  * The `add-to-config` action sits at position 0 because the documented
@@ -37208,6 +37536,47 @@ introduced?: (AuditIntroduced | null)
 /**
  * Gate severity of this finding after `rules` and `overrides[].rules`
  * resolve for its path.
+ */
+effective_severity?: (EffectiveSeverity | null)
+}
+/**
+ * A returned key needs manual review because its value can have side effects.
+ */
+export interface UnusedReturnKeyFinding {
+/**
+ * File of the function.
+ */
+path: string
+/**
+ * Local name of the function.
+ */
+function_name: string
+/**
+ * Property name in the returned object.
+ */
+key_name: string
+/**
+ * One-based line of the key.
+ */
+line: number
+/**
+ * Zero-based byte column of the key.
+ */
+col: number
+/**
+ * Stable identity of the file, function and key.
+ */
+finding_id?: (string | null)
+/**
+ * Manual review and line suppression.
+ */
+actions: FindingAction[]
+/**
+ * Audit evidence for a new finding.
+ */
+introduced?: (AuditIntroduced | null)
+/**
+ * Severity after file overrides.
  */
 effective_severity?: (EffectiveSeverity | null)
 }

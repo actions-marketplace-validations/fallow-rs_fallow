@@ -50,10 +50,14 @@ define_plugin! {
             result
                 .referenced_dependencies
                 .extend(parse_generator_providers(source));
-        } else if is_prisma_config_path(config_path)
-            && let Some(schema) = ast.string(&["schema"])
-        {
-            add_configured_schema(&mut result, config_path, root, &schema);
+        } else if is_prisma_config_path(config_path) {
+            if let Some(schema) = ast.string(&["schema"]) {
+                add_configured_schema(&mut result, config_path, root, &schema);
+            }
+            if let Some(command) = ast.command(&["migrations", "seed"]) {
+                let dir = super::config_modules::package_dir(ast, root);
+                super::config_modules::credit_shell_command(&command, dir, &mut result);
+            }
         }
         result
     }
@@ -88,7 +92,8 @@ fn add_configured_schema(result: &mut PluginResult, config_path: &Path, root: &P
 }
 
 fn is_schema_file_path(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "prisma") || path.is_file()
+    path.extension().is_some_and(|ext| ext == "prisma")
+        || crate::discover::project_read::is_probed_file_if_cached(path)
 }
 
 fn read_schema_provider_dependencies(root: &Path, path: &Path) -> Vec<String> {
@@ -114,7 +119,7 @@ fn collect_schema_folder_provider_dependencies(
     };
     for entry in entries.filter_map(Result::ok) {
         let child = entry.path();
-        if child.is_dir() {
+        if crate::discover::project_read::is_probed_dir_if_cached(&child) {
             collect_schema_folder_provider_dependencies(root, &child, providers);
         } else if child.extension().is_some_and(|ext| ext == "prisma") {
             providers.extend(read_schema_provider_dependencies(root, &child));

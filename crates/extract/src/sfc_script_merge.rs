@@ -18,6 +18,8 @@ pub(super) struct SfcScriptMergeInput<'a> {
     pub(super) template_visible_iterable_types: &'a mut FxHashMap<String, String>,
     pub(super) props_return_binding: &'a mut Option<String>,
     pub(super) emit_return_binding: &'a mut Option<String>,
+    /// Top-level Vue script bindings that shadow bare prop names in the template.
+    pub(super) vue_script_declared_names: &'a mut FxHashSet<String>,
     /// The script bindings that the markup of the component can call.
     pub(super) script_binding_context: &'a mut crate::template_usage::ScriptBindingContext,
     /// The asset links of the `` html`...` `` templates of all merged blocks.
@@ -42,6 +44,35 @@ pub(super) fn order_sfc_scripts(kind: SfcKind, scripts: &[SfcScript]) -> Vec<&Sf
     } else {
         scripts.iter().collect()
     }
+}
+
+/// Merge the component contracts of one script block. A Svelte module script
+/// declares no props. The template and the instance script can render or hide
+/// its bindings, so the components that they name are open.
+fn merge_script_component_contracts(
+    input: &mut SfcScriptMergeInput<'_>,
+    mut contracts: fallow_types::extract::ComponentContractFacts,
+) {
+    if input.kind == SfcKind::Svelte && !is_template_visible_script(input.kind, input.script) {
+        let mut escapes = contracts.escapes;
+        escapes.extend(contracts.aliases.into_iter().map(|alias| alias.target));
+        if escapes.is_empty() {
+            return;
+        }
+        contracts = fallow_types::extract::ComponentContractFacts {
+            escapes,
+            ..Default::default()
+        };
+    }
+    crate::component_contracts::merge(
+        &mut input.combined.component_contracts,
+        contracts,
+        input.script.byte_offset as u32,
+        Some(match input.kind {
+            SfcKind::Vue => fallow_types::extract::ComponentFramework::Vue,
+            SfcKind::Svelte => fallow_types::extract::ComponentFramework::Svelte,
+        }),
+    );
 }
 
 pub(super) fn merge_script_into_module(input: &mut SfcScriptMergeInput<'_>) {
@@ -77,17 +108,10 @@ pub(super) fn merge_script_into_module(input: &mut SfcScriptMergeInput<'_>) {
         &empty_template_used,
         input.gates,
     );
-    if input.kind == SfcKind::Vue || is_template_visible_script(input.kind, input.script) {
-        crate::component_contracts::merge(
-            &mut input.combined.component_contracts,
-            std::mem::take(&mut semantic_usage.component_contracts),
-            input.script.byte_offset as u32,
-            Some(match input.kind {
-                SfcKind::Vue => fallow_types::extract::ComponentFramework::Vue,
-                SfcKind::Svelte => fallow_types::extract::ComponentFramework::Svelte,
-            }),
-        );
-    }
+    merge_script_component_contracts(
+        input,
+        std::mem::take(&mut semantic_usage.component_contracts),
+    );
     input
         .shared_scope_references
         .record(input.kind, input.script, &extractor, &mut semantic_usage);
@@ -222,6 +246,9 @@ fn extend_binding_context(
     extractor: &ModuleInfoExtractor,
     program: &oxc_ast::ast::Program<'_>,
 ) {
+    if input.kind == SfcKind::Vue {
+        collect_vue_shadowing_script_names(program, input.vue_script_declared_names);
+    }
     let context = &mut *input.script_binding_context;
     context.drop_redeclared_factories(program);
     extractor.extend_template_factories(context);
@@ -363,6 +390,101 @@ pub(super) fn credit_shared_scope_references(
             && !combined.value_referenced_import_bindings.contains(name)
         {
             combined.value_referenced_import_bindings.push(name.clone());
+        }
+    }
+}
+
+fn is_define_props_init(expr: &oxc_ast::ast::Expression<'_>) -> bool {
+    let oxc_ast::ast::Expression::CallExpression(call) = expr else {
+        return false;
+    };
+    let oxc_ast::ast::Expression::Identifier(ident) = &call.callee else {
+        return false;
+    };
+    if ident.name == "defineProps" {
+        return true;
+    }
+    ident.name == "withDefaults"
+        && call
+            .arguments
+            .first()
+            .and_then(|arg| arg.as_expression())
+            .is_some_and(is_define_props_init)
+}
+
+fn collect_declaration_names(
+    declaration: &oxc_ast::ast::Declaration<'_>,
+    out: &mut FxHashSet<String>,
+) {
+    use oxc_ast::ast::Declaration;
+    match declaration {
+        Declaration::VariableDeclaration(variables) => {
+            for declarator in &variables.declarations {
+                if !declarator.init.as_ref().is_some_and(is_define_props_init) {
+                    out.extend(
+                        declarator
+                            .id
+                            .get_binding_identifiers()
+                            .into_iter()
+                            .map(|id| id.name.to_string()),
+                    );
+                }
+            }
+        }
+        Declaration::FunctionDeclaration(function) => {
+            out.extend(function.id.iter().map(|id| id.name.to_string()));
+        }
+        Declaration::ClassDeclaration(class) => {
+            out.extend(class.id.iter().map(|id| id.name.to_string()));
+        }
+        Declaration::TSEnumDeclaration(enumeration) => {
+            out.insert(enumeration.id.name.to_string());
+        }
+        Declaration::TSNamespaceDeclaration(namespace) => {
+            out.insert(namespace.id.name.to_string());
+        }
+        Declaration::TSImportEqualsDeclaration(import) if !import.import_kind.is_type() => {
+            out.insert(import.id.name.to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Collect top-level value bindings declared in a Vue template-visible script,
+/// excluding `defineProps` / `withDefaults(defineProps(...))` declarators.
+/// In Vue templates, a script binding with the same name shadows a bare prop.
+fn collect_vue_shadowing_script_names(
+    program: &oxc_ast::ast::Program<'_>,
+    out: &mut FxHashSet<String>,
+) {
+    use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
+
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement {
+            if !import.import_kind.is_type() {
+                out.extend(
+                    import
+                        .specifiers
+                        .iter()
+                        .flatten()
+                        .filter(|specifier| {
+                            !matches!(
+                                specifier,
+                                ImportDeclarationSpecifier::ImportSpecifier(named)
+                                    if named.import_kind.is_type()
+                            )
+                        })
+                        .map(|specifier| specifier.local().name.to_string()),
+                );
+            }
+            continue;
+        }
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => Some(&export.declaration),
+            statement => statement.as_declaration(),
+        };
+        if let Some(declaration) = declaration {
+            collect_declaration_names(declaration, out);
         }
     }
 }

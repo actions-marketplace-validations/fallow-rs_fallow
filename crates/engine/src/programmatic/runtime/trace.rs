@@ -12,6 +12,7 @@ use fallow_output::runtime_output::{
     TraceExportProgrammaticOutput, TraceExportTargetOutput, TraceFileProgrammaticOutput,
     TraceImportPathProgrammaticOutput,
 };
+use fallow_types::trace_chain::{SymbolChainQuery, SymbolChainTrace};
 use fallow_types::trace_usage::DependencyUsageQuery;
 
 use super::{ProgrammaticResult, duplication, resolve_programmatic_analysis_context};
@@ -25,6 +26,42 @@ struct TraceArtifacts {
     /// The findings of the analysis, which name the manifests that the
     /// unused-dependency check flags.
     results: fallow_types::results::AnalysisResults,
+}
+
+/// Trace callers and module imports for one exported symbol.
+///
+/// # Errors
+///
+/// Returns an error for an invalid target or a failed analysis.
+pub fn run_trace_symbol_chain(
+    analysis: &crate::programmatic::AnalysisOptions,
+    query: SymbolChainQuery<'_>,
+    limit: Option<u16>,
+) -> ProgrammaticResult<SymbolChainTrace> {
+    validate_non_empty("file", query.file)?;
+    validate_non_empty("export_name", query.symbol)?;
+    let resolved = resolve_programmatic_analysis_context(analysis)?;
+    resolved.install(|| {
+        let run = resolve_programmatic_run(analysis, &ProgrammaticEntry::TraceChain)?;
+        let session = load_trace_session(&resolved, analysis, &run)?;
+        crate::trace_chain::trace_symbol_chain_with_limit(&session, query, limit)
+            .map_err(|error| {
+                super::dead_code::map_engine_error(
+                    &error,
+                    "trace analysis failed",
+                    "FALLOW_TRACE_FAILED",
+                    "trace",
+                )
+            })?
+            .ok_or_else(|| {
+                ProgrammaticError::new(
+                    format!("file '{}' not found in module graph", query.file),
+                    2,
+                )
+                .with_code("FALLOW_TRACE_TARGET_NOT_FOUND")
+                .with_context("symbol-chain")
+            })
+    })
 }
 
 /// Trace why an export is considered used or unused.
@@ -60,15 +97,15 @@ pub fn run_trace_export(
             &options.file,
             &options.export_name,
         ) {
-            export.apply_plugin_credits(&artifacts.trace_provenance);
-            export.apply_signature_backing(&artifacts.trace_provenance);
+            export.apply_provenance(&artifacts.trace_provenance);
             TraceExportTargetOutput::Export(export)
-        } else if let Some(member) = crate::trace::trace_class_member(
+        } else if let Some(mut member) = crate::trace::trace_class_member(
             &artifacts.graph,
             session.root(),
             &options.file,
             &options.export_name,
         ) {
+            member.apply_provenance(&artifacts.trace_provenance);
             TraceExportTargetOutput::Member(member)
         } else {
             return Err(ProgrammaticError::new(
@@ -119,9 +156,7 @@ pub fn run_trace_file(
                 )
                 .with_context("trace_file")
             })?;
-        output.sources = artifacts.trace_provenance.file_sources(&output.file);
-        output.apply_plugin_credits(&artifacts.trace_provenance);
-        output.apply_entry_script(&artifacts.trace_provenance);
+        output.apply_provenance(&artifacts.trace_provenance);
         Ok(TraceFileProgrammaticOutput { output })
     })
 }
@@ -150,7 +185,7 @@ pub fn run_trace_import_path(
         } else {
             crate::trace::trace_import_path
         };
-        let output = trace(
+        let mut output = trace(
             &artifacts.graph,
             session.root(),
             &options.from,
@@ -179,6 +214,7 @@ pub fn run_trace_import_path(
                 )
                 .with_context("trace_import_path")
         })?;
+        output.apply_provenance(&artifacts.trace_provenance);
         Ok(TraceImportPathProgrammaticOutput { output })
     })
 }

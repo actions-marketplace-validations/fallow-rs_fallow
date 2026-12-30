@@ -188,8 +188,9 @@ pub struct GlobalArgs {
     ///
     /// Project-level dependency findings and clone groups with one changed
     /// instance stay in the report. With the default `new-only` gate,
-    /// `fallow audit` also keeps an unused file or export that the change made
-    /// unused.
+    /// `fallow audit` also keeps each dead-code finding that the change
+    /// introduced in another file, and leaves out the old dependency findings
+    /// of an unchanged manifest.
     ///
     /// Replaces any per-package refs configured under `workspaces.changedSince`
     /// for this run. On `fallow project info --entry-weight`, compares the eager
@@ -555,9 +556,9 @@ pub struct GlobalArgs {
     /// or `source-nesting-too-deep` entry in `workspace_diagnostics[]` fails
     /// the run and is listed in `gate_outcomes["parse-error"]`. Off by default
     /// because valid syntax newer than the parser can trigger parse errors.
-    /// Applies to `dead-code`, `architecture`, `health`, `audit`, and bare
-    /// `fallow`, in every output format. Also configurable via
-    /// `failOnParseError` in the config file.
+    /// Applies to `dead-code`, `architecture`, `duplication`, `health`,
+    /// `audit`, and bare `fallow`, in every output format. Also configurable
+    /// via `failOnParseError` in the config file.
     #[arg(hide_short_help = true, long, global = true, help_heading = "Gates")]
     pub fail_on_parse_error: bool,
 

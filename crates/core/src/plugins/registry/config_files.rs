@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::{ConfigMatchers, Plugin, PluginResult, config_scope, project_read};
+use super::working_dir::{resolve_from_working_directory, resolves_from_working_directory};
+use super::{ConfigBase, ConfigMatchers, Plugin, PluginResult, config_scope, project_read};
+use crate::plugins::PluginContext;
 use crate::plugins::config_parser::ParsedConfigAst;
 
 pub(super) fn matching_files<'a>(
@@ -32,12 +34,32 @@ pub(super) fn matching_files<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) enum ConfigMode<'a> {
-    /// The index of the first file from the filesystem fallback.
-    Discovered(usize),
+    Discovered {
+        /// The index of the first file from the filesystem fallback.
+        first_fallback: usize,
+        /// The manifest of the directory that the run starts from.
+        pkg: &'a fallow_config::PackageJson,
+    },
     Script {
         production_mode: bool,
         emit_overrides: &'a [crate::scripts::TscEmitOverride],
     },
+}
+
+impl PluginContext<'_> {
+    /// The registry and the plugins that select files before discovery share this reader.
+    pub(in crate::plugins) fn with_config_file<T: Send>(
+        &self,
+        path: &Path,
+        read: impl FnMut(&ParsedConfigAst<'_, '_>) -> T + Send,
+    ) -> Option<T> {
+        let source = project_read::read_project_file(self.project_root, path)?;
+        let relative = path.strip_prefix(self.project_root).unwrap_or(path);
+        let _span = tracing::warn_span!("config", path = %relative.display()).entered();
+        Some(project_read::with_project_root(self.project_root, || {
+            ParsedConfigAst::with(&source, path, read)
+        }))
+    }
 }
 
 /// Each worker owns the arena for one file. Only the results cross threads.
@@ -52,27 +74,22 @@ pub(super) fn resolve_files(
     for (index, &(path, _)) in files.iter().enumerate() {
         by_path.entry(path).or_default().push(index);
     }
+    let ctx = PluginContext { root, project_root };
     let trace = crate::trace_context::TraceContext::current();
     let resolved: Vec<_> = by_path
         .into_par_iter()
         .filter_map(|(path, indices)| {
             trace.run(|| {
-                let source = project_read::read_project_file(project_root, path)?;
-                let relative = path.strip_prefix(project_root).unwrap_or(path);
-                let _span = tracing::warn_span!("config", path = %relative.display()).entered();
-                let results = project_read::with_project_root(project_root, || {
-                    ParsedConfigAst::with(&source, path, |ast| {
-                        indices
-                            .iter()
-                            .map(|&index| {
-                                let plugin = files[index].1;
-                                let result = mode.resolve(plugin, ast, index, root, project_root);
-                                (index, result)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                });
-                Some(results)
+                ctx.with_config_file(path, |ast| {
+                    indices
+                        .iter()
+                        .map(|&index| {
+                            let plugin = files[index].1;
+                            let result = mode.resolve(plugin, ast, index, root, project_root);
+                            (index, result)
+                        })
+                        .collect::<Vec<_>>()
+                })
             })
         })
         .collect();
@@ -103,13 +120,23 @@ impl ConfigMode<'_> {
                 } else {
                     plugin.resolve_script_config_with_emit(ast, root, project_root, emit_override)
                 };
+                if plugin.config_base() == ConfigBase::WorkingDirectory {
+                    result = result.relative_to_working_directory();
+                }
                 config_scope::credit_script_config_package(plugin, &mut result, root, project_root);
                 result
             }
-            Self::Discovered(first) if index >= first && root == project_root => {
+            Self::Discovered { pkg, .. }
+                if resolves_from_working_directory(plugin, ast.path, root, pkg) =>
+            {
+                resolve_from_working_directory(plugin, ast, root, project_root)
+            }
+            Self::Discovered { first_fallback, .. }
+                if index >= first_fallback && root == project_root =>
+            {
                 plugin.resolve_config(ast, root)
             }
-            Self::Discovered(_) => plugin.resolve_config_in_project(ast, root, project_root),
+            Self::Discovered { .. } => plugin.resolve_config_in_project(ast, root, project_root),
         };
         config_scope::scope_config_dependencies(plugin, &mut result, ast.path, project_root);
         result

@@ -1,9 +1,9 @@
 //! Modules that a tool config names in a string: a local file or a package.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::PluginResult;
-use super::config_parser::{ParsedConfigAst, is_inside_root};
+use super::config_parser::{self, ParsedConfigAst, is_inside_root};
 use super::installed_packages::declared_dependencies;
 use super::module_request::{is_local_module_specifier, push_local_module};
 use crate::discover::project_read::{config_project_root, read_project_file};
@@ -100,6 +100,73 @@ pub(super) fn named_modules(ast: &ParsedConfigAst<'_, '_>, keys: &[&str]) -> Vec
     })
 }
 
+/// Whether a colon in `raw` marks a scheme, such as `npm:`, and not the drive
+/// of an absolute Windows path.
+pub(super) fn has_scheme(raw: &str) -> bool {
+    raw.contains(':') && !Path::new(raw).is_absolute()
+}
+
+/// `raw`, which is relative to the directory of `config_path`, relative to
+/// `root`. A path in a sibling package keeps its leading `../` segments.
+pub(super) fn path_from_root(
+    raw: impl AsRef<Path>,
+    config_path: &Path,
+    root: &Path,
+) -> Option<String> {
+    let raw = raw.as_ref();
+    if let Some(outside) = project_path_outside(raw, root) {
+        return Some(outside);
+    }
+    if let Some(inside) = config_parser::normalize_config_path(raw, config_path, root) {
+        return Some(inside);
+    }
+    let text = config_parser::path_to_config_string(raw);
+    if text.starts_with('/') || raw.is_absolute() {
+        return None;
+    }
+    config_parser::parent_relative_config_path(&text, config_path, root).or_else(|| {
+        // The base directory itself can be outside `root`, so a path without
+        // `../` segments can name a file of a sibling package.
+        let directory = config_path.parent().filter(|dir| dir.is_absolute())?;
+        config_parser::parent_relative_path(&directory.join(raw), root)
+    })
+}
+
+/// An absolute `path` that is in the project but not below `root`, with leading
+/// `../` segments. `None` for any other path.
+pub(super) fn project_path_outside(path: &Path, root: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = config_parser::lexical_normalize(path);
+    if path.starts_with(root) || !path.starts_with(config_project_root(root)) {
+        return None;
+    }
+    config_parser::parent_relative_path(&path, root)
+}
+
+/// The directory `raw`, which is relative to the directory of `config_path`,
+/// relative to `root`. A directory above `root` or in a sibling package keeps
+/// its leading `../` segments.
+pub(super) fn directory_from_root(raw: &Path, config_path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Some(inside) = config_parser::normalize_filesystem_alias_target(raw, config_path, root) {
+        return Some(PathBuf::from(inside));
+    }
+    let base = config_path.parent().unwrap_or(root);
+    let directory = config_parser::lexical_normalize(&base.join(raw));
+    if !directory.starts_with(config_project_root(root)) {
+        return None;
+    }
+    let mut climbs = PathBuf::new();
+    for ancestor in root.ancestors() {
+        if let Ok(rest) = directory.strip_prefix(ancestor) {
+            return Some(climbs.join(rest));
+        }
+        climbs.push("..");
+    }
+    None
+}
+
 /// The directory of the config file, or `root` for a relative config path.
 pub(super) fn config_dir<'a>(ast: &ParsedConfigAst<'a, '_>, root: &'a Path) -> &'a Path {
     ast.path
@@ -123,7 +190,9 @@ pub(super) fn package_dir<'a>(ast: &ParsedConfigAst<'a, '_>, root: &'a Path) -> 
     config_dir(ast, root)
         .ancestors()
         .take_while(|dir| dir.starts_with(root))
-        .find(|dir| dir.join("package.json").is_file())
+        .find(|dir| {
+            crate::discover::project_read::is_probed_file_if_cached(&dir.join("package.json"))
+        })
         .unwrap_or(root)
 }
 

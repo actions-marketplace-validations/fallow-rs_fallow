@@ -873,6 +873,7 @@ pub struct SemanticUsage {
     pub declaration_merges: Vec<fallow_types::extract::DeclarationMergeFact>,
     mock_api_reference_spans: MockApiReferenceSpans,
     svelte_context_sites: Vec<fallow_types::extract::SvelteContextSite>,
+    route_loader_uses: crate::route_loader_uses::RouteLoaderUses,
     module_binding_reference_spans: rustc_hash::FxHashSet<Span>,
     /// The sink callee roots that resolve to a declared non-import binding.
     local_sink_callee_roots: rustc_hash::FxHashSet<Span>,
@@ -1180,6 +1181,11 @@ fn compute_semantic_usage_with_candidates(
         declaration_merges: declaration_merge_facts(&semantic),
         mock_api_reference_spans,
         svelte_context_sites: svelte_context::collect(&semantic, imports),
+        route_loader_uses: if candidates.checks_route_loader_keys {
+            crate::route_loader_uses::collect(&semantic, program, imports)
+        } else {
+            crate::route_loader_uses::RouteLoaderUses::default()
+        },
         module_binding_reference_spans,
         local_sink_callee_roots: local_callee_roots(&semantic, candidates.sink_callee_roots),
         local_callee_use_sites: local_callee_use_sites(&semantic, imports, &candidates.callee_uses),
@@ -1195,7 +1201,7 @@ fn compute_semantic_usage_with_candidates(
         namespace_member_uses,
         unreferenced_import_equals_bindings: import_equals.unreferenced,
         component_contracts: if flags.contains(CandidateFlags::COMPONENT_CONTRACTS) {
-            crate::component_contracts::collect(&semantic, imports, exports)
+            crate::component_contracts::collect(&semantic, imports, candidates.requires, exports)
         } else {
             fallow_types::extract::ComponentContractFacts::default()
         },
@@ -1436,7 +1442,12 @@ pub fn compute_import_binding_usage(
             callback_captures: &rustc_hash::FxHashSet::default(),
             imported_calls: &rustc_hash::FxHashSet::default(),
             opaque_loads: &rustc_hash::FxHashSet::default(),
+            requires: crate::component_contracts::RequireInput {
+                calls: &[],
+                create_require_aliases: &rustc_hash::FxHashSet::default(),
+            },
             loaded_bindings: &rustc_hash::FxHashSet::default(),
+            checks_route_loader_keys: false,
             sink_callee_roots: &[],
             callee_uses: semantic_attachment::CalleeUseScope {
                 uses: &[],

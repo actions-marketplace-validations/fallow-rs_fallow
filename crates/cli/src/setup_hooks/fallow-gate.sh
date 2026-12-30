@@ -926,11 +926,13 @@ else
   esac
 fi
 
-# Every git call of the gate refuses a bare repository that git finds on its
-# own. A directory of the analyzed tree can have the shape of a bare
-# repository, and its config could then name another work tree.
+# Every git call of the gate disables the pager, lazy promisor fetches,
+# protocol helpers, bare repository auto-discovery, hooks, and core.fsmonitor.
+# Do not set LC_ALL here because gate_git runs in subshells (issue #6949).
 gate_git() {
-  git -c safe.bareRepository=explicit "$@"
+  GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none \
+    git --no-pager -c safe.bareRepository=explicit -c core.fsmonitor=false \
+    -c core.hooksPath=/dev/null "$@"
 }
 
 # The gate looks for the fallow on PATH only after it knows the targets of
@@ -1552,11 +1554,17 @@ gate_add_exec_dir() {
 }
 
 is_git_write_command() {
-  local cmd="${1//$'\r'/}" segment cd_dir="" dir value found=1 track=1 separators=';|&'
+  local cmd="$1" segment cd_dir="" dir value found=1 track=1 separators=';|&'
   local open_mark=$'\001(' close_mark=$'\001)' reset_mark=$'\001R' joined=""
   local cd_steps=0 cd_read=0 i count word option quoted subtree wrapper wrapper_dir exec_dir
   local -a saved_dirs=() pushed_dirs=() words=()
   GIT_WRITE_CANDIDATES=()
+  case "$cmd" in
+    *$'\r'*)
+      gate_replace "$cmd" $'\r' ""
+      cmd="$GATE_OUT"
+      ;;
+  esac
   # Each `cd` target is an audit candidate, also a `cd` in a subshell. A `cd`
   # in a subshell does not change the directory of the later commands, so `(`
   # saves the directory and `)` restores it. An unmatched `)` keeps it. A
@@ -2874,14 +2882,22 @@ gate_write_drop_heredocs() {
 # without such a character, which is_git_write_command did not check.
 gate_quoted_write() {
   local LC_ALL=C
-  local cmd="${1//$'\r'/}" n i=0 c next top_tag="" GW_POPPED="" tab=$'\t'
+  local gw_view="${2:-0}"
+  # Skip CR stripping during view classification when the raw length exceeds
+  # 2 * GATE_TRACK_LIMIT: even chunked replacement grows quadratically on large
+  # strings in bash 3.2, and any CRLF text whose stripped length fits within
+  # GATE_TRACK_LIMIT is at most 2 * GATE_TRACK_LIMIT bytes before CR stripping.
+  if [ "$gw_view" -eq 1 ] && [ "${#1}" -gt "$((GATE_TRACK_LIMIT * 2))" ]; then
+    return 0
+  fi
+  local cmd="$1" n i=0 c next top_tag="" GW_POPPED="" tab=$'\t'
   local quote="" param_depth=0 case_depth=0
   local tok_val="" tok_dyn=0 tok_assign=0 tok_dollar=0 tok_seen=0 tok_quoted=0 tok_split=0
   local seg_state=cmd seg_wrapper="" seg_skip=0 seg_need_arg=0 seg_after_redir=0
   local cmd_has_write=0 cmd_has_git=0 gw_hit=0 gw_deferred_write=0 gw_pipe_pending=0
   local in_hd=0 hd_idx=0 gw_hd_next_strip=0 hd_line_end hd_line hd_body_end hd_prefix hd_matched
   # The here-documents from index gw_hd_floor on belong to the open nesting level.
-  local gw_hd_floor=0 gw_view="${2:-0}"
+  local gw_hd_floor=0
   local -a quote_stack=() param_stack=() seg_stack=() tok_val_stack=() tok_meta_stack=()
   local -a gw_hd_delim=() gw_hd_strip=() gw_hd_quoted=()
   local gw_groups="" gw_group_floor=0
@@ -2902,6 +2918,12 @@ gate_quoted_write() {
   local -a gw_hd_run=() gw_hd_files=() gw_hd_pipe=()
   local gw_hd_bound=0 hd_run="" hd_files="" hd_pipe=0 hd_start=0
   local -a run_stack=() files_stack=() in_stack=() hd_files_stack=()
+  case "$cmd" in
+    *$'\r'*)
+      gate_replace "$cmd" $'\r' ""
+      cmd="$GATE_OUT"
+      ;;
+  esac
   case "$cmd" in
     *[\'\"\\\$\{\`\?\*\[\<\>]*) ;;
     *) [ "$gw_view" -ne 0 ] || return 1 ;;
@@ -4295,7 +4317,13 @@ fi
 
 set -f
 gate_strip_quoted_heredocs "$CMD"
-GATE_SCAN_CMD="${GATE_OUT//$'\r'/}"
+GATE_SCAN_CMD="$GATE_OUT"
+case "$GATE_SCAN_CMD" in
+  *$'\r'*)
+    gate_replace "$GATE_SCAN_CMD" $'\r' ""
+    GATE_SCAN_CMD="$GATE_OUT"
+    ;;
+esac
 GIT_WRITE=0
 if is_git_write_command "$GATE_SCAN_CMD"; then
   GIT_WRITE=1
@@ -4920,9 +4948,77 @@ GATE_INDEX_NOTE="fallow-gate: the audit read the staged content, which differs f
 # Returns 0 when the index differs from the work tree in a tracked file, in the
 # repository of the directory $1. An untracked file makes no difference here. A
 # git error returns 1.
+#
+# git diff runs clean and process filters from .gitattributes,
+# .git/info/attributes, and core.attributesFile, and refreshes the index (which
+# can fire post-index-change hooks, including config-defined hook.<name>.command
+# hooks on Git 2.54+). This function lists config keys with `git config -z
+# --list --name-only` (avoiding locale-sensitive regex matching on non-UTF-8
+# driver names) and overrides every filter.* driver key and hook.*.command key
+# with an empty value or false through --config-env before git diff runs. It
+# also disables external diff drivers, textconv, and diff.relative. Because
+# clean filters do not run, a stat-dirty file whose filter changes content
+# (such as Git LFS) counts as differing and triggers the staged audit. When the
+# config exceeds 4096 total entries, 512 matching filter/hook entries, or 256
+# unique filter/hook keys, this function skips git diff and returns 0 so a
+# plain commit audits the staged content.
 gate_index_differs() {
-  local status=0
-  gate_git --no-optional-locks -C "${1:-.}" diff --quiet --no-ext-diff --ignore-submodules=dirty >/dev/null 2>&1 || status=$?
+  local dir="${1:-.}" status=0
+  (
+    unset GIT_CONFIG
+    cfg_rc=0
+    gate_git --no-optional-locks -C "$dir" config -z --list --name-only \
+      2>/dev/null || cfg_rc=$?
+    if [ "$cfg_rc" -eq 0 ]; then
+      printf 'OK\0' || true
+    fi
+  ) | (
+    key="" prev="" ok=0 cfg_entries=0 matched=0 added=0
+    max_entries=4096 max_matched=512 max_keys=256
+    seen_keys=()
+    override_args=()
+    while IFS= read -r -d '' key; do
+      if [ "$key" = "OK" ]; then
+        ok=1
+        break
+      fi
+      cfg_entries=$((cfg_entries + 1))
+      if [ "$cfg_entries" -gt "$max_entries" ]; then
+        exit 1
+      fi
+      case "$key" in
+        filter.*.clean | filter.*.process | filter.*.smudge | filter.*.required | hook.*.command) ;;
+        *) continue ;;
+      esac
+      matched=$((matched + 1))
+      if [ "$matched" -gt "$max_matched" ]; then
+        exit 1
+      fi
+      for prev in ${seen_keys[@]+"${seen_keys[@]}"}; do
+        [ "$prev" != "$key" ] || continue 2
+      done
+      seen_keys+=("$key")
+      added=$((added + 1))
+      if [ "$added" -gt "$max_keys" ]; then
+        exit 1
+      fi
+      case "$key" in
+        hook.*.command) override_args+=(--config-env="${key%.command}.enabled=GATE_GIT_FALSE") ;;
+        *.required) override_args+=(--config-env="${key}=GATE_GIT_FALSE") ;;
+        *) override_args+=(--config-env="${key}=GATE_GIT_EMPTY") ;;
+      esac
+    done
+    [ "$ok" -eq 1 ] || exit 2
+    export GATE_GIT_EMPTY="" GATE_GIT_FALSE="false"
+    diff_rc=0
+    gate_git --no-optional-locks -C "$dir" \
+      -c diff.relative=false \
+      ${override_args[@]+"${override_args[@]}"} \
+      diff --quiet --no-ext-diff --no-textconv \
+      --submodule=short --ignore-submodules=dirty \
+      >/dev/null 2>&1 || diff_rc=$?
+    exit "$diff_rc"
+  ) || status=$?
   [ "$status" -eq 1 ]
 }
 

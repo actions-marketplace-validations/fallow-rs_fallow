@@ -369,6 +369,10 @@ pub fn resolve_git_common_dir_and_toplevel(
 mod committed;
 pub use committed::{committed_changed_files_since, try_get_committed_renamed_files};
 
+#[path = "changed_files_report.rs"]
+mod report;
+pub use report::retain_findings_in_files;
+
 #[path = "changed_files_excluded.rs"]
 mod excluded;
 pub use excluded::{load_excluded_untracked_paths, set_excluded_untracked_paths};
@@ -426,9 +430,21 @@ impl<'a> ChangedFilesBatch<'a> {
     }
 }
 
-const WORKING_TREE_DIFF_ARGS: &[&str] = &["diff", "--name-only", "-z", "HEAD", "--"];
+const WORKING_TREE_DIFF_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=dirty",
+    "--name-only",
+    "-z",
+    "HEAD",
+    "--",
+];
 const WORKING_TREE_RENAMES_ARGS: &[&str] = &[
     "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=dirty",
     "--name-status",
     "-z",
     "--find-renames",
@@ -482,6 +498,8 @@ fn committed_changed_files_validated(
         toplevel,
         &[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "-z",
             "--end-of-options",
@@ -630,6 +648,9 @@ fn merge_renames_against_tree(
         toplevel,
         &[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
             "--name-status",
             "-z",
             "--find-renames",
@@ -684,8 +705,7 @@ fn collect_git_name_status(
     toplevel: &Path,
     args: &[&str],
 ) -> Result<NameStatus, ChangedFilesError> {
-    let output = spawn_output(&mut git_command(cwd, args))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    let output = committed::spawn_diff_with_promisor_retry(cwd, args)?;
 
     if !output.status.success() {
         return Err(changed_files_error_from_output(&output));
@@ -757,7 +777,7 @@ pub fn try_read_merge_base_files(
         // `<commit>:./<path>` resolves the path from the working directory,
         // which is the project root, also below the repository root.
         let object = format!("{merge_base}:./{path}");
-        let output = spawn_output(&mut git_command(root, &["cat-file", "blob", &object]))
+        let mut output = spawn_output(&mut git_command(root, &["cat-file", "blob", &object]))
             .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
         if !output.status.success() {
             // A path that is not in the merge-base tree is a new file. A path
@@ -770,9 +790,20 @@ pub fn try_read_merge_base_files(
             ))
             .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
             if listed.status.success() {
-                return Err(changed_files_error_from_output(&output));
+                let oid = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+                if !oid.is_empty()
+                    && crate::churn::prefetch::repo_has_promisor_pack(root)
+                    && crate::churn::prefetch::prefetch_missing_blobs(root, &[oid])
+                {
+                    output = spawn_output(&mut git_command(root, &["cat-file", "blob", &object]))
+                        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+                }
+                if !output.status.success() {
+                    return Err(changed_files_error_from_output(&output));
+                }
+            } else {
+                continue;
             }
-            continue;
         }
         if let Ok(text) = String::from_utf8(output.stdout) {
             texts.insert(path.clone(), text);
@@ -787,9 +818,10 @@ pub fn try_read_merge_base_files(
 /// `diff.dstPrefix` in a user config otherwise change them. A changed head
 /// prefix drops each file of the diff, and a changed base prefix drops the
 /// base path of a deleted file (#5983).
-const PATCH_DIFF_ARGS: [&str; 4] = [
+const PATCH_DIFF_ARGS: [&str; 5] = [
     "--no-ext-diff",
     "--no-textconv",
+    "--submodule=short",
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
@@ -805,13 +837,12 @@ fn changed_diff(
 
     let mut args = vec!["diff"];
     args.extend(PATCH_DIFF_ARGS);
-    args.extend(["--relative", "--unified=0"]);
+    args.extend(["--ignore-submodules=dirty", "--relative", "--unified=0"]);
     if detect_copies {
         args.extend(["-M", "-C"]);
     }
     args.extend(["--end-of-options", &merge_base, "--"]);
-    let output = spawn_output(&mut git_command(root, &args))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    let output = committed::spawn_diff_with_promisor_retry(root, &args)?;
 
     if !output.status.success() {
         return Err(changed_files_error_from_output(&output));
@@ -906,8 +937,12 @@ fn collect_git_paths(
     toplevel: &Path,
     args: &[&str],
 ) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
-    let output = spawn_output(&mut git_command(cwd, args))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    let output = if args.first() == Some(&"diff") {
+        committed::spawn_diff_with_promisor_retry(cwd, args)?
+    } else {
+        spawn_output(&mut git_command(cwd, args))
+            .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -972,35 +1007,24 @@ pub fn filter_results_by_changed_files(
 }
 
 /// Scope dead-code results like [`filter_results_by_changed_files`], but keep
-/// every unused file and every unused export.
+/// every finding that an audit compares with its base.
 ///
-/// A change can make a file or an export unused without a change to it: the
-/// change removes its last import, or a config change removes an entry point.
-/// `fallow audit --gate new-only` keeps these findings, compares them with the
-/// base, and reports only the ones that the base did not report.
+/// A change can introduce a finding without a change to the file of that
+/// finding: it removes the last use of a dependency, an export or a class
+/// member, or a config change removes an entry point. `fallow audit --gate
+/// new-only` compares these findings with the base, and reports only the ones
+/// that the base did not report.
 #[expect(
     clippy::implicit_hasher,
     reason = "fallow standardizes on FxHashSet across the workspace"
 )]
-pub fn filter_results_by_changed_files_keeping_unused_code(
+pub fn filter_results_by_changed_files_keeping_compared_findings(
     results: &mut AnalysisResults,
     changed_files: &FxHashSet<PathBuf>,
 ) {
-    keeping_unused_code(results, |results| {
+    crate::audit::audit_keys::keeping_compared_findings(results, |results| {
         filter_results_by_changed_files(results, changed_files);
     });
-}
-
-/// Run `filter` over `results`, but keep every unused file and unused export.
-pub(crate) fn keeping_unused_code(
-    results: &mut AnalysisResults,
-    filter: impl FnOnce(&mut AnalysisResults),
-) {
-    let unused_files = std::mem::take(&mut results.unused_files);
-    let unused_exports = std::mem::take(&mut results.unused_exports);
-    filter(results);
-    results.unused_files = unused_files;
-    results.unused_exports = unused_exports;
 }
 
 /// Path membership for one resolved result scope. Implementations own path

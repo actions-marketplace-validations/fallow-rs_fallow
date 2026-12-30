@@ -101,7 +101,11 @@ where
     builder.group_workspace_config_findings(results);
     builder.group_component_health_findings(results);
 
-    finalize_groups(builder.into_groups(), group_owners, include_owners)
+    let mut groups = builder.into_groups();
+    for group in groups.values_mut() {
+        group.generated_files = results.generated_files.clone();
+    }
+    finalize_groups(groups, group_owners, include_owners)
 }
 
 struct GroupingBuilder<F> {
@@ -396,6 +400,11 @@ where
         for item in &results.constant_parameters {
             self.entry_for_path(&item.parameter.path)
                 .constant_parameters
+                .push(item.clone());
+        }
+        for item in &results.unused_return_keys {
+            self.entry_for_path(&item.key.path)
+                .unused_return_keys
                 .push(item.clone());
         }
         for item in &results.absent_component_props {

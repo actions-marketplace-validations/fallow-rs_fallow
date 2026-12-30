@@ -13,8 +13,11 @@ pub(super) struct SemanticReferenceCandidates<'a> {
     pub(super) callback_captures: &'a rustc_hash::FxHashSet<Span>,
     pub(super) imported_calls: &'a rustc_hash::FxHashSet<Span>,
     pub(super) opaque_loads: &'a rustc_hash::FxHashSet<Span>,
+    pub(super) requires: crate::component_contracts::RequireInput<'a>,
     /// The local names that `import()` and `require()` calls bind.
     pub(super) loaded_bindings: &'a rustc_hash::FxHashSet<String>,
+    /// Whether the module is a route module whose loader data keys are checked.
+    pub(super) checks_route_loader_keys: bool,
     pub(super) sink_callee_roots: &'a [crate::visitor::SinkCalleeRoot],
     pub(super) callee_uses: semantic_attachment::CalleeUseScope<'a>,
 }
@@ -62,7 +65,9 @@ pub fn compute_semantic_usage_for_extractor_with_mode(
             callback_captures: &callback_candidates,
             imported_calls: &imported_call_candidates,
             opaque_loads: &opaque_loads,
+            requires: extractor.require_input(),
             loaded_bindings: &loaded_bindings,
+            checks_route_loader_keys: extractor.checks_route_loader_keys(),
             sink_callee_roots: extractor.sink_callee_roots(),
             callee_uses: CalleeUseScope {
                 uses: extractor.callee_uses(),
@@ -76,6 +81,7 @@ pub fn compute_semantic_usage_for_extractor_with_mode(
         std::mem::take(&mut semantic_usage.import_type_uses),
     );
     extractor.svelte_context_sites = std::mem::take(&mut semantic_usage.svelte_context_sites);
+    extractor.apply_route_loader_uses(std::mem::take(&mut semantic_usage.route_loader_uses));
     extractor.mark_local_sink_callees(&semantic_usage.local_sink_callee_roots);
     extractor.split_local_callee_uses(&semantic_usage.local_callee_use_sites);
     extractor.resolve_computed_enum_key_uses(&semantic_usage.module_binding_reference_spans);

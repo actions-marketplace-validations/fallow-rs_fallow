@@ -111,7 +111,7 @@
       "default": []
     },
     "ignoreCommandEntries": {
-      "description": "Command names whose file arguments fallow should not treat as entry points (default: `[]`). Fallow inspects commands in `package.json` scripts (root and workspaces), GitHub Actions, GitLab CI, Dockerfiles, Procfiles, and `fly.toml` files, normally treating referenced files (like `node scripts/seed.ts`) as entry points.\n\nListed commands still count as used dependencies and still track their `--config` files. Linters and formatters (ESLint, Prettier, Oxlint, Oxfmt, Biome, Stylelint, and similar tools) never turn their target files into entry points and do not need to be listed.\n\nUse this for commands whose file arguments are data rather than executable code (for example, `[\"my-codegen\"]`), or set `[\"*\"]` to disable command entry-point discovery entirely and declare entries in `entry`. Names match the exact command filename after stripping environment variables and wrapper prefixes (`npx`, `pnpm exec`, `yarn run`, `varlock run --`); `*` is the only wildcard.",
+      "description": "Command names whose file arguments fallow should not treat as entry points (default: `[]`). Fallow inspects commands in `package.json` scripts (root and workspaces), CI files, task files such as a `Makefile`, Git hooks, Dockerfiles, Procfiles, and `fly.toml` files, normally treating referenced files (like `node scripts/seed.ts`) as entry points.\n\nListed commands still count as used dependencies and still track their `--config` files. Linters and formatters (ESLint, Prettier, Oxlint, Oxfmt, Biome, Stylelint, and similar tools) never turn their target files into entry points and do not need to be listed.\n\nUse this for commands whose file arguments are data rather than executable code (for example, `[\"my-codegen\"]`), or set `[\"*\"]` to disable command entry-point discovery entirely and declare entries in `entry`. Names match the exact command filename after stripping environment variables and wrapper prefixes (`npx`, `pnpm exec`, `yarn run`, `varlock run --`); `*` is the only wildcard.",
       "type": "array",
       "items": {
         "type": "string"
@@ -288,6 +288,7 @@
         "unused-component-prop": "warn",
         "absent-component-prop": "off",
         "constant-parameter": "off",
+        "unused-return-key": "off",
         "unused-component-emit": "warn",
         "unused-component-input": "warn",
         "unused-component-output": "warn",
@@ -468,7 +469,7 @@
       "default": []
     },
     "overrides": {
-      "description": "Ordered list of per-file rule severity overrides layered on top of top-level `rules`. Each entry specifies `files` (glob patterns) and `rules` (partial map of rules to `error`, `warn`, or `off`). Entries apply in order, and later entries win if multiple entries match the same file. A single `*` matches within one path segment; use `**` to match across directories.\n\nAn override can turn on a rule that is `off` at the top level only for the security rules and for `absent-component-prop`, `added-dependency`, `added-suppression`, `code-duplication`, `constant-parameter`, `diverged-clone-sibling`, `dropped-mapped-column`, `duplicate-prop-shape`, `high-cognitive-complexity`, `high-crap-score`, `high-cyclomatic-complexity`, `introduced-clone-group`, `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`, `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for `code-duplication` markers), `test-only-branch`, `test-only-export`, `test-only-file`, `thin-wrapper`, `weakened-test` and `write-outside-transaction`. The detector of each other rule does not run while the top-level rule is `off`, and fallow reports the entry as an `override-rule-ineffective` diagnostic. Turn such a rule on in `rules` and use an override to set `off` for excluded paths. Project-level rules ignore per-file overrides: `unused-dependency`, `unused-dev-dependency`, `unused-optional-dependency`, `unlisted-dependency`, `unlisted-binary`, `type-only-dependency`, `test-only-dependency`, `dev-dependency-in-production`, `duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`. Setting any of those in an override emits an `override-rule-ineffective` diagnostic naming the right setting to use.",
+      "description": "Ordered list of per-file rule severity overrides layered on top of top-level `rules`. Each entry specifies `files` (glob patterns) and `rules` (partial map of rules to `error`, `warn`, or `off`). Entries apply in order, and later entries win if multiple entries match the same file. A single `*` matches within one path segment; use `**` to match across directories.\n\nAn override can turn on a rule that is `off` at the top level only for the security rules and for `absent-component-prop`, `added-dependency`, `added-suppression`, `code-duplication`, `constant-parameter`, `diverged-clone-sibling`, `dropped-mapped-column`, `duplicate-prop-shape`, `high-cognitive-complexity`, `high-crap-score`, `high-cyclomatic-complexity`, `introduced-clone-group`, `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`, `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for `code-duplication` markers), `test-only-branch`, `test-only-export`, `test-only-file`, `thin-wrapper`, `unused-return-key`, `weakened-test` and `write-outside-transaction`. The detector of each other rule does not run while the top-level rule is `off`, and fallow reports the entry as an `override-rule-ineffective` diagnostic. Turn such a rule on in `rules` and use an override to set `off` for excluded paths. Project-level rules ignore per-file overrides: `unused-dependency`, `unused-dev-dependency`, `unused-optional-dependency`, `unlisted-dependency`, `unlisted-binary`, `type-only-dependency`, `test-only-dependency`, `dev-dependency-in-production`, `duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`. Setting any of those in an override emits an `override-rule-ineffective` diagnostic naming the right setting to use.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ConfigOverride"
@@ -523,7 +524,7 @@
       "type": "boolean"
     },
     "failOnParseError": {
-      "description": "Fail the run with exit code 1 if fallow cannot parse a source file cleanly (default: `false`; CLI equivalent: `--fail-on-parse-error`).\n\nWhen `true`, any `source-parse-degraded` or `source-nesting-too-deep` diagnostic in `workspace_diagnostics[]` triggers the `parse-error` gate in `gate_outcomes` and lists the affected files. When `false`, parse errors only warn. Applies to `fallow dead-code`, `fallow health`, `fallow audit`, `fallow architecture`, and bare `fallow`. Older fallow versions reject this key as unknown, so pair it with `minimumVersion`.",
+      "description": "Fail the run with exit code 1 if fallow cannot parse a source file cleanly (default: `false`; CLI equivalent: `--fail-on-parse-error`).\n\nWhen `true`, any `source-parse-degraded` or `source-nesting-too-deep` diagnostic in `workspace_diagnostics[]` triggers the `parse-error` gate in `gate_outcomes` and lists the affected files. When `false`, parse errors only warn. Applies to `fallow dead-code`, `fallow architecture`, `fallow duplication`, `fallow health`, `fallow audit`, and bare `fallow`. Older fallow versions reject this key as unknown, so pair it with `minimumVersion`.",
       "type": "boolean",
       "default": false
     },
@@ -2311,6 +2312,11 @@
         },
         "constant-parameter": {
           "description": "Function parameters (and keys of destructured options parameters) that\nevery visible call site passes the same way. Requires manual review.\n\nDefaults to `off`.",
+          "$ref": "#/$defs/Severity",
+          "default": "off"
+        },
+        "unused-return-key": {
+          "description": "Keys of returned objects that no caller reads. Defaults to `off`.",
           "$ref": "#/$defs/Severity",
           "default": "off"
         },
@@ -4313,7 +4319,7 @@
           }
         },
         "rules": {
-          "description": "Rule severities (`error`, `warn`, or `off`) applied to files matching\n`files`. Any omitted rule keeps its top-level severity.\n\nProject-level rules ignore per-file overrides: `unused-dependency`,\n`unused-dev-dependency`, `unused-optional-dependency`,\n`unlisted-dependency`, `unlisted-binary`, `type-only-dependency`,\n`test-only-dependency`, `dev-dependency-in-production`,\n`duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`.\nSetting one here triggers an `override-rule-ineffective` diagnostic\npointing to the supported option.\n\nWhen a rule is `off` at the top level, an override can turn it on only if\nit is a security rule or one of `absent-component-prop`,\n`added-dependency`, `added-suppression`, `code-duplication`,\n`constant-parameter`, `diverged-clone-sibling`,\n`dropped-mapped-column`, `duplicate-prop-shape`,\n`high-cognitive-complexity`, `high-crap-score`,\n`high-cyclomatic-complexity`, `introduced-clone-group`,\n`invalid-suppression-marker`, `invalid-threshold-override`, `long-file`,\n`low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for\n`code-duplication` markers), `test-only-branch`, `test-only-export`,\n`test-only-file`, `thin-wrapper`, `weakened-test` and\n`write-outside-transaction`. The detector of each other rule does not\nrun, and fallow reports the entry as an `override-rule-ineffective`\ndiagnostic.",
+          "description": "Rule severities (`error`, `warn`, or `off`) applied to files matching\n`files`. Any omitted rule keeps its top-level severity.\n\nProject-level rules ignore per-file overrides: `unused-dependency`,\n`unused-dev-dependency`, `unused-optional-dependency`,\n`unlisted-dependency`, `unlisted-binary`, `type-only-dependency`,\n`test-only-dependency`, `dev-dependency-in-production`,\n`duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`.\nSetting one here triggers an `override-rule-ineffective` diagnostic\npointing to the supported option.\n\nWhen a rule is `off` at the top level, an override can turn it on only if\nit is a security rule or one of `absent-component-prop`,\n`added-dependency`, `added-suppression`, `code-duplication`,\n`constant-parameter`, `diverged-clone-sibling`,\n`dropped-mapped-column`, `duplicate-prop-shape`,\n`high-cognitive-complexity`, `high-crap-score`,\n`high-cyclomatic-complexity`, `introduced-clone-group`,\n`invalid-suppression-marker`, `invalid-threshold-override`, `long-file`,\n`low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for\n`code-duplication` markers), `test-only-branch`, `test-only-export`,\n`test-only-file`, `thin-wrapper`, `unused-return-key`, `weakened-test` and\n`write-outside-transaction`. The detector of each other rule does not\nrun, and fallow reports the entry as an `override-rule-ineffective`\ndiagnostic.",
           "$ref": "#/$defs/PartialRulesConfig",
           "default": {}
         }
@@ -4615,6 +4621,17 @@
         },
         "constant-parameter": {
           "description": "Override severity for `constant-parameter` on matching files. Omit to inherit from top-level `rules`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unused-return-key": {
+          "description": "Override severity for `unused-return-key` on matching files. Omit to inherit from top-level `rules`.",
           "anyOf": [
             {
               "$ref": "#/$defs/Severity"
@@ -6042,7 +6059,7 @@
       "description": "Value of `audit.gate`: which findings determine the `fallow audit` verdict.",
       "oneOf": [
         {
-          "description": "Fail only on findings introduced by the current change, determined by comparing against a base snapshot (default). Unused files or exports outside the changed files still count if the base snapshot did not report them.",
+          "description": "Fail only on findings introduced by the current change, determined by comparing against a base snapshot (default). Dead-code findings outside the changed files still count if the base snapshot did not report them.",
           "type": "string",
           "const": "new-only"
         },

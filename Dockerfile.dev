@@ -1,4 +1,4 @@
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 
 WORKDIR /src
 
@@ -6,7 +6,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --bin fallow
 
-FROM node:26-bookworm-slim@sha256:f17bfa4486587c0d959128f65173bdf7f93bec87814d18c01e9dfd45c8f6d748 AS runtime
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS runtime
 
 # tools/corepack/package-lock.json pins the corepack version and its hash.
 COPY tools/corepack/package.json tools/corepack/package-lock.json /opt/corepack/

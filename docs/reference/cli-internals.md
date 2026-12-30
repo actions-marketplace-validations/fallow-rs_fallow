@@ -249,7 +249,11 @@ The combined run enforces the same gates in every format. The CLI applies
 gate. An incomplete required comparison returns 2 after any available report
 is written. This includes an automatic shallow audit against HEAD itself,
 a Git scope that could not be applied, and a required baseline check with
-incomparable scopes. A valid empty diff passes.
+incomparable scopes. A valid empty diff passes, also when the base ref differs
+from the head: `DiffIndex::is_empty` is true, so the audit reports no
+introduced finding outside the changed files. A dependency finding of a changed
+manifest stays, because a diff does not filter it. A diff that only deletes a
+file is not empty.
 
 ## High-value paths
 
@@ -331,9 +335,17 @@ incomparable scopes. A valid empty diff passes.
     "legacy"` in JSON. It never fails the run.
   - The audit numbers repeated keys with `dead_code_occurrence_keys` (`:~1`,
     `:~2`, in collection order), so the base and the head compare by count
-    and the rename remap still sees the path as its own segment. An
-    unlisted-dependency finding is the package, not an import site, so a new
-    import site of a package that the base already reports stays inherited.
+    and the rename remap still sees the path as its own segment. Audit groups
+    unlisted dependencies and binaries by name. It also compares their
+    root-relative files and package script names so editing an existing
+    caller does not hide a new one, while a net-zero move or script rename
+    stays inherited. A repeated use in the same file or script counts as one
+    site, and a package or binary first seen on merged `main` keeps move
+    handling. Because site counts compare net additions against removals, a
+    removed caller (including one removed on merged `main`) offsets one
+    unrelated new caller. The counts cover the whole change, also with a path
+    argument or a diff, but the finding is introduced only when a new caller
+    is in that scope.
     A change to
     the audit key form must bump `AUDIT_BASE_SNAPSHOT_CACHE_VERSION` in
     `crates/cli/src/audit_cache.rs`. The cache key comes from the inputs of
@@ -528,7 +540,13 @@ incomparable scopes. A valid empty diff passes.
   left behind, and `audit_run::compare` then makes the head finding
   inherited. A base key is a candidate when no head finding has it and its
   path is a changed or deleted file. Each base key covers one head finding,
-  so a copy of moved code is introduced.
+  so a copy of moved code is introduced. A workspace audit collects the
+  keys of movable findings (`MOVABLE_RULES`, including exports, types,
+  and members) outside the selected workspaces on both sides before diff
+  filtering, type-aware refinement, and baseline filtering. When
+  type-aware refinement runs on the base, those unrefined keys join only
+  the syntactic fallback set so newly unused code cannot match as moved.
+  The old key must disappear even when the report omits its workspace.
   - Dead code: the base key has the same rule and the same parts as the head
     key, with another changed path. Only the rules in `MOVABLE_RULES` take
     part: their key names a symbol that the file declares. A dependency, a
@@ -541,36 +559,73 @@ incomparable scopes. A valid empty diff passes.
   - Clone groups use the same content fingerprint and instance count as
     `duplication`. Audit also records the sorted file paths so that it can match
     moves between changed files.
-- Audit unused code outside the changed files: under `--gate new-only`, the
-  head and base dead-code passes keep every unused file and unused export.
-  They pass `ChangeScopeOwner::CallerKeepingUnusedCode`
+- Audit findings outside the changed files: under `--gate new-only`, the head
+  and base dead-code passes keep the dead-code findings of the whole project.
+  They pass `ChangeScopeOwner::CallerComparingWithBase`
   (`crates/engine/src/change_scope.rs`), so the change scope keeps these
-  findings and the run still counts as change-scoped for a baseline. The CLI
-  then calls `filter_results_by_changed_files_keeping_unused_code` in
-  `crates/engine/src/changed_files.rs`.
-  `audit_run::attribute` calls `scope_unchanged_unused_code`
-  (`crates/engine/src/audit/audit_run/scope.rs`): such a finding outside the changed
-  files stays only when the base snapshot does not report its key. The base
-  pass uses the head config, so a removed entry point is not visible there.
-  When the change touches the config file of the head run,
-  `base_own_config_unused_code` (`crates/cli/src/audit_dead_code.rs`) runs
-  one more syntactic dead-code pass with the config of the base commit and
-  stores its unused-code keys in `AuditKeySnapshot::own_config_unused_code`.
-  `own_config_unused_code_keys` (`crates/engine/src/audit/audit_run/own_config.rs`)
-  also adds each unused file or unused export of the base pass with the head
-  config that the base config ignores (`ignorePatterns`, `ignoreFindings`,
-  `ignoreExports`, or an override that turns the rule off), and each unused
-  export in a file that the base config reports as an unused file. The base
-  config cannot prove that such code was in use. `config_path_under_root`
-  canonicalizes the config path and the root, so a relative `-c` path or a
-  path through a symlink still starts the pass.
-  `forget_unused_code_used_under_own_config` then removes each head key that
-  this set lacks from the base keys. The set is `None` when the base config
-  does not load or turns `unused-files` or `unused-exports` off, so a rule
-  that the change turns on does not gate old findings. The programmatic
-  backend gives the same verdict: its audit sections use the same change
-  scope owner, and its base pass runs the same second pass with the base
-  config (`crates/engine/src/programmatic/runtime/audit_own_config.rs`).
+  findings and the run still counts as change-scoped for a baseline. The base
+  snapshot stores the keys of every finding in
+  `AuditKeySnapshot::unscoped_dead_code`, and the keys in the changed files in
+  `dead_code`. `audit_run::attribute` calls `scope_head_findings`
+  (`crates/engine/src/audit/audit_run/finding_scope.rs`). A finding that the
+  base does not report stays in any file and with any diff filter. A finding
+  that the base also reports stays only when the change touches its file. The
+  origin of a finding comes from the keys of the whole head side, before the
+  report scope removes findings and file locations. A duplicate export that
+  only lost files is inherited, and one that got a file is introduced and
+  names all its files. A cycle that only lost files is not introduced outside
+  the change. Of two equal findings, the one on an added line of the diff is
+  the new one. `AuditKeySnapshot::settle_dead_code` then writes the origins
+  into the base key sets, so the ledger, the renderers and the moved-code step
+  agree. A finding that the base cannot prove is not introduced.
+  A baseline or a path argument hides a head finding, but the head still has
+  it. `DeadCodeView::hidden` gives these findings to `scope_head_findings`, so
+  a hidden finding takes its base key, and a copy of it is introduced.
+  A path argument narrows the report, not the comparison:
+  `AuditRunInput::unscoped_changed_files` decides whether a base pass runs and
+  which files its focus has. The base pass uses the head config
+  (`BaseConfig::HeadOnly`, no config file when the change deleted it), so a
+  removed entry point is not visible there.
+  When the config of the base commit has another text or another place than
+  the head config (`change_touches_config`: the config file, each local file
+  that it extends, and each file that a code config reads),
+  `base_own_config_unused_code` (`crates/cli/src/audit_dead_code.rs`) runs two
+  more syntactic dead-code passes with the config of the base commit and
+  stores their keys in `AuditKeySnapshot::own_config_unused_code`.
+  `resolve_base_own_config_run` resolves the passes: the base config gives the
+  options that decide which code is in use (entry points, plugins, ignored
+  paths and the like, see `crates/engine/src/resolved_run/base_usage.rs`), and
+  the head config gives each other option. Thus both sides run the same
+  checks, and a change of a report option or a rule neither introduces an old
+  finding nor hides a new one. When you add a config option that decides which
+  code is in use, add it to that file. The second pass has the same options,
+  but it reports each unused file and each unused export, also the ones that a
+  rule, `ignoreExports`, `ignoreExportsUsedInFile` or `keepExportTags` hides.
+  The analysis skips the members of such an export, so only these two kinds
+  are evidence (`OwnConfigKeys::hidden_unused_code`). The key set
+  (`own_config_unused_code_keys` in
+  `crates/engine/src/audit/audit_run/own_config.rs`) also has each finding of
+  the base pass with the head config in a file that the base config ignores or
+  reports as an unused file, each member of an export that the base config
+  leaves unused, and each class member with a name that a removed
+  `usedClassMembers` rule without `extends` and `implements` covers. The base
+  config cannot prove that such code was in use. A head config file that git
+  ignores starts no such pass. An explicit `--config` file that the change
+  added or renamed has no base version, so config discovery in the base
+  decides. `AuditKeySnapshot::settle_own_config` then makes the base keys
+  agree with this set for each head finding. It removes a base key that the
+  set lacks. It adds a key that only the set has, for example after a rename
+  of an entry point, because the head config does not reach that code at the
+  base. It also does this for each movable key that is gone from the head,
+  because such a finding can be the source of moved code. A type or member in
+  code that the base config leaves unused is old only in an unchanged file.
+  The function skips a policy finding, because the pass has no policy, and a
+  finding that only type-aware analysis gives. Each merged default-branch
+  commit settles with its own set before the primary base absorbs its keys.
+  The set is `None` when the base config does not load. The programmatic
+  backend gives the same verdict: its audit sections use the same change scope
+  owner, and its base pass runs the same second pass with the base config
+  (`crates/engine/src/programmatic/runtime/audit_own_config.rs`).
 - Audit test-file complexity: under every gate, unless the test-file gate is
   on, `audit_run::attribute` calls
   `exempt_test_file_gates` (`crates/engine/src/audit/audit_complexity.rs`) before the
@@ -733,8 +788,11 @@ incomparable scopes. A valid empty diff passes.
   edit stays out of the plan. An auto-fixable finding left without an edit gets a `no_safe_edit` skip record. The fixers of `package.json`,
   `pnpm-workspace.yaml` and the config file still stage whole files.
 - The planner computes `ignoreExports` after checking source edits. Only
-  duplicate exports left in at least two files need rules. Glob characters
-  in paths are escaped. When the config is above the analysis root, the
+  duplicate exports left in at least two files need rules. A rule lists the
+  duplicate names of its file and never the `*` wildcard, which would hide
+  each unused export of the file. Names for a file that has a rule in the
+  config go into that rule. A duplicate export with the literal name `*`
+  gets no rule. Glob characters in paths are escaped. When the config is above the analysis root, the
   planner writes paths relative to its directory. The edit includes
   `config_above_root: true` and `config_root` relative to the analysis root.
 - Post-edit check of `fallow fix`: before the plan writes, or before a
@@ -1004,10 +1062,12 @@ incomparable scopes. A valid empty diff passes.
   JSON and the human `none-file` reason come from the same
   `has_e2e_runner` fact.
 - Audit dependency scope: a dependency-level finding (unused, type-only,
-  test-only or misplaced dependency, unused catalog entry) is in audit scope
-  only when the changeset touches the manifest or catalog file that declares
-  it. The rule applies to the head run and to the base snapshot
-  (`scope_dependency_findings` in `crates/engine/src/audit/audit_run/scope.rs`).
+  test-only or misplaced dependency, unused catalog entry) that the base also
+  reports is in audit scope only when the changeset touches the manifest or
+  catalog file that declares it. The rule applies to the head run and to the
+  base snapshot (`ChangeFindings::retain` in
+  `crates/engine/src/audit/audit_run/finding_scope.rs`). A dependency finding
+  that the change introduced is in scope with any manifest.
   `--changed-since` on the other commands keeps every dependency finding.
 - Audit unprovable classes: a run does not report a dead-code class that it
   cannot prove. Today this is `unused_catalog_entries` while a workspace
@@ -1361,6 +1421,27 @@ change:
 `crates/output/src/mutation_ci.rs` owns all the text and has no IO. A
 `suggestion` fence never appears, because no fix intent in
 `report/ci/suggestion.rs` matches `fallow/mutation-survived`.
+
+## CSS custom properties
+
+`fallow health --css --format json` lists custom properties with no observed CSS
+reference in `css_analytics.unreferenced_custom_properties`. Each row groups
+one case-sensitive name across themes. Its `declarations` list contains distinct
+project-relative paths and one-based lines, ordered by path and line. Decoded
+CSS escapes and CSS-in-JS objects can point to the containing rule. The human
+report previews the first location for up to five names.
+
+The summary counts distinct names across the scanned stylesheets. `if(style())`
+queries, `@supports` conditions, `@apply` utility arguments, and Sass, Less,
+or PostCSS style blocks also count as references for the unreferenced custom
+property inventory and summary count without changing `@property` registration
+checks or the styling grade. A deep changed-file report checks reads across
+the project before restricting locations to changed files. Partial scans
+(`--workspace`, `--no-css-deep`) keep the local summary count and omit named
+candidate rows because out-of-scope files can still read those properties.
+Empty lists are omitted. Check markup, JavaScript and external consumers
+before deleting a property. These rows affect neither the styling grade nor
+the exit code.
 
 ## Compact health populations
 

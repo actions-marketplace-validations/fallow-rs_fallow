@@ -50,6 +50,7 @@ pub use fallow_output::strip_root_prefix;
 pub use grouping::OwnershipResolver;
 pub(crate) use human::duplication::MAX_CLONE_GROUPS;
 pub(crate) use human::health::{render_health_score, render_health_trend};
+pub(crate) use human::traces::{format_trace_caveat, print_trace_caveat};
 pub(crate) use human::{build_section_header, format_path};
 pub(crate) use markdown::{print_saved_markdown, saved_markdown_unsupported};
 pub(crate) use status::{
@@ -175,8 +176,9 @@ pub(crate) struct ReportContext<'a> {
     /// `None` when the run evaluated none, which keeps the key off the wire.
     pub(crate) gate_outcomes: Option<fallow_output::GateOutcomes>,
     /// The number of files an armed `parse-error` gate failed on, 0 when the
-    /// gate is off or passed. The human dead-code status line reads it, so a
-    /// run with no finding does not say it is clean while the gate fails it.
+    /// gate is off or passed. The human status lines of dead code and
+    /// duplication read it, so a run with no finding does not say it is clean
+    /// while the gate fails it.
     pub(crate) failed_parse_files: usize,
     /// Presentation style for report JSON. Non-JSON renderers ignore it.
     pub(crate) json_style: crate::json_style::JsonStyle,
@@ -847,6 +849,7 @@ pub(crate) fn print_duplication_report(
                     ctx.flags.contains(ReportContextFlags::QUIET),
                     ctx.flags.contains(ReportContextFlags::SUMMARY_HEADING),
                     duplication_run_fails(ctx),
+                    ctx.failed_parse_files,
                 );
                 if let Some(resolver) = &ctx.group_by {
                     let grouping = duplication_grouping::build_duplication_grouping(
@@ -868,6 +871,7 @@ pub(crate) fn print_duplication_report(
                     report,
                     ctx.root,
                     ctx.elapsed,
+                    ctx.failed_parse_files,
                     fallow_types::flag_set!(HumanFlags {
                         QUIET: ctx.flags.contains(ReportContextFlags::QUIET),
                         SHOW_EXPLAIN_TIP: ctx.flags.contains(ReportContextFlags::SHOW_EXPLAIN_TIP),
@@ -888,6 +892,7 @@ pub(crate) fn print_duplication_report(
                 include_fragments: ctx.flags.contains(ReportContextFlags::INCLUDE_FRAGMENTS),
                 baseline_staleness: ctx.baseline_staleness,
                 gate_outcomes: ctx.gate_outcomes.clone(),
+                request_outcomes: crate::requests::request_outcomes(),
             },
             ctx.workspace_diagnostics,
             ctx.json_style,
@@ -929,6 +934,7 @@ fn print_duplication_github_format(
             include_fragments: ctx.flags.contains(ReportContextFlags::INCLUDE_FRAGMENTS),
             baseline_staleness: ctx.baseline_staleness,
             gate_outcomes: ctx.gate_outcomes.clone(),
+            request_outcomes: crate::requests::request_outcomes(),
         },
         ctx.workspace_diagnostics,
     ) {
@@ -1001,8 +1007,11 @@ fn print_grouped_duplication_report(
                 grouping,
                 ctx.root,
                 ctx.elapsed,
-                ctx.flags.contains(ReportContextFlags::QUIET),
-                duplication_run_fails(ctx),
+                ctx.failed_parse_files,
+                fallow_types::flag_set!(HumanFlags {
+                    QUIET: ctx.flags.contains(ReportContextFlags::QUIET),
+                    RUN_FAILS: duplication_run_fails(ctx),
+                }),
             );
             ExitCode::SUCCESS
         }
@@ -1017,6 +1026,7 @@ fn print_grouped_duplication_report(
                 include_fragments: ctx.flags.contains(ReportContextFlags::INCLUDE_FRAGMENTS),
                 baseline_staleness: ctx.baseline_staleness,
                 gate_outcomes: ctx.gate_outcomes.clone(),
+                request_outcomes: crate::requests::request_outcomes(),
             },
             ctx.workspace_diagnostics,
             ctx.json_style,
@@ -1529,6 +1539,7 @@ pub(crate) fn print_impact_closure_trace(
         OutputFormat::Json => json::print_trace_json(trace, json_style),
         _ => {
             sink::textln!("Impact closure for {}", trace.seed);
+            print_trace_caveat(&trace.reachability_caveats, &trace.unread_sources);
             outln!(
                 "  affected beyond the diff: {} file{}",
                 trace.affected_not_shown.len(),
@@ -1622,11 +1633,3 @@ pub(crate) use sarif::{
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-pub(crate) fn sink_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}

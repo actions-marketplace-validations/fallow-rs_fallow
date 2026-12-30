@@ -271,6 +271,19 @@ fn core_backend_fallow_core_calls_are_explicitly_allowlisted() {
         // Dependency traces and migration use the same data as the checks.
         "fallow_core::analyze::peer_dependency_hosts",
         "fallow_core::analyze::pnpm_catalog_files",
+        // The workflow path check reads the workflow files as the CI script
+        // scan does, and removes imports by the compiler options that cycle
+        // detection reads.
+        "fallow_core::workflow_paths::read_workflow_files",
+        "fallow_core::workflow_paths::runtime_imports",
+        // The `graph.cycles` query and the circular-dependency rule read the
+        // same compiler options.
+        "fallow_core::analyze::runtime_cycles",
+        // Audit uses the class member detector's matcher for removed exemptions.
+        "fallow_core::analyze::removed_member_exemptions",
+        // The production fix safety scan credits enum members by the rules of
+        // the unused-member check.
+        "fallow_core::analyze::{EnumMemberTarget, enum_member_readers}",
     ];
 
     for line in core_backend.lines() {

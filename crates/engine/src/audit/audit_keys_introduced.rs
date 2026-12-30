@@ -56,6 +56,7 @@ pub(super) fn classify_introduced_dead_code_fields(
         unused_component_props: _unused_component_props,
         absent_component_props: _absent_component_props,
         constant_parameters: _constant_parameters,
+        unused_return_keys: _unused_return_keys,
         unused_component_emits: _unused_component_emits,
         unused_component_inputs: _unused_component_inputs,
         unused_component_outputs: _unused_component_outputs,
@@ -95,6 +96,8 @@ pub(super) fn classify_introduced_dead_code_fields(
         export_usages: _export_usages,
         signature_backed_types: _signature_backed_types,
         analysis_dependency_credits: _analysis_dependency_credits,
+        unresolved_import_facts: _unresolved_import_facts,
+        unread_sources: _,
         entry_point_summary: _entry_point_summary,
         // Render fan-in is a whole-project descriptive metric, not an issue
         // collection; no key needed.
@@ -102,6 +105,7 @@ pub(super) fn classify_introduced_dead_code_fields(
         // Per-component React intel is a descriptive ambient-editor carrier, not
         // an issue collection; no key needed.
         react_component_intel: _react_component_intel,
+        generated_files: _,
         semantic_reachable_files: _,
         semantic_test_side_files: _,
         semantic_framework_contracts: _semantic_framework_contracts,

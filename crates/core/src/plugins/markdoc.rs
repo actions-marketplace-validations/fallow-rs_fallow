@@ -28,6 +28,7 @@ define_plugin! {
     enablers: ENABLERS,
     config_patterns: CONFIG_PATTERNS,
     always_used: CONFIG_PATTERNS,
+    config_base: super::registry::ConfigBase::WorkingDirectory,
     resolve_config(ast, root) {
         let mut result = PluginResult::default();
         // Astro loads the config only from its root, which is the package root.
@@ -99,7 +100,7 @@ fn credit_component(
 
 /// The file that an import of `path` loads. Vite adds an extension or
 /// `/index` to a path that names no file.
-fn module_file(path: PathBuf) -> PathBuf {
+pub(super) fn module_file(path: PathBuf) -> PathBuf {
     if project_read::is_probed_file(&path) {
         return path;
     }

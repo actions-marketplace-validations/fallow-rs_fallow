@@ -148,13 +148,8 @@ pub(super) fn release_dead_code_module_payloads(
                 .thin_wrapper
                 .is_some_and(|severity| severity != fallow_config::Severity::Off)
         });
-    let keep_constant_parameters = config.rules.constant_parameters != fallow_config::Severity::Off
-        || config.overrides.iter().any(|override_config| {
-            override_config
-                .rules
-                .constant_parameters
-                .is_some_and(|severity| severity != fallow_config::Severity::Off)
-        });
+    let keep_caller_references =
+        config.constant_parameters_enabled() || config.unused_return_keys_enabled();
     let keep_security_facts = config.reads_security_facts();
     let has_virtual_module_providers = prelude.has_virtual_module_providers();
     let keep = fallow_types::flag_set!(fallow_types::extract::PostResolutionKeep {
@@ -163,7 +158,7 @@ pub(super) fn release_dead_code_module_payloads(
         PROOF_FACTS: keep_policy_fields,
         COMPLEXITY: keep_complexity,
         SECURITY_FACTS: keep_security_facts,
-        IMPORT_BINDING_REFERENCES: keep_constant_parameters,
+        IMPORT_BINDING_REFERENCES: keep_caller_references,
     });
     for module in slice.iter_mut() {
         module.release_post_resolution_payload(keep);
@@ -234,10 +229,9 @@ impl AnalysisSession {
     /// Run the dead-code analysis, and give the tokens of the duplication
     /// analysis to `tokens` from the same parse.
     ///
-    /// `after_parse` runs once after the parse, on a helper thread beside the
-    /// module graph and the detectors. The duplication analysis runs there,
-    /// so its serial steps do not add to the wall time. Its tokens are then
-    /// in memory during the graph build. When the helper thread cannot start,
+    /// `after_parse` runs the duplication analysis once after the parse.
+    /// It can overlap the graph build and the detectors. Its tokens stay
+    /// in memory during the graph build. When a helper thread cannot start,
     /// `after_parse` runs after the dead-code pipeline. A session that has a
     /// kept or a warm parse uses that parse and gives no tokens, and the
     /// duplication analysis then tokenizes the files itself. The session does
